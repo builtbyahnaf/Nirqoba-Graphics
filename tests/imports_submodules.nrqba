@@ -51,7 +51,23 @@ int function main() {
     let gshader.ShaderStage stage = gfx.ShaderStage.Vertex;
     print(stage == gfx.ShaderStage.Vertex);
 
+    let ngr.IndexType index_type = gfx.IndexType.Uint16;
+    print(index_type == gfx.IndexType.Uint16);
+    let ngr.ErrorKind render_err = gfx.ErrorKind.InvalidState;
+    let ngr.GraphicsError failed = gfx.graphics_error(render_err, 1 as int32);
+    print(gfx.graphics_failed(failed));
+    let ngr.GraphicsError succeeded = gfx.graphics_ok();
+    print(!gfx.graphics_failed(succeeded));
+    let ngr.RenderPassDesc rdesc = ngr.default_render_pass_desc();
+    print(rdesc.clear_color);
+
     print(vk.is_compiled_in());
     print(vk.backend_name());
     return 0;
+}
+
+// Compile-time check that the render module re-exports the CommandEncoder
+// handle type; no device is created in this test.
+bool function render_encoder_alias_is_valid(ngr.CommandEncoder encoder) {
+    return encoder.is_valid();
 }

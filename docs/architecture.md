@@ -142,6 +142,74 @@ from `win32.vulkan`.
   `InvalidState` (a failed descriptor reports its descriptor-specific kind,
   such as `InvalidArgument` or `Unsupported`).
 
+## Shaders, pipelines, and command recording (Phase 4)
+
+- `Shader`, `BindGroupLayout`, `PipelineLayout`, `BindGroup`, `PipelineCache`,
+  `Pipeline`, and `CommandEncoder` follow the same handle pattern as Phase 3
+  resources: each is declared in the root package, owns a heap-allocated
+  internal state struct through `owned ptr`, snapshots the device state
+  pointer plus the native device and dispatch tables, implements `Drop`
+  (idempotent `destroy()`), and surfaces failures through a sticky
+  `last_error()`.
+- Shader modules are SPIR-V words validated before upload: header magic,
+  version, word count, and the entry-point execution model vs. the requested
+  `ShaderStage` are checked on the CPU, so malformed input never reaches the
+  driver. Loading from file and from memory share the same validator.
+- `BindGroupLayout` owns a `VkDescriptorSetLayout` built from validated
+  descriptor bindings. `PipelineLayout` owns a `VkPipelineLayout` and a
+  private descriptor pool sized for its sets, and records a monotonically
+  increasing *serial* that identifies the layout instance. `BindGroup` is
+  allocated from that pool for one set index and records both its layout
+  serial and a binding-type mask. Updates (`update_buffer`, `update_image`,
+  `update_sampler`, `update_image_sampler`) validate the set index, binding,
+  descriptor kind, live resource, and buffer range before writing the
+  descriptor; `is_complete()` reports whether every declared binding has been
+  written.
+- `Pipeline` snapshots its layout's serials and vertex-binding mask at
+  creation. A `BindGroup` created from a different layout instance (or a
+  later-recreated layout) carries a different serial and is rejected at bind
+  time. `Pipeline` also records the color format and depth usage it was
+  compiled for, which the encoder checks against the active render pass.
+- Uncached pipeline creation passes a transient `VkPipelineCache` through the
+  same build path as `PipelineCache`-backed creation and destroys it
+  afterwards, so there is one validation/creation code path regardless of
+  caching. `PipelineCache` wraps `VkPipelineCache`, can be loaded from a file
+  (unreadable, empty, or non-word-aligned files yield an invalid cache with
+  `InvalidArgument`; loader-rejected data is mapped through the same creation
+  error rules), saved to a file, and reports its serialized size.
+  `is_cached()` reports whether a cache was supplied, not a hit.
+- `CommandEncoder` owns one command buffer, one fence, and a tracking block:
+  recording state, submitted/completed flags, up to 8 passes with the color
+  target and optional depth attachment each pass wrote, up to 3 bound bind
+  groups, up to 16 vertex buffers, the bound index buffer and type, and the
+  active pipeline snapshot. All recording methods validate against that
+  tracking block before recording native commands. A recording error is
+  sticky and blocks submission; `begin_render_pass` and
+  `begin_render_pass_with_depth` cross-check the pass description against the
+  attachment views and the pipeline's format/depth state.
+- Image layout tracking: the encoder reads each attachment's current layout
+  from its internal image state when a pass begins. When a pass is submitted
+  through `wait` (or `destroy` after a verified submit), the encoder updates
+  the tracked layout of each written attachment to its post-pass layout
+  (`COLOR_ATTACHMENT_OPTIMAL` for color, `DEPTH_STENCIL_ATTACHMENT_OPTIMAL`
+  for depth) so a later upload/readback or pass observes the real layout.
+  Layouts are only applied after the fence confirms completion.
+- Submission uses the device's graphics queue; `wait` blocks on the fence,
+  `submit_and_wait` does both, and `destroy` before `wait` submits then blocks
+  on the fence before releasing the command buffer, so scope cleanup never
+  frees work in flight.
+- Destroy-after-device-teardown guard: `Device.destroy()` waits idle first,
+  but a dependent handle may still be destroyed afterwards. Every native
+  destroy/unmap path (shader, bind group layout, pipeline layout, bind group,
+  pipeline cache, pipeline, buffer unmap) checks that the owning device state
+  is still valid and matches the native device before calling a Vulkan
+  function; otherwise it only invalidates the handle. This keeps arbitrary
+  cleanup order memory-safe.
+- Attachment, pipeline, bind group, and buffer dependencies are non-owning:
+  the encoder validates liveness and device identity at each call and at
+  submit time rather than retaining references. Destroying a resource the
+  encoder still references invalidates later encoder checks.
+
 ## Error and naming conventions
 
 - Functions that can fail return `GraphicsError` or write one through an output

@@ -68,3 +68,47 @@ uses its own release version, independent of the Nirqoba compiler version.
   resource types.
 - Resource tests covering buffers, images/views/samplers, deferred
   destruction, and the full error/lifetime contract on real Vulkan hardware.
+- Shader modules (`Shader`) loading SPIR-V from a file or memory after
+  validating the header, length, endianness, and entry-point interface;
+  `ShaderStage` (vertex, fragment, compute). Unreadable, truncated, or invalid
+  SPIR-V yields an invalid handle with `ShaderLoadFailed`; a stage that does
+  not match the module's execution model reports `InvalidArgument`.
+- Bind group layouts and descriptor bindings: `DescriptorKind`,
+  `DescriptorBindingDesc`, `BindGroupLayoutDesc`, `empty_bind_group_layout_desc`,
+  `bind_group_layout_add_binding`, and `Device.create_bind_group_layout`.
+- Pipeline layouts (`PipelineLayout`) with up to three descriptor set layouts
+  and a validated push-constant range: `create_pipeline_layout` and the
+  `_1`/`_2`/`_3` set variants.
+- Bind groups (`BindGroup`) allocated from a pipeline layout set index:
+  `update_buffer`, `update_image`, `update_sampler`, `update_image_sampler`,
+  `is_complete`, and `set_index`; stale or mismatched layout serials are
+  rejected with `InvalidArgument`.
+- Pipeline descriptions: `PrimitiveTopology`, `CullMode`, `FrontFace`,
+  `VertexFormat`, `VertexBindingDesc`, `VertexAttributeDesc`, `PipelineDesc`,
+  `default_pipeline_desc`, `vertex_binding_desc`, `vertex_attribute_desc`,
+  `pipeline_desc_add_vertex_binding`, and `pipeline_desc_add_vertex_attribute`.
+- Graphics pipeline creation (`Pipeline`) with a transient cache for uncached
+  creation, optional serialized `PipelineCache` (`create_pipeline_cache`,
+  `load_pipeline_cache`, `save`, `size`), vertex input, push-constant, and depth
+  state validation; failures report `PipelineCreationFailed` or the specific
+  `ErrorKind` and leave an invalid handle. `Pipeline.is_cached()` reports
+  whether a cache was supplied, not a guaranteed cache hit.
+- `CommandEncoder` and `IndexType`: render pass begin/end (color or
+  color+depth, with `RenderPassDesc` and `default_render_pass_desc`), pipeline
+  and bind group binding (before or after the pipeline), vertex/index buffer
+  binding, viewport/scissor, push constants, non-indexed and indexed draws,
+  `end`, `submit`, `wait`, `submit_and_wait`, and `destroy`. Command recording
+  validates ordering, attachment formats, bound resources, buffer ranges, and
+  the per-encoder pass limit with structured errors; submission is fence-tracked
+  and image layouts are applied only after verified completion.
+- Destroy-after-device-teardown safety: native release for shaders, layouts,
+  bind groups, caches, pipelines, and buffer unmapping is skipped once their
+  device has been destroyed, so cleanup order cannot call into a dead device.
+- Public submodule `nirqoba_graphics.render` (module version 2) and
+  `nirqoba_graphics.shader` (module version 3) expose the Phase 4 types and
+  helpers alongside the existing aliases.
+- Phase 4 tests: shader validation, bind group and pipeline creation/binding,
+  and `commands_draw.nrqba` covering recorded clear/draw/indexed draws,
+  viewport/scissor, uniforms, push constants, textures, depth, validation
+  errors, multiple passes, deferred destroy, and device teardown with live
+  encoders on real Vulkan hardware.

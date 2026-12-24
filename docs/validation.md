@@ -13,6 +13,18 @@ samplers; fence-tracked deferred destruction (including scope `Drop` and
 device teardown draining); resource statistics; and the full resource error
 contract.
 
+Phase 4 validation adds SPIR-V shader loading and validation, descriptor set
+layouts and bind groups, pipeline layouts with push constants, graphics
+pipeline creation with pass-through validation and pipeline caches, and
+command recording: offscreen render passes (color and color+depth), vertex and
+index buffer binding, viewport/scissor, non-indexed and indexed draws, uniform
+bind groups, push constants, combined image samplers, and synchronization,
+verified by pixel and depth readback on real Vulkan hardware.
+
+Shader test assets are committed SPIR-V binaries under `tests/shaders/`
+assembled by the committed Python helper `tools/make_spirv.py`; no `glslc` or
+`spirv-val` is required or available on the validation machine.
+
 Validated toolchain and machine:
 
 - Nirqoba development compiler built from `Project Nirqoba` at commit
@@ -110,6 +122,55 @@ Phase 3 (`resources_*.nrqba`):
   operation and `create_view` from a destroyed image yields an invalid view;
   device teardown invalidates subsequent creations and deferred calls.
 
+Phase 4 (`pipeline_*.nrqba`, `commands_draw.nrqba`):
+
+- `pipeline_shader.nrqba`: SPIR-V files load from disk with the requested
+  stage and expected word counts; loading from memory matches file loading; a
+  missing file and truncated or malformed SPIR-V report `ShaderLoadFailed`; a
+  stage/execution-model mismatch reports `InvalidArgument`; an unsupported
+  execution model reports `Unsupported`; handles are invalid after failed
+  loads and destroyed handles reject later calls with `InvalidState`.
+- `pipeline_bindings.nrqba`: bind group layouts accept valid descriptor
+  bindings and reject duplicate/invalid bindings with `InvalidArgument`;
+  pipeline layouts with 0–3 sets report set and push-constant sizes; bind
+  groups report set index and `is_complete()`; buffer and image/sampler
+  updates validate set index, binding index, descriptor kind, resource
+  validity, and buffer range; stale layout serials and cross-layout updates
+  are rejected.
+- `pipeline_create.nrqba`: graphics pipelines build from vertex/fragment
+  shaders, vertex layout helpers, topology, cull, and depth state for every
+  color format; `Pipeline` reports color format, depth usage, topology, and
+  cached-creation status; invalid descriptors (bad topology/cull/front-face,
+  depth state with a depth color format or mismatched depth write, duplicate
+  bindings/locations, out-of-range binding or attribute counts, zero stride,
+  wrong shader stage, dead layout/shader/cache) report the expected
+  `InvalidArgument`/`InvalidState`; `PipelineCache` saves, reloads, and
+  reports size; uncached, cached, and cache-reloaded creation all succeed.
+- `commands_draw.nrqba`: an encoder is created unsubmitted; out-of-order and
+  in-pass ordering violations report `InvalidState`/`InvalidArgument`; a
+  clear-only pass produces the expected RGBA8 values; scissor and viewport
+  confine draws to the expected pixels and reject invalid rectangles; a
+  fullscreen triangle vertex-buffer draw produces green, load-op plus blue
+  draws with `first_vertex` and scissors preserve/overwrite the right regions,
+  and vertex-buffer offsets select the intended vertices; validation covers
+  missing/out-of-range bindings, zero counts, instancing, and unused bindings;
+  indexed draws cover `Uint16` with offsets, `first_index`, `vertex_offset`,
+  and `Uint32` offsets, plus index-binding validation, zero-index draws,
+  overflow rejection, and recovery; uniform bind groups work when bound before
+  or after the pipeline and reject mismatched layouts/sets, missing bindings,
+  and dead resources; push constants work as one full push and as split
+  pushes at an offset, with alignment/size/range errors; a 4x4 texture uploads
+  and samples through a combined image sampler to exact colors; depth passes
+  clear and test depth with `LESS_OR_EQUAL` (viewport depth remap fails a
+  depth-tested draw against a nearer clear, the default viewport passes and
+  writes depth 0) and reject mismatched depth formats/dimensions, depth
+  pipeline state mismatches, and destroyed attachments; multiple passes write
+  two targets; the ninth pass in one encoder reports `Unsupported`; destroying
+  an encoder after `submit()` without `wait()` blocks until completion and
+  releases safely; device teardown with submitted, ended, and open encoders is
+  safe, encoders reject calls afterwards with `InvalidState`, and cleanup
+  destroys handles after device teardown without touching the dead device.
+
 Hardware note (validated Intel Iris Xe, UMA): all buffer kinds selected memory
 type index `1`, which is both `DEVICE_LOCAL` and `HOST_VISIBLE` (and coherent).
 Mapping and host access therefore use the direct path on this adapter, and the
@@ -117,12 +178,25 @@ non-host-visible `Unsupported` branches (`map`/`write`/`read`) and the synced
 staged path for device-local buffers are not exercised on this machine. Staged
 GPU transfers are exercised on hardware via images and `upload_async`.
 
+Command recording in Phase 4 is verified offscreen only: draws render into
+images created through `ImageDesc` and are checked by `readback`. Swapchain
+images, presentation, and windowed rendering are not exercised until Phase 5.
+All rendering tests run on the same validated Intel adapter; no other GPU,
+operating system, or Vulkan driver has been tested.
+
 ## Known limitations at this phase
 
 - Sampler anisotropic filtering returns `Unsupported`; device feature
   enablement is not implemented yet.
-- Image upload/readback cover the base mip level only; textures have no
-  sampler binding yet and no shaders, pipelines, swapchains, or rendering.
+- Image upload/readback cover the base mip level only; mipmapped sampling is
+  not supported yet.
+- Pipeline and bind group limits are fixed for this release: at most 4 vertex
+  bindings and 8 vertex attributes per pipeline, 8 descriptor bindings per
+  bind group layout, 3 descriptor sets per pipeline layout, and 8 render
+  passes per command encoder. No dynamic rendering, storage images, or
+  compute pipelines are exposed yet.
+- There is no mesh, material, or camera layer yet and no swapchain
+  presentation; those are Phase 5+ work.
 - Buffer and image memory is one allocation per resource (no sub-allocation).
 - Deferred tracking holds at most 64 parked resources and 16 pending
   transfers; when the deferred table is full the device flushes before parking.
@@ -130,4 +204,9 @@ GPU transfers are exercised on hardware via images and `upload_async`.
   discovery and enablement are implemented and the validated adapter reports
   support.
 - Validation layers were unavailable on the validation machine; no
-  validation-layer run has been performed.
+  validation-layer run has been performed. Command recording is therefore
+  validated by explicit public-API argument checking-test coverage and pixel/
+  depth readback, not by Vulkan validation layers.
+- Shaders must be precompiled SPIR-V; there is no GLSL/HLSL compiler in the
+  library or test pipeline. `tools/make_spirv.py` is a test-asset helper, not a
+  supported shader compiler.
