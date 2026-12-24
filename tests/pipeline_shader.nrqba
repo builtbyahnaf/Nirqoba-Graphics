@@ -1,0 +1,230 @@
+import nirqoba_graphics as gfx;
+import fs;
+import list;
+import result;
+
+// Shader module loading: stage derivation from file entry points, explicit
+// stage from bytes, SPIR-V header/instruction validation, entry-point checks,
+// unsupported execution models, missing files, and destroyed-handle behavior.
+int function main() {
+    var int failures = 0;
+
+    var gfx.Instance instance = gfx.Instance.create();
+    var gfx.Adapter adapter = instance.request_adapter();
+    var gfx.Device device = adapter.request_device();
+    if (!device.is_valid()) {
+        print("device-invalid");
+        return 1;
+    }
+
+    var gfx.Shader fullscreen_vs = device.create_shader("tests/shaders/fullscreen.vert.spv");
+    if (!fullscreen_vs.is_valid()) { failures = failures + 1; }
+    print(fullscreen_vs.is_valid());
+    print(fullscreen_vs.stage() == gfx.ShaderStage.Vertex);
+    print(fullscreen_vs.word_count() == (151 as uint32));
+    print(gfx.error_kind_name(fullscreen_vs.last_error().kind) == "none");
+
+    var gfx.Shader uv_vs = device.create_shader("tests/shaders/fullscreen_uv.vert.spv");
+    print(uv_vs.is_valid());
+    print(uv_vs.stage() == gfx.ShaderStage.Vertex);
+    print(uv_vs.word_count() == (168 as uint32));
+
+    var gfx.Shader solid_fs = device.create_shader("tests/shaders/solid.frag.spv");
+    print(solid_fs.is_valid());
+    print(solid_fs.stage() == gfx.ShaderStage.Fragment);
+    print(solid_fs.word_count() == (70 as uint32));
+
+    var gfx.Shader color_vs = device.create_shader("tests/shaders/color.vert.spv");
+    print(color_vs.is_valid());
+    print(color_vs.stage() == gfx.ShaderStage.Vertex);
+    print(color_vs.word_count() == (128 as uint32));
+
+    var gfx.Shader color_fs = device.create_shader("tests/shaders/color.frag.spv");
+    print(color_fs.is_valid());
+    print(color_fs.stage() == gfx.ShaderStage.Fragment);
+    print(color_fs.word_count() == (102 as uint32));
+
+    var gfx.Shader uniform_fs = device.create_shader("tests/shaders/uniform.frag.spv");
+    print(uniform_fs.is_valid());
+    print(uniform_fs.stage() == gfx.ShaderStage.Fragment);
+    print(uniform_fs.word_count() == (104 as uint32));
+
+    var gfx.Shader push_fs = device.create_shader("tests/shaders/push.frag.spv");
+    print(push_fs.is_valid());
+    print(push_fs.stage() == gfx.ShaderStage.Fragment);
+    print(push_fs.word_count() == (96 as uint32));
+
+    var gfx.Shader texture_fs = device.create_shader("tests/shaders/texture.frag.spv");
+    print(texture_fs.is_valid());
+    print(texture_fs.stage() == gfx.ShaderStage.Fragment);
+    print(texture_fs.word_count() == (116 as uint32));
+
+    // A non-shader file fails to load without leaving a valid handle.
+    var gfx.Shader missing = device.create_shader("tests/shaders/does_not_exist.spv");
+    print(!missing.is_valid());
+    if (missing.is_valid()) { failures = failures + 1; }
+    print(gfx.error_kind_name(missing.last_error().kind) == "shader-load-failed");
+    print(missing.last_error().code != (0 as int32));
+
+    // Entry points using an execution model outside vertex/fragment/compute
+    // are rejected as unsupported (geometry, model 3).
+    var gfx.Shader unsupported =
+        device.create_shader("tests/shaders/unsupported_stage.spv");
+    print(!unsupported.is_valid());
+    if (unsupported.is_valid()) { failures = failures + 1; }
+    print(gfx.error_kind_name(unsupported.last_error().kind) == "unsupported");
+    print(unsupported.last_error().code == (3 as int32));
+
+    // Load one module into a mutable byte buffer so the same bytes can be
+    // exercised as valid, mismatched, and corrupted inputs.
+    let result.Result<list.List<uint8>, int> loaded =
+        fs.read_bytes("tests/shaders/solid.frag.spv");
+    switch (loaded) {
+        case Result.Ok(list.List<uint8> raw_bytes): {
+            var list.List<uint8> bytes = raw_bytes;
+            let int n = list.list_len<uint8>(&bytes);
+            var ptr uint8 buf = memory.allocate<uint8>(n);
+            if (buf == nullptr) {
+                failures = failures + 1;
+            } else {
+                var int i = 0;
+                while (i < n) {
+                    buf[i] = list.list_get<uint8>(&bytes, i);
+                    i = i + 1;
+                }
+
+                // Matching explicit stage succeeds.
+                var gfx.Shader from_bytes = device.create_shader_from_bytes(
+                    gfx.ShaderStage.Fragment, buf, n as uint64
+                );
+                print(from_bytes.is_valid());
+                print(from_bytes.stage() == gfx.ShaderStage.Fragment);
+                print(from_bytes.word_count() == (70 as uint32));
+                if (!from_bytes.is_valid()) { failures = failures + 1; }
+
+                // Mismatched explicit stage is an invalid argument and the
+                // failing module never reaches the driver.
+                var gfx.Shader wrong_stage = device.create_shader_from_bytes(
+                    gfx.ShaderStage.Vertex, buf, n as uint64
+                );
+                print(!wrong_stage.is_valid());
+                print(gfx.error_kind_name(wrong_stage.last_error().kind) == "invalid-argument");
+                if (wrong_stage.is_valid()) { failures = failures + 1; }
+
+                // Truncated modules and non-word-multiple sizes are rejected.
+                var gfx.Shader short_words = device.create_shader_from_bytes(
+                    gfx.ShaderStage.Fragment, buf, (n - 4) as uint64
+                );
+                print(!short_words.is_valid());
+                print(gfx.error_kind_name(short_words.last_error().kind) == "shader-load-failed");
+
+                var gfx.Shader odd_size = device.create_shader_from_bytes(
+                    gfx.ShaderStage.Fragment, buf, (n - 1) as uint64
+                );
+                print(!odd_size.is_valid());
+                print(gfx.error_kind_name(odd_size.last_error().kind) == "shader-load-failed");
+
+                var gfx.Shader too_small = device.create_shader_from_bytes(
+                    gfx.ShaderStage.Fragment, buf, 16 as uint64
+                );
+                print(!too_small.is_valid());
+                print(gfx.error_kind_name(too_small.last_error().kind) == "shader-load-failed");
+
+                // Corrupt the magic word.
+                let uint8 saved0 = buf[0];
+                buf[0] = (saved0 ^ (1 as uint8)) as uint8;
+                var gfx.Shader bad_magic = device.create_shader_from_bytes(
+                    gfx.ShaderStage.Fragment, buf, n as uint64
+                );
+                print(!bad_magic.is_valid());
+                print(gfx.error_kind_name(bad_magic.last_error().kind) == "shader-load-failed");
+                buf[0] = saved0;
+
+                // Claim SPIR-V version 2.5, which this loader does not accept.
+                let uint8 saved4 = buf[4];
+                let uint8 saved5 = buf[5];
+                let uint8 saved6 = buf[6];
+                buf[4] = 0 as uint8;
+                buf[5] = 5 as uint8;
+                buf[6] = 2 as uint8;
+                var gfx.Shader bad_version = device.create_shader_from_bytes(
+                    gfx.ShaderStage.Fragment, buf, n as uint64
+                );
+                print(!bad_version.is_valid());
+                print(gfx.error_kind_name(bad_version.last_error().kind) == "shader-load-failed");
+                buf[4] = saved4;
+                buf[5] = saved5;
+                buf[6] = saved6;
+
+                // Rename the entry point from "main" to "nain". The entry
+                // point is the third instruction after the 5-word header and
+                // its name literal begins at byte offset 52.
+                let uint8 saved_name = buf[52];
+                buf[52] = (saved_name ^ (1 as uint8)) as uint8;
+                var gfx.Shader bad_entry = device.create_shader_from_bytes(
+                    gfx.ShaderStage.Fragment, buf, n as uint64
+                );
+                print(!bad_entry.is_valid());
+                print(gfx.error_kind_name(bad_entry.last_error().kind) == "shader-load-failed");
+                buf[52] = saved_name;
+
+                // Inflate the first instruction's word count so it runs past
+                // the end of the module.
+                let uint8 saved23 = buf[23];
+                buf[23] = 255 as uint8;
+                var gfx.Shader bad_words = device.create_shader_from_bytes(
+                    gfx.ShaderStage.Fragment, buf, n as uint64
+                );
+                print(!bad_words.is_valid());
+                print(gfx.error_kind_name(bad_words.last_error().kind) == "shader-load-failed");
+                buf[23] = saved23;
+
+                // After restoring every byte the same buffer loads again.
+                var gfx.Shader restored = device.create_shader_from_bytes(
+                    gfx.ShaderStage.Fragment, buf, n as uint64
+                );
+                print(restored.is_valid());
+                if (!restored.is_valid()) { failures = failures + 1; }
+
+                restored.destroy();
+                print(!restored.is_valid());
+                print(gfx.error_kind_name(restored.last_error().kind) == "none");
+                restored.destroy();
+                print(!restored.is_valid());
+            }
+            memory.deallocate(buf);
+        }
+        case Result.Err(int err): {
+            failures = failures + 1;
+        }
+    }
+
+    print(fullscreen_vs.is_valid());
+    print(solid_fs.is_valid());
+
+    // Device teardown invalidates later shader creation with InvalidState.
+    fullscreen_vs.destroy();
+    uv_vs.destroy();
+    solid_fs.destroy();
+    color_vs.destroy();
+    color_fs.destroy();
+    uniform_fs.destroy();
+    push_fs.destroy();
+    texture_fs.destroy();
+    device.destroy();
+
+    var gfx.Shader late_file = device.create_shader("tests/shaders/solid.frag.spv");
+    print(!late_file.is_valid());
+    print(gfx.error_kind_name(late_file.last_error().kind) == "invalid-state");
+
+    var ptr uint8 empty = memory.allocate<uint8>(4);
+    var gfx.Shader late_bytes = device.create_shader_from_bytes(
+        gfx.ShaderStage.Fragment, empty, 4 as uint64
+    );
+    print(!late_bytes.is_valid());
+    print(gfx.error_kind_name(late_bytes.last_error().kind) == "invalid-state");
+    memory.deallocate(empty);
+
+    print(failures);
+    return failures;
+}

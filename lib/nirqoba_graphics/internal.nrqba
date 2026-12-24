@@ -5,6 +5,9 @@ import vulkan as vk;
 import vulkan_types as vt;
 import win32_vulkan as wvk;
 import text_codec;
+import fs;
+import list;
+import result;
 
 // nirqoba_graphics.internal - implementation layer.
 //
@@ -29,7 +32,11 @@ public const int32 GFX_ERR_INVALID_STATE = 7;
 public const int32 GFX_ERR_UNSUPPORTED = 8;
 public const int32 GFX_ERR_TIMEOUT = 9;
 public const int32 GFX_ERR_DEVICE_LOST = 10;
+public const int32 GFX_ERR_SHADER_LOAD_FAILED = 11;
+public const int32 GFX_ERR_PIPELINE_CREATION_FAILED = 12;
 public const int32 GFX_ERR_SURFACE_CREATION_FAILED = 13;
+public const int32 GFX_ERR_SWAPCHAIN_OUT_OF_DATE = 14;
+public const int32 GFX_ERR_RESOURCE_BUSY = 15;
 public const int32 GFX_ERR_UNKNOWN = 16;
 
 public const int32 GFX_BACKEND_AUTO = 0;
@@ -4336,4 +4343,339 @@ public int32 function buffer_download(
     }
     buffer_clear_error(state);
     return GFX_ERR_NONE;
+}
+
+// ---------------------------------------------------------------------------
+// Shader modules (Phase 4)
+// ---------------------------------------------------------------------------
+
+public const int32 GFX_SHADER_STAGE_VERTEX = 0;
+public const int32 GFX_SHADER_STAGE_FRAGMENT = 1;
+public const int32 GFX_SHADER_STAGE_COMPUTE = 2;
+
+public const uint32 GFX_SPIRV_MAGIC = 0x07230203;
+public const int32 GFX_SPIRV_OP_ENTRY_POINT = 15;
+public const int32 GFX_SPIRV_OP_FUNCTION = 54;
+// "main" packed as little-endian bytes followed by a NUL terminator, padded to
+// one extra 32-bit word.
+public const uint32 GFX_SPIRV_MAIN_WORD0 = 0x6E69616D;
+
+public struct GfxShaderState {
+    public ptr void device_owner;
+    public vt.VkDevice device;
+    public vk.VulkanDevice dispatch;
+    public vk_ext.GfxVkDeviceExt ext;
+    public vt.VkShaderModule shader_module;
+    public int32 stage;
+    public uint32 word_count;
+    public bool alive;
+    public bool destroyed;
+    public int32 error_kind;
+    public int32 error_code;
+}
+
+void function shader_set_error(borrow mut ptr GfxShaderState state, int32 kind, int32 code) {
+    (*state).error_kind = kind;
+    (*state).error_code = code;
+}
+
+void function shader_clear_error(borrow mut ptr GfxShaderState state) {
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+int32 function shader_fail(borrow mut ptr GfxShaderState state, int32 kind, int32 code) {
+    shader_set_error(state, kind, code);
+    return kind;
+}
+
+void function shader_reset(borrow mut ptr GfxShaderState state) {
+    (*state).device_owner = nullptr;
+    (*state).device = nullptr;
+    (*state).dispatch = empty_device_dispatch();
+    (*state).ext = empty_device_ext();
+    (*state).shader_module = nullptr;
+    (*state).stage = (0 - 1) as int32;
+    (*state).word_count = 0 as uint32;
+    (*state).alive = false;
+    (*state).destroyed = false;
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+uint32 function shader_read_u32_le(borrow ptr uint8 data, uint64 offset) {
+    let int at = offset as int;
+    let uint32 b0 = data[at] as uint32;
+    let uint32 b1 = data[at + 1] as uint32;
+    let uint32 b2 = data[at + 2] as uint32;
+    let uint32 b3 = data[at + 3] as uint32;
+    return b0 |
+        (b1 << (8 as uint32)) |
+        (b2 << (16 as uint32)) |
+        (b3 << (24 as uint32));
+}
+
+// Validates the SPIR-V header, walks every instruction to verify its word
+// count stays inside the module, requires a `main` entry point and a function
+// definition, and maps the entry point's execution model to a public stage.
+// `requested_stage` below zero derives the stage from the module.
+int32 function shader_validate_spirv(
+    borrow ptr uint8 data,
+    uint64 size,
+    int32 requested_stage,
+    borrow mut ptr int32 out_stage,
+    borrow mut ptr int32 out_code
+) {
+    (*out_stage) = (0 - 1) as int32;
+    (*out_code) = 0 as int32;
+    if (size < (20 as uint64) || (size % (4 as uint64)) != (0 as uint64)) {
+        return GFX_ERR_SHADER_LOAD_FAILED;
+    }
+    let uint32 magic = shader_read_u32_le(data, 0 as uint64);
+    if (magic != GFX_SPIRV_MAGIC) {
+        return GFX_ERR_SHADER_LOAD_FAILED;
+    }
+    let uint32 version = shader_read_u32_le(data, 4 as uint64);
+    // SPIR-V version word: 0x00MMmm00 (major in bits 16..23, minor in 8..15).
+    let uint32 version_major = (version >> (16 as uint32)) & (0xFF as uint32);
+    let uint32 version_minor = (version >> (8 as uint32)) & (0xFF as uint32);
+    if (version_major != (1 as uint32) || version_minor > (5 as uint32)) {
+        return GFX_ERR_SHADER_LOAD_FAILED;
+    }
+    let uint32 bound = shader_read_u32_le(data, 12 as uint64);
+    let uint32 schema = shader_read_u32_le(data, 16 as uint64);
+    if (bound == (0 as uint32) || schema != (0 as uint32)) {
+        return GFX_ERR_SHADER_LOAD_FAILED;
+    }
+
+    let uint64 word_count = size / (4 as uint64);
+    var uint64 index = 5 as uint64;
+    var bool found_entry = false;
+    var bool found_function = false;
+    var uint32 entry_model = 0 as uint32;
+    while (index < word_count) {
+        let uint32 first = shader_read_u32_le(data, index * (4 as uint64));
+        let uint32 count = first >> (16 as uint32);
+        let uint32 opcode = first & (0xFFFF as uint32);
+        if (count == (0 as uint32)) {
+            return GFX_ERR_SHADER_LOAD_FAILED;
+        }
+        if (index + (count as uint64) > word_count) {
+            return GFX_ERR_SHADER_LOAD_FAILED;
+        }
+        if (opcode == (GFX_SPIRV_OP_ENTRY_POINT as uint32)) {
+            if (count < (4 as uint32)) {
+                return GFX_ERR_SHADER_LOAD_FAILED;
+            }
+            if (!found_entry) {
+                if (count < (5 as uint32)) {
+                    return GFX_ERR_SHADER_LOAD_FAILED;
+                }
+                let uint32 name0 = shader_read_u32_le(data, (index + (3 as uint64)) * (4 as uint64));
+                let uint32 name1 = shader_read_u32_le(data, (index + (4 as uint64)) * (4 as uint64));
+                if (name0 != GFX_SPIRV_MAIN_WORD0 || name1 != (0 as uint32)) {
+                    return GFX_ERR_SHADER_LOAD_FAILED;
+                }
+                entry_model = shader_read_u32_le(data, (index + (1 as uint64)) * (4 as uint64));
+                found_entry = true;
+            }
+        } else if (opcode == (GFX_SPIRV_OP_FUNCTION as uint32)) {
+            found_function = true;
+        }
+        index = index + (count as uint64);
+    }
+    if (!found_entry || !found_function) {
+        return GFX_ERR_SHADER_LOAD_FAILED;
+    }
+
+    var int32 actual_stage = (0 - 1) as int32;
+    if (entry_model == (0 as uint32)) {
+        actual_stage = GFX_SHADER_STAGE_VERTEX;
+    } else if (entry_model == (4 as uint32)) {
+        actual_stage = GFX_SHADER_STAGE_FRAGMENT;
+    } else if (entry_model == (5 as uint32)) {
+        actual_stage = GFX_SHADER_STAGE_COMPUTE;
+    } else {
+        (*out_code) = entry_model as int32;
+        return GFX_ERR_UNSUPPORTED;
+    }
+    if (requested_stage >= (0 as int32) && requested_stage != actual_stage) {
+        (*out_code) = actual_stage;
+        return GFX_ERR_INVALID_ARGUMENT;
+    }
+    (*out_stage) = actual_stage;
+    return GFX_ERR_NONE;
+}
+
+// Shared path once bytes are available in memory. Validation runs before any
+// driver call; on driver failure the temporary word buffer is released and no
+// partial module is retained.
+void function shader_load_bytes(
+    borrow mut ptr GfxShaderState state,
+    borrow mut ptr GfxDeviceState device,
+    int32 requested_stage,
+    borrow ptr uint8 data,
+    uint64 size
+) {
+    var int32 actual_stage = (0 - 1) as int32;
+    var int32 code = 0 as int32;
+    let int32 validate_kind = shader_validate_spirv(
+        data, size, requested_stage, &actual_stage, &code
+    );
+    if (validate_kind != GFX_ERR_NONE) {
+        shader_fail(state, validate_kind, code);
+        return;
+    }
+    let int wc = (size / (4 as uint64)) as int;
+    var ptr uint32 words = memory.allocate<uint32>(sizeof(uint32) * wc);
+    if (words == nullptr) {
+        shader_fail(state, GFX_ERR_OUT_OF_MEMORY, 0 as int32);
+        return;
+    }
+    var int w = 0;
+    while (w < wc) {
+        let uint64 byte_offset = (w as uint64) * (4 as uint64);
+        words[w] = shader_read_u32_le(data, byte_offset);
+        w = w + 1;
+    }
+
+    var vt.VkShaderModuleCreateInfo info = vt.VkShaderModuleCreateInfo {
+        sType: vt.VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        pNext: nullptr,
+        flags: 0 as uint32,
+        codeSize: size,
+        pCode: words
+    };
+    let vk.PFN_vkCreateShaderModule fn_create = (*device).dispatch.pfn_create_shader_module;
+    if (fn_create == nullptr) {
+        memory.deallocate(words);
+        shader_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+        return;
+    }
+    @Nullable var vt.VkShaderModule created_module = nullptr;
+    let int32 res = fn_create((*device).device, &info, nullptr, &created_module) as int32;
+    memory.deallocate(words);
+    if (res != vt.VK_SUCCESS) {
+        let int32 mapped = map_creation_error(res);
+        if (mapped == GFX_ERR_UNKNOWN) {
+            shader_fail(state, GFX_ERR_SHADER_LOAD_FAILED, res);
+        } else {
+            shader_fail(state, mapped, res);
+        }
+        return;
+    }
+
+    (*state).device_owner = (&*device) as ptr void;
+    (*state).device = (*device).device;
+    (*state).dispatch = (*device).dispatch;
+    (*state).ext = (*device).ext;
+    (*state).shader_module = created_module;
+    (*state).stage = actual_stage;
+    (*state).word_count = (size / (4 as uint64)) as uint32;
+    (*state).alive = true;
+    (*state).destroyed = false;
+    shader_clear_error(state);
+}
+
+public void function shader_init_invalid(borrow mut ptr GfxShaderState state) {
+    shader_reset(state);
+    (*state).destroyed = true;
+    (*state).error_kind = GFX_ERR_INVALID_STATE;
+}
+
+public void function shader_init_from_bytes(
+    borrow mut ptr GfxShaderState state,
+    borrow mut ptr GfxDeviceState device,
+    int32 requested_stage,
+    borrow ptr uint8 data,
+    uint64 size
+) {
+    shader_reset(state);
+    if (!device_is_valid(device)) {
+        shader_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    if (requested_stage < GFX_SHADER_STAGE_VERTEX ||
+        requested_stage > GFX_SHADER_STAGE_COMPUTE) {
+        shader_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    if (data == nullptr) {
+        shader_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    shader_load_bytes(state, device, requested_stage, data, size);
+}
+
+public void function shader_init_from_path(
+    borrow mut ptr GfxShaderState state,
+    borrow mut ptr GfxDeviceState device,
+    string path
+) {
+    shader_reset(state);
+    if (!device_is_valid(device)) {
+        shader_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    let result.Result<list.List<uint8>, int> loaded = fs.read_bytes(path);
+    switch (loaded) {
+        case Result.Ok(list.List<uint8> raw_bytes): {
+            var list.List<uint8> buf = raw_bytes;
+            let int byte_len = list.list_len<uint8>(&buf);
+            if (byte_len <= 0) {
+                shader_fail(state, GFX_ERR_SHADER_LOAD_FAILED, 0 as int32);
+                return;
+            }
+            var ptr uint8 data = memory.allocate<uint8>(byte_len);
+            if (data == nullptr) {
+                shader_fail(state, GFX_ERR_OUT_OF_MEMORY, 0 as int32);
+                return;
+            }
+            var int i = 0;
+            while (i < byte_len) {
+                data[i] = list.list_get<uint8>(&buf, i);
+                i = i + 1;
+            }
+            shader_load_bytes(state, device, (0 - 1) as int32, data, byte_len as uint64);
+            memory.deallocate(data);
+        }
+        case Result.Err(int err): {
+            shader_fail(state, GFX_ERR_SHADER_LOAD_FAILED, err as int32);
+        }
+    }
+}
+
+public void function shader_destroy(borrow mut ptr GfxShaderState state) {
+    if ((*state).destroyed) {
+        return;
+    }
+    (*state).destroyed = true;
+    (*state).alive = false;
+    if ((*state).shader_module != nullptr && (*state).device != nullptr) {
+        let vk.PFN_vkDestroyShaderModule fn_destroy = (*state).dispatch.pfn_destroy_shader_module;
+        if (fn_destroy != nullptr) {
+            fn_destroy((*state).device, (*state).shader_module, nullptr);
+        }
+    }
+    (*state).shader_module = nullptr;
+}
+
+public bool function shader_is_valid(borrow ptr GfxShaderState state) {
+    return (*state).alive && !(*state).destroyed && (*state).shader_module != nullptr;
+}
+
+public int32 function shader_error_kind(borrow ptr GfxShaderState state) {
+    return (*state).error_kind;
+}
+
+public int32 function shader_error_code(borrow ptr GfxShaderState state) {
+    return (*state).error_code;
+}
+
+public int32 function shader_stage(borrow ptr GfxShaderState state) {
+    return (*state).stage;
+}
+
+public uint32 function shader_word_count(borrow ptr GfxShaderState state) {
+    return (*state).word_count;
 }

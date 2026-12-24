@@ -48,6 +48,9 @@ int function main() {
     let gbuf.ResourceStats bstats = stats;
     print(bstats.live_buffers);
 
+    let gshader.ShaderStage stage = gfx.ShaderStage.Vertex;
+    print(stage == gfx.ShaderStage.Vertex);
+
     print(vk.is_compiled_in());
     print(vk.backend_name());
     return 0;
