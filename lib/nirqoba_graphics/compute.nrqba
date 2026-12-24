@@ -6,7 +6,64 @@ import nirqoba_graphics as gfx;
 
 public type GraphicsError = gfx.GraphicsError;
 public type ErrorKind = gfx.ErrorKind;
+public type BufferKind = gfx.BufferKind;
+public type BufferDesc = gfx.BufferDesc;
+public type Buffer = gfx.Buffer;
+public type ResourceStats = gfx.ResourceStats;
+public type Shader = gfx.Shader;
+public type ShaderStage = gfx.ShaderStage;
+public type DescriptorKind = gfx.DescriptorKind;
+public type DescriptorBindingDesc = gfx.DescriptorBindingDesc;
+public type BindGroupLayoutDesc = gfx.BindGroupLayoutDesc;
+public type BindGroupLayout = gfx.BindGroupLayout;
+public type PipelineLayout = gfx.PipelineLayout;
+public type BindGroup = gfx.BindGroup;
+public type PipelineCache = gfx.PipelineCache;
+public type Pipeline = gfx.Pipeline;
+public type CommandEncoder = gfx.CommandEncoder;
 
 public int32 function compute_module_version() {
-    return 1 as int32;
+    return 2 as int32;
+}
+
+// Host-visible storage buffer description for compute inputs and results.
+public gfx.BufferDesc function storage_buffer_desc(uint64 size) {
+    return gfx.storage_buffer_desc(size);
+}
+
+public gfx.Buffer function create_storage_buffer(
+    borrow ptr gfx.Device device,
+    uint64 size
+) {
+    return gfx.create_storage_buffer(device, size);
+}
+
+public gfx.BindGroupLayoutDesc function empty_bind_group_layout_desc() {
+    return gfx.empty_bind_group_layout_desc();
+}
+
+public void function bind_group_layout_add_binding(
+    borrow mut ptr gfx.BindGroupLayoutDesc desc,
+    uint32 binding,
+    gfx.DescriptorKind kind,
+    gfx.ShaderStage stage
+) {
+    gfx.bind_group_layout_add_binding(desc, binding, kind, stage);
+}
+
+public gfx.Pipeline function create_compute_pipeline(
+    borrow ptr gfx.Device device,
+    borrow ptr Shader shader,
+    borrow ptr PipelineLayout layout
+) {
+    return (*device).create_compute_pipeline(shader, layout);
+}
+
+public gfx.Pipeline function create_compute_pipeline_cached(
+    borrow ptr gfx.Device device,
+    borrow ptr Shader shader,
+    borrow ptr PipelineLayout layout,
+    borrow ptr PipelineCache cache
+) {
+    return (*device).create_compute_pipeline_cached(shader, layout, cache);
 }

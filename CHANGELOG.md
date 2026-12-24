@@ -284,6 +284,26 @@ uses its own release version, independent of the Nirqoba compiler version.
   sprite pipeline, material parameter updates through an existing pipeline
   and bind group, a fullscreen composite sampling one target into another,
   pixel readbacks, planner accessors, and teardown resource statistics.
+- Phase 7 compute pipeline foundation: `storage_buffer_desc(size)` and
+  `create_storage_buffer(device, size)` for host-visible storage buffers;
+  `Device.create_compute_pipeline(shader, layout)` and
+  `create_compute_pipeline_cached(shader, layout, cache)` reusing the
+  pipeline cache, with compute push-constant stage flags on pipeline layouts;
+  `Pipeline.is_compute()`. The compute shader module
+  `tests/shaders/compute_fill.spv` declares a storage-buffer runtime array at
+  set 0 binding 0, one float push-constant addend, and local size 4x1x1.
+  `nirqoba_graphics.compute` is now module version 2 and re-exports the
+  buffer, shader, binding, pipeline, cache, and encoder types plus
+  storage-buffer, bind-group-layout, plain compute pipeline, and cached
+  compute pipeline wrappers. This milestone adds pipeline creation and
+  descriptor setup only; dispatch, synchronization, and readback follow in a
+  separate change.
+- Phase 7 compute pipeline validation: `tests/compute_pipeline.nrqba` runs 117
+  checks covering compute-stage detection, storage bind group and pipeline
+  layout setup, host-visible storage buffer helpers, plain and cached compute
+  pipeline creation, compute submodule wrappers, graphics/compute stage
+  mismatch rejection in both directions, stale shader/layout/cache handles,
+  resource statistics, dead-device helpers, and full teardown.
 
 ### Fixed
 

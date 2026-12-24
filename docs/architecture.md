@@ -386,6 +386,36 @@ from `win32.vulkan`.
   composited again. Pixel and depth readbacks, resource statistics, and
   planner accessors are all asserted.
 
+## Compute pipeline foundation (Phase 7)
+
+- Compute pipelines reuse `GfxPipelineState` and the public `Pipeline` handle
+  with an `is_compute` flag. `Device.create_compute_pipeline(shader, layout)`
+  and `Device.create_compute_pipeline_cached(shader, layout, cache)` validate
+  the device, layout, compute-stage shader, device identity, compute
+  capability, and core entry points before calling `vkCreateComputePipelines`.
+  Uncached creation uses a transient pipeline cache exactly like graphics
+  pipeline creation; cached creation uses the caller's cache.
+  `Pipeline.is_compute()` distinguishes the two pipeline families. Compute
+  pipelines report no depth, `Rgba8Unorm` color format, and `TriangleList`
+  topology as inert defaults.
+- `pipeline_layout_finish` declares push-constant ranges for the vertex,
+  fragment, and compute stages together, so one pipeline layout works for
+  either pipeline family. Bind group layouts accept storage-buffer bindings at
+  the compute stage, and `BindGroup.update_buffer` requires a
+  `BufferKind.Storage` buffer for a storage-buffer binding.
+- `storage_buffer_desc(size)` returns a host-visible `BufferKind.Storage`
+  description and `create_storage_buffer(device, size)` allocates it through
+  the device. `nirqoba_graphics.compute` (module version 2) re-exports the
+  related types and adds wrappers for storage buffers, bind-group layout
+  entries, and plain/cached compute pipelines.
+- `tests/shaders/compute_fill.spv` is assembled by `tools/make_spirv.py`. It
+  declares set 0 binding 0 as a storage-buffer runtime array of `float`. With
+  local size (4, 1, 1), each invocation writes
+  `float(gl_GlobalInvocationID.x) + push_constant.addend` to the element at
+  the same index. Only pipeline creation and descriptor setup are part of this
+  milestone: the encoder does not yet record compute dispatch or
+  compute-to-graphics barriers, and there is no compute readback helper yet.
+
 ## Error and naming conventions
 
 - Functions that can fail return `GraphicsError` or write one through an output

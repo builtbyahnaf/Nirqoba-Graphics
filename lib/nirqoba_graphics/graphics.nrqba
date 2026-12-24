@@ -617,6 +617,12 @@ public BufferDesc function buffer_desc(uint64 size, BufferKind kind, bool host_v
     return BufferDesc { size: size, kind: kind, host_visible: host_visible };
 }
 
+// Host-visible storage buffer description used by compute dispatch and
+// readback. The size must be a non-zero multiple of four bytes.
+public BufferDesc function storage_buffer_desc(uint64 size) {
+    return buffer_desc(size, BufferKind.Storage, true);
+}
+
 public ImageDesc function image_desc(
     int32 width,
     int32 height,
@@ -1906,6 +1912,66 @@ public class Device {
                     &*fs_in,
                     &*cache_in,
                     &input
+                );
+            } else {
+                internal.pipeline_init_invalid(pipeline_state);
+            }
+        }
+        return Pipeline { state: pipeline_state };
+    }
+
+    public function create_compute_pipeline(
+        borrow ptr Shader shader,
+        borrow ptr PipelineLayout layout
+    ) -> Pipeline {
+        var ptr internal.GfxPipelineState pipeline_state =
+            memory.allocate<internal.GfxPipelineState>(
+                sizeof(internal.GfxPipelineState)
+            );
+        if (pipeline_state != nullptr) {
+            if (self.state != nullptr && (*shader).state != nullptr &&
+                (*layout).state != nullptr) {
+                let ptr internal.GfxPipelineLayoutState layout_in =
+                    &*(*layout).state;
+                let ptr internal.GfxShaderState shader_in =
+                    &*(*shader).state;
+                internal.pipeline_init_compute(
+                    pipeline_state,
+                    &*self.state,
+                    &*layout_in,
+                    &*shader_in
+                );
+            } else {
+                internal.pipeline_init_invalid(pipeline_state);
+            }
+        }
+        return Pipeline { state: pipeline_state };
+    }
+
+    public function create_compute_pipeline_cached(
+        borrow ptr Shader shader,
+        borrow ptr PipelineLayout layout,
+        borrow ptr PipelineCache cache
+    ) -> Pipeline {
+        var ptr internal.GfxPipelineState pipeline_state =
+            memory.allocate<internal.GfxPipelineState>(
+                sizeof(internal.GfxPipelineState)
+            );
+        if (pipeline_state != nullptr) {
+            if (self.state != nullptr && (*cache).state != nullptr &&
+                (*shader).state != nullptr && (*layout).state != nullptr) {
+                let ptr internal.GfxPipelineCacheState cache_in =
+                    &*(*cache).state;
+                let ptr internal.GfxPipelineLayoutState layout_in =
+                    &*(*layout).state;
+                let ptr internal.GfxShaderState shader_in =
+                    &*(*shader).state;
+                internal.pipeline_init_compute_cached(
+                    pipeline_state,
+                    &*self.state,
+                    &*layout_in,
+                    &*shader_in,
+                    &*cache_in
                 );
             } else {
                 internal.pipeline_init_invalid(pipeline_state);
@@ -3211,6 +3277,10 @@ public class Pipeline {
 
     public function is_cached() -> bool {
         return self.state != nullptr && internal.pipeline_from_cache(&*self.state);
+    }
+
+    public function is_compute() -> bool {
+        return self.state != nullptr && internal.pipeline_is_compute(&*self.state);
     }
 
     public function destroy() -> void {
@@ -4720,6 +4790,11 @@ impl Drop for Material {
             self.destroy();
         }
     }
+}
+
+// Creates a host-visible storage buffer of `size` bytes through the device.
+public Buffer function create_storage_buffer(borrow ptr Device device, uint64 size) {
+    return (*device).create_buffer(storage_buffer_desc(size));
 }
 
 // Creates a unit quad mesh with vertex layout position_uv (stride 20 bytes:

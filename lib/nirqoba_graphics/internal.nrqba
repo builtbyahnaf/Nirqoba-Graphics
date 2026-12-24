@@ -458,7 +458,8 @@ vk_ext.GfxVkDeviceExt function empty_device_ext() {
         pfn_cmd_bind_vertex_buffers: nullptr,
         pfn_cmd_bind_index_buffer: nullptr,
         pfn_cmd_bind_descriptor_sets: nullptr,
-        pfn_cmd_draw_indexed: nullptr
+        pfn_cmd_draw_indexed: nullptr,
+        pfn_create_compute_pipelines: nullptr
     };
 }
 
@@ -508,7 +509,8 @@ bool function device_ext_complete(borrow ptr vk_ext.GfxVkDeviceExt ext) {
         (*ext).pfn_cmd_bind_vertex_buffers != nullptr &&
         (*ext).pfn_cmd_bind_index_buffer != nullptr &&
         (*ext).pfn_cmd_bind_descriptor_sets != nullptr &&
-        (*ext).pfn_cmd_draw_indexed != nullptr;
+        (*ext).pfn_cmd_draw_indexed != nullptr &&
+        (*ext).pfn_create_compute_pipelines != nullptr;
 }
 
 string_owned function record_name(borrow ptr GfxAdapterRecord record) {
@@ -5300,7 +5302,8 @@ void function pipeline_layout_finish(
     var int32 layout_res = 0 as int32;
     if ((*state).push_constant_size > (0 as uint32)) {
         var vt.VkPushConstantRange push_range = vt.VkPushConstantRange {
-            stageFlags: vt.VK_SHADER_STAGE_VERTEX_BIT | vt.VK_SHADER_STAGE_FRAGMENT_BIT,
+            stageFlags: vt.VK_SHADER_STAGE_VERTEX_BIT |
+                vt.VK_SHADER_STAGE_FRAGMENT_BIT | vt.VK_SHADER_STAGE_COMPUTE_BIT,
             offset: 0 as uint32,
             size: (*state).push_constant_size
         };
@@ -6410,6 +6413,7 @@ public struct GfxPipelineState {
     public int32 color_format;
     public bool uses_depth;
     public int32 topology;
+    public bool is_compute;
     public bool from_cache;
     public bool alive;
     public bool destroyed;
@@ -6433,6 +6437,7 @@ void function pipeline_reset(borrow mut ptr GfxPipelineState state) {
     (*state).color_format = GFX_IMAGE_FORMAT_RGBA8_UNORM;
     (*state).uses_depth = false;
     (*state).topology = GFX_TOPOLOGY_TRIANGLE_LIST;
+    (*state).is_compute = false;
     (*state).from_cache = false;
     (*state).alive = false;
     (*state).destroyed = false;
@@ -6879,6 +6884,114 @@ void function pipeline_build(
     (*state).error_code = 0 as int32;
 }
 
+void function pipeline_build_compute(
+    borrow mut ptr GfxPipelineState state,
+    borrow mut ptr GfxDeviceState device,
+    borrow ptr GfxPipelineLayoutState layout,
+    borrow ptr GfxShaderState shader,
+    vt.VkPipelineCache cache,
+    bool from_cache
+) {
+    pipeline_reset(state);
+    if (!device_is_valid(device)) {
+        pipeline_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    if (!pipeline_layout_is_valid(layout)) {
+        pipeline_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    if ((*layout).device != (*device).device) {
+        pipeline_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    if (!shader_is_valid(shader)) {
+        pipeline_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    if ((*shader).device != (*device).device) {
+        pipeline_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    if ((*shader).stage != GFX_SHADER_STAGE_COMPUTE) {
+        pipeline_fail(state, GFX_ERR_INVALID_ARGUMENT, (*shader).stage);
+        return;
+    }
+    if (!(*device).supports_compute) {
+        pipeline_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+        return;
+    }
+    if ((*device).ext.pfn_create_compute_pipelines == nullptr ||
+        (*device).dispatch.pfn_destroy_pipeline == nullptr) {
+        pipeline_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+        return;
+    }
+
+    var vt.VkPipelineShaderStageCreateInfo stage_info =
+        vt.VkPipelineShaderStageCreateInfo {
+            sType: vt.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            pNext: nullptr,
+            flags: 0 as uint32,
+            stage: vt.VK_SHADER_STAGE_COMPUTE_BIT,
+            shader_module: (*shader).shader_module,
+            pName: "main" as vt.CStr,
+            pSpecializationInfo: nullptr
+        };
+    var vt.VkComputePipelineCreateInfo cp_info = vt.VkComputePipelineCreateInfo {
+        sType: vt.VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        pNext: nullptr,
+        flags: 0 as uint32,
+        stage: stage_info,
+        layout: (*layout).layout,
+        basePipelineHandle: nullptr,
+        basePipelineIndex: (0 - 1) as int32
+    };
+
+    @Nullable var vt.VkPipeline created_pipeline = nullptr;
+    let vk_ext.GfxPfnCreateComputePipelines fn_create =
+        (*device).ext.pfn_create_compute_pipelines;
+    let int32 res = fn_create(
+        (*device).device, cache, 1 as uint32, &cp_info, nullptr, &created_pipeline
+    ) as int32;
+    if (res != vt.VK_SUCCESS || created_pipeline == nullptr) {
+        let int32 mapped = map_creation_error(res);
+        if (mapped == GFX_ERR_UNKNOWN) {
+            pipeline_fail(state, GFX_ERR_PIPELINE_CREATION_FAILED, res);
+        } else {
+            pipeline_fail(state, mapped, res);
+        }
+        return;
+    }
+
+    (*state).device_owner = (&*device) as ptr void;
+    (*state).device = (*device).device;
+    (*state).dispatch = (*device).dispatch;
+    (*state).ext = (*device).ext;
+    (*state).pipeline = created_pipeline;
+    (*state).vk_layout = (*layout).layout;
+    (*state).push_constant_size = (*layout).push_constant_size;
+    (*state).set_count = (*layout).set_count;
+    var int si = 0;
+    while (si < 3) {
+        if (si < ((*layout).set_count as int)) {
+            (*state).set_serials[si] = (*layout).sets[si].serial;
+        } else {
+            (*state).set_serials[si] = 0 as uint64;
+        }
+        si = si + 1;
+    }
+    (*state).vertex_binding_mask = 0 as uint32;
+    (*state).color_format = GFX_IMAGE_FORMAT_RGBA8_UNORM;
+    (*state).uses_depth = false;
+    (*state).topology = GFX_TOPOLOGY_TRIANGLE_LIST;
+    (*state).is_compute = true;
+    (*state).from_cache = from_cache;
+    (*state).alive = true;
+    (*state).destroyed = false;
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
 public void function pipeline_init(
     borrow mut ptr GfxPipelineState state,
     borrow mut ptr GfxDeviceState device,
@@ -6942,6 +7055,63 @@ public void function pipeline_init_cached(
     );
 }
 
+public void function pipeline_init_compute(
+    borrow mut ptr GfxPipelineState state,
+    borrow mut ptr GfxDeviceState device,
+    borrow ptr GfxPipelineLayoutState layout,
+    borrow ptr GfxShaderState shader
+) {
+    pipeline_reset(state);
+    if (!device_is_valid(device)) {
+        pipeline_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    var GfxPipelineCacheState transient_cache = GfxPipelineCacheState {
+        device_owner: nullptr,
+        device: nullptr,
+        dispatch: empty_device_dispatch(),
+        ext: empty_device_ext(),
+        cache: nullptr,
+        alive: false,
+        destroyed: false,
+        error_kind: GFX_ERR_NONE,
+        error_code: 0 as int32
+    };
+    pipeline_cache_init(&transient_cache, device);
+    if (!pipeline_cache_is_valid(&transient_cache)) {
+        let int32 kind = pipeline_cache_error_kind(&transient_cache);
+        let int32 code = pipeline_cache_error_code(&transient_cache);
+        pipeline_cache_destroy(&transient_cache);
+        pipeline_fail(state, kind, code);
+        return;
+    }
+    pipeline_build_compute(
+        state, device, layout, shader, transient_cache.cache, false
+    );
+    pipeline_cache_destroy(&transient_cache);
+}
+
+public void function pipeline_init_compute_cached(
+    borrow mut ptr GfxPipelineState state,
+    borrow mut ptr GfxDeviceState device,
+    borrow ptr GfxPipelineLayoutState layout,
+    borrow ptr GfxShaderState shader,
+    borrow ptr GfxPipelineCacheState cache
+) {
+    pipeline_reset(state);
+    if (!device_is_valid(device)) {
+        pipeline_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    if (!pipeline_cache_is_valid(cache) || (*cache).device != (*device).device) {
+        pipeline_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    pipeline_build_compute(
+        state, device, layout, shader, (*cache).cache, true
+    );
+}
+
 public void function pipeline_destroy(borrow mut ptr GfxPipelineState state) {
     if ((*state).destroyed) {
         return;
@@ -6964,6 +7134,7 @@ public void function pipeline_destroy(borrow mut ptr GfxPipelineState state) {
     (*state).set_serials[1] = 0 as uint64;
     (*state).set_serials[2] = 0 as uint64;
     (*state).vertex_binding_mask = 0 as uint32;
+    (*state).is_compute = false;
 }
 
 public bool function pipeline_is_valid(borrow ptr GfxPipelineState state) {
@@ -6992,6 +7163,10 @@ public int32 function pipeline_topology(borrow ptr GfxPipelineState state) {
 
 public bool function pipeline_from_cache(borrow ptr GfxPipelineState state) {
     return (*state).from_cache;
+}
+
+public bool function pipeline_is_compute(borrow ptr GfxPipelineState state) {
+    return (*state).is_compute;
 }
 // ---------------------------------------------------------------------------
 // Render targets

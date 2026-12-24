@@ -44,6 +44,14 @@ passes in the compiled order on real Vulkan hardware, shares one mesh across
 a material pipeline and a sprite pipeline, and composites one target into
 another.
 
+Phase 7 validation (in progress) adds compute pipeline creation and descriptor
+setup on real Vulkan hardware: compute-stage shader loading, storage-buffer
+bind groups and pipeline layouts with compute push-constant ranges, storage
+buffer allocation helpers, plain and cached compute pipelines, the compute
+submodule wrappers, and cross-stage and stale-handle rejection. Compute
+dispatch, compute-to-graphics synchronization, and compute readback are not yet
+part of this phase's validation.
+
 Shader test assets are committed SPIR-V binaries under `tests/shaders/`
 assembled by the committed Python helper `tools/make_spirv.py`; no `glslc` or
 `spirv-val` is required or available on the validation machine.
@@ -279,6 +287,22 @@ Phase 6 (`math_camera.nrqba`, `render_target.nrqba`,
   readbacks, planner accessors, dead-plan behavior, and resource statistics
   are asserted.
 
+Phase 7 (`compute_pipeline.nrqba` so far):
+
+- `compute_pipeline` (117 checks): `compute_fill.spv` loads as a compute-stage
+  shader; storage-buffer descriptions and `create_storage_buffer` produce
+  host-visible `Storage` buffers; a storage-buffer bind group layout at the
+  compute stage builds a one-set pipeline layout with a four-byte push-constant
+  range; binding the storage buffer marks the group complete while a wrong
+  buffer kind or unknown binding is rejected as `InvalidArgument`; plain and
+  cached compute pipelines are valid, report `is_compute()`, and leave
+  resource statistics unchanged; compute and graphics pipelines reject shaders
+  from the wrong stage in both directions; destroyed shader, layout, and cache
+  handles fail as `InvalidState`; every compute-submodule v2 wrapper creates
+  valid handles; destroying all handles restores live resource counters while
+  cumulative allocation counters stay monotonic; and post-device-teardown
+  creation reports `InvalidState` on returned handles.
+
 Hardware note (validated Intel Iris Xe, UMA): all buffer kinds selected memory
 type index `1`, which is both `DEVICE_LOCAL` and `HOST_VISIBLE` (and coherent).
 Mapping and host access therefore use the direct path on this adapter, and the
@@ -303,8 +327,10 @@ other GPU, operating system, or Vulkan driver has been tested.
 - Pipeline and bind group limits are fixed for this release: at most 4 vertex
   bindings and 8 vertex attributes per pipeline, 8 descriptor bindings per
   bind group layout, 3 descriptor sets per pipeline layout, and 8 render
-  passes per command encoder. No dynamic rendering, storage images, or
-  compute pipelines are exposed yet.
+  passes per command encoder. No dynamic rendering or storage images are
+  exposed yet. Compute pipelines can be created and given a storage-buffer
+  bind group, but the encoder does not yet record compute dispatch,
+  compute-to-graphics barriers, or compute readback.
 - The render graph is a planner only: it computes execution order,
   dependencies, and an image-layout transition plan, but inserts no barriers
   and allocates no transient or aliased resources. Applications record passes
@@ -318,8 +344,8 @@ other GPU, operating system, or Vulkan driver has been tested.
   is no batching or instanced material path.
 - 2D drawing consists of the shared quad mesh and clip-space transform/tint
   push constants; there is no sprite batch, atlas, or text renderer, and no
-  alpha blending. Compute pipelines, device feature selection, mipmaps, and
-  post-processing are not implemented yet.
+  alpha blending. Compute dispatch and readback, device feature selection,
+  mipmaps, and post-processing are not implemented yet.
 - Buffer and image memory is one allocation per resource (no sub-allocation).
 - Deferred tracking holds at most 64 parked resources and 16 pending
   transfers; when the deferred table is full the device flushes before parking.

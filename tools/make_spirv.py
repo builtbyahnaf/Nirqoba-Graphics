@@ -32,6 +32,7 @@ OP_TYPE_MATRIX = 24
 OP_TYPE_IMAGE = 25
 OP_TYPE_SAMPLER = 26
 OP_TYPE_SAMPLED_IMAGE = 27
+OP_TYPE_RUNTIME_ARRAY = 29
 OP_TYPE_STRUCT = 30
 OP_TYPE_POINTER = 32
 OP_TYPE_FUNCTION = 33
@@ -66,17 +67,21 @@ SC_INPUT = 1
 SC_UNIFORM = 2
 SC_OUTPUT = 3
 SC_PUSH_CONSTANT = 9
+SC_STORAGE_BUFFER = 12
 
 # Execution models.
 EM_VERTEX = 0
 EM_FRAGMENT = 4
+EM_COMPUTE = 5
 
 # Execution modes.
 EXEC_ORIGIN_UPPER_LEFT = 7
+EXEC_LOCAL_SIZE = 17
 
 # Decorations.
 DEC_BLOCK = 2
 DEC_COL_MAJOR = 5
+DEC_ARRAY_STRIDE = 6
 DEC_MATRIX_STRIDE = 7
 DEC_BUILTIN = 11
 DEC_LOCATION = 30
@@ -86,6 +91,7 @@ DEC_OFFSET = 35
 
 # Built-ins.
 BI_POSITION = 0
+BI_GLOBAL_INVOCATION_ID = 28
 BI_VERTEX_INDEX = 42
 
 # GLSL.std.450 extended instruction numbers.
@@ -969,6 +975,74 @@ def build_sprite_fragment():
     return b.finish(w)
 
 
+def build_compute_fill():
+    """Compute shader writing index + addend into a storage buffer.
+
+    Set 0 binding 0 is a storage buffer holding one runtime array of float
+    (array stride 4, Block layout). The push constant block holds one float
+    `addend` at byte offset 0. With local size (4, 1, 1), each invocation
+    writes `float(gl_GlobalInvocationID.x) + addend` to the element at the
+    same index.
+    """
+    b = Builder()
+    void_t = b.add_type(OP_TYPE_VOID)
+    uint_t = b.add_type(OP_TYPE_INT, 32, 0)
+    float_t = b.add_type(OP_TYPE_FLOAT, 32)
+    uvec3_t = b.add_type(OP_TYPE_VECTOR, uint_t, 3)
+    runtime_array_t = b.add_type(OP_TYPE_RUNTIME_ARRAY, float_t)
+    block_t = b.add_type(OP_TYPE_STRUCT, runtime_array_t)
+    ptr_sb_block = b.add_type(OP_TYPE_POINTER, SC_STORAGE_BUFFER, block_t)
+    ptr_sb_float = b.add_type(OP_TYPE_POINTER, SC_STORAGE_BUFFER, float_t)
+    push_t = b.add_type(OP_TYPE_STRUCT, float_t)
+    ptr_pc_push = b.add_type(OP_TYPE_POINTER, SC_PUSH_CONSTANT, push_t)
+    ptr_pc_float = b.add_type(OP_TYPE_POINTER, SC_PUSH_CONSTANT, float_t)
+    ptr_in_uvec3 = b.add_type(OP_TYPE_POINTER, SC_INPUT, uvec3_t)
+    fn_t = b.add_type(OP_TYPE_FUNCTION, void_t)
+
+    c_zero_u = b.add_const(uint_t, 0)
+
+    b.decorate(runtime_array_t, DEC_ARRAY_STRIDE, 4)
+    b.decorate(block_t, DEC_BLOCK)
+    b.member_decorate(block_t, 0, DEC_OFFSET, 0)
+    b.decorate(push_t, DEC_BLOCK)
+    b.member_decorate(push_t, 0, DEC_OFFSET, 0)
+
+    out_buffer = b.add_variable(ptr_sb_block, SC_STORAGE_BUFFER)
+    b.decorate(out_buffer, DEC_DESCRIPTOR_SET, 0)
+    b.decorate(out_buffer, DEC_BINDING, 0)
+    addend_block = b.add_variable(ptr_pc_push, SC_PUSH_CONSTANT)
+    gl_gid = b.add_variable(ptr_in_uvec3, SC_INPUT)
+    b.decorate(gl_gid, DEC_BUILTIN, BI_GLOBAL_INVOCATION_ID)
+
+    fn_id = b.new_id()
+    b.entry_point(
+        EM_COMPUTE, fn_id, "main", [out_buffer, addend_block, gl_gid],
+    )
+    b.execution_mode(fn_id, EXEC_LOCAL_SIZE, 4, 1, 1)
+
+    w = []
+    w += inst(OP_FUNCTION, void_t, fn_id, 0, fn_t)
+    w += inst(OP_LABEL, b.new_id())
+    gid = b.new_id()
+    emit_load(w, uvec3_t, gid, gl_gid)
+    index = b.new_id()
+    emit_extract(w, uint_t, index, gid, 0)
+    index_f = b.new_id()
+    w += inst(OP_CONVERT_U_TO_F, float_t, index_f, index)
+    addend_ptr = b.new_id()
+    w += inst(OP_ACCESS_CHAIN, ptr_pc_float, addend_ptr, addend_block, c_zero_u)
+    addend = b.new_id()
+    emit_load(w, float_t, addend, addend_ptr)
+    value = b.new_id()
+    w += inst(OP_FADD, float_t, value, index_f, addend)
+    elem_ptr = b.new_id()
+    w += inst(OP_ACCESS_CHAIN, ptr_sb_float, elem_ptr, out_buffer, c_zero_u, index)
+    w += inst(OP_STORE, elem_ptr, value)
+    w += inst(OP_RETURN)
+    w += inst(OP_FUNCTION_END)
+    return b.finish(w)
+
+
 def to_bytes(words):
     return b"".join(struct.pack("<I", w & 0xFFFFFFFF) for w in words)
 
@@ -991,6 +1065,7 @@ def main():
         "material.frag.spv": build_material_fragment(),
         "sprite.vert.spv": build_sprite_vertex(),
         "sprite.frag.spv": build_sprite_fragment(),
+        "compute_fill.spv": build_compute_fill(),
         "unsupported_stage.spv": build_fullscreen_vertex(False, 3),
     }
     for name, words in modules.items():

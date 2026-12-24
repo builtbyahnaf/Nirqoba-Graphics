@@ -1,0 +1,436 @@
+import nirqoba_graphics as gfx;
+import nirqoba_graphics.compute as gcompute;
+
+// Compute pipeline foundation on real hardware: compute shader stage
+// detection, storage-buffer bind group and pipeline layout setup, storage
+// buffer helpers, compute pipeline creation both plain and cached, the
+// compute submodule wrappers, stage and stale-handle validation, resource
+// statistics, and full teardown. Dispatch is covered by the follow-up test.
+
+int function check(bool condition, int failures) {
+    print(condition);
+    if (!condition) {
+        return failures + 1;
+    }
+    return failures;
+}
+
+bool function stats_core_equal(gfx.ResourceStats a, gfx.ResourceStats b) {
+    return a.live_buffers == b.live_buffers &&
+        a.live_images == b.live_images &&
+        a.live_image_views == b.live_image_views &&
+        a.live_samplers == b.live_samplers &&
+        a.allocation_count == b.allocation_count &&
+        a.allocated_bytes == b.allocated_bytes &&
+        a.deferred_bytes == b.deferred_bytes &&
+        a.total_allocated_bytes == b.total_allocated_bytes;
+}
+
+int function main() {
+    var int failures = 0;
+
+    var gfx.Instance instance = gfx.Instance.create();
+    var gfx.Adapter adapter = instance.request_adapter();
+    var gfx.Device device = adapter.request_device();
+    if (!device.is_valid()) {
+        print("device-invalid");
+        return 1;
+    }
+
+    let gfx.ResourceStats base = device.resource_stats();
+    failures = check(
+        base.live_buffers == (0 as int64) &&
+        base.live_images == (0 as int64) &&
+        base.live_image_views == (0 as int64) &&
+        base.live_samplers == (0 as int64) &&
+        base.allocation_count == (0 as int64) &&
+        base.allocated_bytes == (0 as uint64) &&
+        base.deferred_bytes == (0 as uint64) &&
+        base.total_allocated_bytes == (0 as uint64),
+        failures
+    );
+    failures = check(gcompute.compute_module_version() == (2 as int32), failures);
+
+    // Host-visible storage buffer descriptions from the root and submodule.
+    let gfx.BufferDesc storage_desc = gfx.storage_buffer_desc(16 as uint64);
+    failures = check(storage_desc.size == (16 as uint64), failures);
+    failures = check(storage_desc.kind == gfx.BufferKind.Storage, failures);
+    failures = check(storage_desc.host_visible, failures);
+    let gcompute.BufferDesc wrapper_storage_desc =
+        gcompute.storage_buffer_desc(24 as uint64);
+    failures = check(wrapper_storage_desc.size == (24 as uint64), failures);
+    failures = check(
+        wrapper_storage_desc.kind == gfx.BufferKind.Storage, failures
+    );
+    failures = check(wrapper_storage_desc.host_visible, failures);
+
+    // Shaders: one compute module and graphics modules for stage rejection.
+    var gfx.Shader compute_sh = device.create_shader("tests/shaders/compute_fill.spv");
+    failures = check(compute_sh.is_valid(), failures);
+    failures = check(compute_sh.stage() == gfx.ShaderStage.Compute, failures);
+    failures = check(compute_sh.last_error().kind == gfx.ErrorKind.None, failures);
+    var gfx.Shader vs_full =
+        device.create_shader("tests/shaders/fullscreen.vert.spv");
+    var gfx.Shader fs_solid = device.create_shader("tests/shaders/solid.frag.spv");
+    failures = check(vs_full.is_valid() && fs_solid.is_valid(), failures);
+    failures = check(vs_full.stage() == gfx.ShaderStage.Vertex, failures);
+    failures = check(fs_solid.stage() == gfx.ShaderStage.Fragment, failures);
+
+    // Descriptor set layout with one storage-buffer binding visible to compute.
+    var gfx.BindGroupLayoutDesc storage_layout_desc =
+        gfx.empty_bind_group_layout_desc();
+    failures = check(storage_layout_desc.binding_count == (0 as int32), failures);
+    gfx.bind_group_layout_add_binding(
+        &storage_layout_desc,
+        0 as uint32,
+        gfx.DescriptorKind.StorageBuffer,
+        gfx.ShaderStage.Compute
+    );
+    failures = check(storage_layout_desc.binding_count == (1 as int32), failures);
+    failures = check(
+        storage_layout_desc.bindings[0].binding == (0 as uint32), failures
+    );
+    failures = check(
+        storage_layout_desc.bindings[0].kind == gfx.DescriptorKind.StorageBuffer,
+        failures
+    );
+    failures = check(
+        storage_layout_desc.bindings[0].stage == gfx.ShaderStage.Compute,
+        failures
+    );
+    var gfx.BindGroupLayout storage_bgl =
+        device.create_bind_group_layout(storage_layout_desc);
+    failures = check(storage_bgl.is_valid(), failures);
+    failures = check(
+        storage_bgl.last_error().kind == gfx.ErrorKind.None, failures
+    );
+    failures = check(storage_bgl.binding_count() == (1 as int32), failures);
+
+    // Pipeline layout: set 0 is the storage binding, push constants are one
+    // float (four bytes) for the addend.
+    var gfx.PipelineLayout compute_layout =
+        device.create_pipeline_layout_1(&storage_bgl, 4 as uint32);
+    failures = check(compute_layout.is_valid(), failures);
+    failures = check(
+        compute_layout.last_error().kind == gfx.ErrorKind.None, failures
+    );
+    failures = check(compute_layout.set_layout_count() == (1 as int32), failures);
+    failures = check(
+        compute_layout.push_constant_size() == (4 as uint32), failures
+    );
+
+    // Storage buffer allocation through the helper.
+    var gfx.Buffer storage = gfx.create_storage_buffer(&device, 16 as uint64);
+    failures = check(storage.is_valid(), failures);
+    failures = check(storage.last_error().kind == gfx.ErrorKind.None, failures);
+    failures = check(storage.size() == (16 as uint64), failures);
+    failures = check(storage.kind() == gfx.BufferKind.Storage, failures);
+    failures = check(storage.is_host_visible(), failures);
+    let gfx.ResourceStats after_storage = device.resource_stats();
+    failures = check(
+        after_storage.live_buffers == base.live_buffers + (1 as int64), failures
+    );
+    failures = check(
+        after_storage.allocation_count == base.allocation_count + (1 as int64),
+        failures
+    );
+    failures = check(
+        after_storage.allocated_bytes > base.allocated_bytes, failures
+    );
+
+    // Bind group bound to set 0 of the compute layout.
+    var gfx.BindGroup group =
+        device.create_bind_group(&compute_layout, 0 as uint32);
+    failures = check(group.is_valid(), failures);
+    failures = check(group.last_error().kind == gfx.ErrorKind.None, failures);
+    failures = check(group.set_index() == (0 as uint32), failures);
+    failures = check(!group.is_complete(), failures);
+    let gfx.GraphicsError bind_storage = group.update_buffer(
+        0 as uint32, &storage, 0 as uint64, 0 as uint64
+    );
+    failures = check(bind_storage.kind == gfx.ErrorKind.None, failures);
+    failures = check(bind_storage.code == (0 as int32), failures);
+    failures = check(group.is_complete(), failures);
+    failures = check(group.last_error().kind == gfx.ErrorKind.None, failures);
+
+    // Wrong buffer kind and unknown binding are rejected.
+    var gfx.Buffer uniform_wrong = device.create_buffer(
+        gfx.buffer_desc(16 as uint64, gfx.BufferKind.Uniform, true)
+    );
+    failures = check(uniform_wrong.is_valid(), failures);
+    let gfx.GraphicsError wrong_kind = group.update_buffer(
+        0 as uint32, &uniform_wrong, 0 as uint64, 0 as uint64
+    );
+    failures = check(wrong_kind.kind == gfx.ErrorKind.InvalidArgument, failures);
+    failures = check(group.is_complete(), failures);
+    let gfx.GraphicsError missing_binding = group.update_buffer(
+        5 as uint32, &storage, 0 as uint64, 0 as uint64
+    );
+    failures = check(
+        missing_binding.kind == gfx.ErrorKind.InvalidArgument, failures
+    );
+    uniform_wrong.destroy();
+    failures = check(!uniform_wrong.is_valid(), failures);
+
+    let gfx.ResourceStats before_pipelines = device.resource_stats();
+    failures = check(
+        before_pipelines.live_buffers == base.live_buffers + (1 as int64),
+        failures
+    );
+
+    // Compute pipelines, plain and cached, do not change buffer/image stats.
+    var gfx.PipelineCache cache = device.create_pipeline_cache();
+    failures = check(cache.is_valid(), failures);
+    var gfx.Pipeline compute_pipe =
+        device.create_compute_pipeline(&compute_sh, &compute_layout);
+    failures = check(compute_pipe.is_valid(), failures);
+    failures = check(
+        compute_pipe.last_error().kind == gfx.ErrorKind.None, failures
+    );
+    failures = check(compute_pipe.is_compute(), failures);
+    failures = check(!compute_pipe.is_cached(), failures);
+    failures = check(!compute_pipe.uses_depth(), failures);
+    failures = check(
+        compute_pipe.color_format() == gfx.ImageFormat.Rgba8Unorm, failures
+    );
+    failures = check(
+        compute_pipe.topology() == gfx.PrimitiveTopology.TriangleList, failures
+    );
+    var gfx.Pipeline compute_cached =
+        device.create_compute_pipeline_cached(&compute_sh, &compute_layout, &cache);
+    failures = check(compute_cached.is_valid(), failures);
+    failures = check(
+        compute_cached.last_error().kind == gfx.ErrorKind.None, failures
+    );
+    failures = check(compute_cached.is_compute(), failures);
+    failures = check(compute_cached.is_cached(), failures);
+    let gfx.ResourceStats after_pipes = device.resource_stats();
+    failures = check(stats_core_equal(before_pipelines, after_pipes), failures);
+
+    // A compute pipeline requires a compute-stage shader.
+    var gfx.Pipeline bad_graphics_shader =
+        device.create_compute_pipeline(&vs_full, &compute_layout);
+    failures = check(!bad_graphics_shader.is_valid(), failures);
+    failures = check(
+        bad_graphics_shader.last_error().kind == gfx.ErrorKind.InvalidArgument,
+        failures
+    );
+    failures = check(!bad_graphics_shader.is_compute(), failures);
+    var gfx.Pipeline bad_cached_stage =
+        device.create_compute_pipeline_cached(&vs_full, &compute_layout, &cache);
+    failures = check(!bad_cached_stage.is_valid(), failures);
+    failures = check(
+        bad_cached_stage.last_error().kind == gfx.ErrorKind.InvalidArgument,
+        failures
+    );
+
+    // Graphics pipelines reject the compute module in either stage slot.
+    var gfx.PipelineDesc graphics_desc = gfx.default_pipeline_desc();
+    var gfx.Pipeline bad_vertex_stage = device.create_graphics_pipeline(
+        &compute_layout, &compute_sh, &fs_solid, graphics_desc
+    );
+    failures = check(!bad_vertex_stage.is_valid(), failures);
+    failures = check(
+        bad_vertex_stage.last_error().kind == gfx.ErrorKind.InvalidArgument,
+        failures
+    );
+    var gfx.Pipeline bad_fragment_stage = device.create_graphics_pipeline(
+        &compute_layout, &vs_full, &compute_sh, graphics_desc
+    );
+    failures = check(!bad_fragment_stage.is_valid(), failures);
+    failures = check(
+        bad_fragment_stage.last_error().kind == gfx.ErrorKind.InvalidArgument,
+        failures
+    );
+
+    // Stale shader, layout, and cache handles are invalid state.
+    var gfx.Shader dead_shader =
+        device.create_shader("tests/shaders/compute_fill.spv");
+    dead_shader.destroy();
+    var gfx.Pipeline dead_shader_pipe =
+        device.create_compute_pipeline(&dead_shader, &compute_layout);
+    failures = check(!dead_shader_pipe.is_valid(), failures);
+    failures = check(
+        dead_shader_pipe.last_error().kind == gfx.ErrorKind.InvalidState,
+        failures
+    );
+    var gfx.BindGroupLayout dead_bgl =
+        device.create_bind_group_layout(storage_layout_desc);
+    var gfx.PipelineLayout dead_layout =
+        device.create_pipeline_layout_1(&dead_bgl, 4 as uint32);
+    dead_layout.destroy();
+    var gfx.Pipeline dead_layout_pipe =
+        device.create_compute_pipeline(&compute_sh, &dead_layout);
+    failures = check(!dead_layout_pipe.is_valid(), failures);
+    failures = check(
+        dead_layout_pipe.last_error().kind == gfx.ErrorKind.InvalidState,
+        failures
+    );
+    dead_bgl.destroy();
+    var gfx.PipelineCache dead_cache = device.create_pipeline_cache();
+    dead_cache.destroy();
+    var gfx.Pipeline dead_cache_pipe = device.create_compute_pipeline_cached(
+        &compute_sh, &compute_layout, &dead_cache
+    );
+    failures = check(!dead_cache_pipe.is_valid(), failures);
+    failures = check(
+        dead_cache_pipe.last_error().kind == gfx.ErrorKind.InvalidState,
+        failures
+    );
+    let gfx.ResourceStats after_failures = device.resource_stats();
+    failures = check(stats_core_equal(before_pipelines, after_failures), failures);
+
+    // All compute submodule v2 wrappers produce working handles.
+    var gcompute.BindGroupLayoutDesc wrapper_layout_desc =
+        gcompute.empty_bind_group_layout_desc();
+    gcompute.bind_group_layout_add_binding(
+        &wrapper_layout_desc,
+        0 as uint32,
+        gfx.DescriptorKind.StorageBuffer,
+        gfx.ShaderStage.Compute
+    );
+    failures = check(wrapper_layout_desc.binding_count == (1 as int32), failures);
+    var gfx.BindGroupLayout wrapper_bgl =
+        device.create_bind_group_layout(wrapper_layout_desc);
+    var gfx.PipelineLayout wrapper_pl =
+        device.create_pipeline_layout_1(&wrapper_bgl, 4 as uint32);
+    var gfx.Buffer wrapper_buf =
+        gcompute.create_storage_buffer(&device, 16 as uint64);
+    failures = check(
+        wrapper_bgl.is_valid() && wrapper_pl.is_valid() && wrapper_buf.is_valid(),
+        failures
+    );
+    failures = check(
+        wrapper_buf.kind() == gfx.BufferKind.Storage &&
+        wrapper_buf.size() == (16 as uint64),
+        failures
+    );
+    var gfx.BindGroup wrapper_group =
+        device.create_bind_group(&wrapper_pl, 0 as uint32);
+    let gfx.GraphicsError wrapper_bind = wrapper_group.update_buffer(
+        0 as uint32, &wrapper_buf, 0 as uint64, 0 as uint64
+    );
+    failures = check(wrapper_bind.kind == gfx.ErrorKind.None, failures);
+    failures = check(wrapper_group.is_complete(), failures);
+    var gfx.Pipeline wrapper_pipe = gcompute.create_compute_pipeline(
+        &device, &compute_sh, &wrapper_pl
+    );
+    failures = check(wrapper_pipe.is_valid(), failures);
+    failures = check(wrapper_pipe.is_compute(), failures);
+    failures = check(!wrapper_pipe.is_cached(), failures);
+    var gfx.Pipeline wrapper_cached = gcompute.create_compute_pipeline_cached(
+        &device, &compute_sh, &wrapper_pl, &cache
+    );
+    failures = check(wrapper_cached.is_valid(), failures);
+    failures = check(wrapper_cached.is_compute(), failures);
+    failures = check(wrapper_cached.is_cached(), failures);
+    let gfx.ResourceStats with_wrapper_buf = device.resource_stats();
+    failures = check(
+        with_wrapper_buf.live_buffers == base.live_buffers + (2 as int64),
+        failures
+    );
+    failures = check(
+        with_wrapper_buf.allocated_bytes > before_pipelines.allocated_bytes,
+        failures
+    );
+
+    wrapper_cached.destroy();
+    wrapper_pipe.destroy();
+    wrapper_group.destroy();
+    wrapper_buf.destroy();
+    wrapper_pl.destroy();
+    wrapper_bgl.destroy();
+    failures = check(!wrapper_cached.is_valid(), failures);
+    failures = check(!wrapper_pipe.is_valid(), failures);
+    failures = check(!wrapper_pipe.is_compute(), failures);
+    failures = check(!wrapper_group.is_valid(), failures);
+    failures = check(!wrapper_buf.is_valid(), failures);
+    failures = check(!wrapper_pl.is_valid(), failures);
+    failures = check(!wrapper_bgl.is_valid(), failures);
+    let gfx.ResourceStats after_wrapper = device.resource_stats();
+    failures = check(
+        after_wrapper.live_buffers == base.live_buffers + (1 as int64), failures
+    );
+
+    // Release the primary handles before their layout, shaders, and device.
+    compute_cached.destroy();
+    compute_pipe.destroy();
+    group.destroy();
+    cache.destroy();
+    storage.destroy();
+    compute_layout.destroy();
+    storage_bgl.destroy();
+    compute_sh.destroy();
+    vs_full.destroy();
+    fs_solid.destroy();
+    bad_graphics_shader.destroy();
+    bad_cached_stage.destroy();
+    bad_vertex_stage.destroy();
+    bad_fragment_stage.destroy();
+    dead_shader_pipe.destroy();
+    dead_layout_pipe.destroy();
+    dead_cache_pipe.destroy();
+    dead_shader.destroy();
+    dead_layout.destroy();
+    dead_bgl.destroy();
+    dead_cache.destroy();
+
+    failures = check(!compute_pipe.is_valid(), failures);
+    failures = check(!compute_pipe.is_compute(), failures);
+    failures = check(
+        compute_pipe.last_error().kind == gfx.ErrorKind.None, failures
+    );
+    failures = check(!cache.is_valid(), failures);
+    failures = check(!group.is_valid(), failures);
+    failures = check(!storage.is_valid(), failures);
+    failures = check(!compute_layout.is_valid(), failures);
+    failures = check(!storage_bgl.is_valid(), failures);
+    failures = check(!compute_sh.is_valid(), failures);
+    compute_pipe.destroy();
+    failures = check(!compute_pipe.is_valid(), failures);
+
+    let gfx.ResourceStats final_stats = device.resource_stats();
+    failures = check(
+        final_stats.live_buffers == base.live_buffers &&
+        final_stats.live_images == base.live_images &&
+        final_stats.live_image_views == base.live_image_views &&
+        final_stats.live_samplers == base.live_samplers &&
+        final_stats.allocated_bytes == base.allocated_bytes &&
+        final_stats.deferred_bytes == base.deferred_bytes,
+        failures
+    );
+    failures = check(
+        final_stats.allocation_count > base.allocation_count, failures
+    );
+    failures = check(
+        final_stats.total_allocated_bytes > base.total_allocated_bytes, failures
+    );
+
+    // After device teardown, compute creation fails as invalid state and the
+    // storage helper reports the failure on its returned handle.
+    device.destroy();
+    var gfx.Pipeline late_pipe =
+        device.create_compute_pipeline(&compute_sh, &compute_layout);
+    failures = check(!late_pipe.is_valid(), failures);
+    failures = check(
+        late_pipe.last_error().kind == gfx.ErrorKind.InvalidState, failures
+    );
+    var gfx.Pipeline late_cached = device.create_compute_pipeline_cached(
+        &compute_sh, &compute_layout, &cache
+    );
+    failures = check(!late_cached.is_valid(), failures);
+    failures = check(
+        late_cached.last_error().kind == gfx.ErrorKind.InvalidState, failures
+    );
+    var gfx.Buffer late_buffer =
+        gfx.create_storage_buffer(&device, 16 as uint64);
+    failures = check(!late_buffer.is_valid(), failures);
+    failures = check(
+        late_buffer.last_error().kind == gfx.ErrorKind.InvalidState, failures
+    );
+
+    adapter.destroy();
+    instance.destroy();
+    print(failures);
+    return failures;
+}

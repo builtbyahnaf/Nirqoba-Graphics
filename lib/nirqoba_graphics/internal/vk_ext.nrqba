@@ -756,6 +756,15 @@ public type GfxPfnCmdDrawIndexed = ptr fn(
     vt.VkCommandBuffer, uint32, uint32, uint32, int32, uint32
 ) -> void;
 
+public type GfxPfnCreateComputePipelines = ptr fn(
+    vt.VkDevice,
+    vt.VkPipelineCache,
+    uint32,
+    ptr vt.VkComputePipelineCreateInfo,
+    ptr void,
+    ptr vt.VkPipeline
+) -> int32;
+
 // Exact 40-byte `VkPipelineCacheCreateInfo` layout on x64:
 // sType(4) + pad(4) + pNext(8) + flags(4) + pad(4) +
 // initialDataSize(8) + pInitialData(8).
@@ -819,6 +828,7 @@ public class GfxVkDeviceExt {
     public GfxPfnCmdBindIndexBuffer pfn_cmd_bind_index_buffer;
     public GfxPfnCmdBindDescriptorSets pfn_cmd_bind_descriptor_sets;
     public GfxPfnCmdDrawIndexed pfn_cmd_draw_indexed;
+    public GfxPfnCreateComputePipelines pfn_create_compute_pipelines;
 
     public static function load(vt.VkDevice dev) -> GfxVkDeviceExt {
         return GfxVkDeviceExt {
@@ -931,7 +941,10 @@ public class GfxVkDeviceExt {
                     as GfxPfnCmdBindDescriptorSets,
             pfn_cmd_draw_indexed:
                 vk.vkGetDeviceProcAddr(dev, "vkCmdDrawIndexed")
-                    as GfxPfnCmdDrawIndexed
+                    as GfxPfnCmdDrawIndexed,
+            pfn_create_compute_pipelines:
+                vk.vkGetDeviceProcAddr(dev, "vkCreateComputePipelines")
+                    as GfxPfnCreateComputePipelines
         };
     }
 }

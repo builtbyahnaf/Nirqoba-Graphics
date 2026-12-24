@@ -103,6 +103,15 @@ backend-independent descriptors and enums:
   `Device.create_graphics_pipeline` and `create_graphics_pipeline_cached`;
   `PipelineCache` via `Device.create_pipeline_cache` and
   `Device.load_pipeline_cache` (`save`, `size`).
+- Compute model: `storage_buffer_desc(size)` and
+  `create_storage_buffer(device, size)` describe and allocate host-visible
+  storage buffers; `Device.create_compute_pipeline(shader, layout)` and
+  `create_compute_pipeline_cached(shader, layout, cache)` create `Pipeline`
+  handles from a `ShaderStage.Compute` module and a `PipelineLayout` whose
+  push-constant range covers compute; `Pipeline.is_compute()` distinguishes
+  compute pipelines. `nirqoba_graphics.compute` (module version 2) re-exports
+  these types and wrappers. Compute dispatch recording, barriers, and readback
+  are not part of this milestone.
 - Recording model: `IndexType`, `RenderPassDesc`, `default_render_pass_desc`,
   and `CommandEncoder` via `Device.create_command_encoder()`.
 - `nirqoba_graphics.render` (module version 2) re-exports `GraphicsError`,
@@ -131,8 +140,10 @@ Boundary contracts:
   (which blocks on the fence before releasing).
 - `Pipeline.is_cached()` means a `PipelineCache` was supplied at creation; it
   is not a promise of a cache hit. `Shader.word_count()` and `PipelineCache.size()`
-  are diagnostics; `Pipeline.color_format()`, `uses_depth()`, and `topology()`
-  report the compiled configuration.
+  are diagnostics; for graphics pipelines `Pipeline.color_format()`,
+  `uses_depth()`, and `topology()` report the compiled configuration, while
+  compute pipelines report `is_compute() == true` and inert defaults for those
+  graphics-only queries.
 - No `Vk*` type, `VkFormat`, `VkShaderStageFlagBits`, or descriptor-set-layout
   handle appears in these public signatures.
 
