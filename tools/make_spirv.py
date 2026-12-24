@@ -84,6 +84,7 @@ DEC_COL_MAJOR = 5
 DEC_ARRAY_STRIDE = 6
 DEC_MATRIX_STRIDE = 7
 DEC_BUILTIN = 11
+DEC_NON_WRITABLE = 24
 DEC_LOCATION = 30
 DEC_BINDING = 33
 DEC_DESCRIPTOR_SET = 34
@@ -1043,6 +1044,116 @@ def build_compute_fill():
     return b.finish(w)
 
 
+def build_compute_double():
+    """Compute shader doubling every element of a storage buffer in place.
+
+    Set 0 binding 0 is a storage buffer holding one runtime array of float
+    (array stride 4, Block layout). With local size (4, 1, 1), each invocation
+    loads the element at gl_GlobalInvocationID.x, multiplies it by 2.0, and
+    stores it back to the same index.
+    """
+    b = Builder()
+    void_t = b.add_type(OP_TYPE_VOID)
+    uint_t = b.add_type(OP_TYPE_INT, 32, 0)
+    float_t = b.add_type(OP_TYPE_FLOAT, 32)
+    uvec3_t = b.add_type(OP_TYPE_VECTOR, uint_t, 3)
+    runtime_array_t = b.add_type(OP_TYPE_RUNTIME_ARRAY, float_t)
+    block_t = b.add_type(OP_TYPE_STRUCT, runtime_array_t)
+    ptr_sb_block = b.add_type(OP_TYPE_POINTER, SC_STORAGE_BUFFER, block_t)
+    ptr_sb_float = b.add_type(OP_TYPE_POINTER, SC_STORAGE_BUFFER, float_t)
+    ptr_in_uvec3 = b.add_type(OP_TYPE_POINTER, SC_INPUT, uvec3_t)
+    fn_t = b.add_type(OP_TYPE_FUNCTION, void_t)
+
+    c_zero_u = b.add_const(uint_t, 0)
+    c_two_f = b.add_const(float_t, f32(2.0))
+
+    b.decorate(runtime_array_t, DEC_ARRAY_STRIDE, 4)
+    b.decorate(block_t, DEC_BLOCK)
+    b.member_decorate(block_t, 0, DEC_OFFSET, 0)
+
+    buffer_var = b.add_variable(ptr_sb_block, SC_STORAGE_BUFFER)
+    b.decorate(buffer_var, DEC_DESCRIPTOR_SET, 0)
+    b.decorate(buffer_var, DEC_BINDING, 0)
+    gl_gid = b.add_variable(ptr_in_uvec3, SC_INPUT)
+    b.decorate(gl_gid, DEC_BUILTIN, BI_GLOBAL_INVOCATION_ID)
+
+    fn_id = b.new_id()
+    b.entry_point(EM_COMPUTE, fn_id, "main", [buffer_var, gl_gid])
+    b.execution_mode(fn_id, EXEC_LOCAL_SIZE, 4, 1, 1)
+
+    w = []
+    w += inst(OP_FUNCTION, void_t, fn_id, 0, fn_t)
+    w += inst(OP_LABEL, b.new_id())
+    gid = b.new_id()
+    emit_load(w, uvec3_t, gid, gl_gid)
+    index = b.new_id()
+    emit_extract(w, uint_t, index, gid, 0)
+    elem_ptr = b.new_id()
+    w += inst(OP_ACCESS_CHAIN, ptr_sb_float, elem_ptr, buffer_var, c_zero_u, index)
+    value = b.new_id()
+    emit_load(w, float_t, value, elem_ptr)
+    doubled = b.new_id()
+    w += inst(OP_FMUL, float_t, doubled, value, c_two_f)
+    w += inst(OP_STORE, elem_ptr, doubled)
+    w += inst(OP_RETURN)
+    w += inst(OP_FUNCTION_END)
+    return b.finish(w)
+
+
+def build_storage_fragment():
+    """Fragment shader reading element 0 of a storage buffer.
+
+    Set 0 binding 0 is a read-only storage buffer holding one runtime array of
+    float (array stride 4, Block layout). The shader outputs
+    `vec4(value, 0.0, 0.0, 1.0)` at output location 0, where value is the
+    float at element 0.
+    """
+    b = Builder()
+    void_t = b.add_type(OP_TYPE_VOID)
+    uint_t = b.add_type(OP_TYPE_INT, 32, 0)
+    float_t = b.add_type(OP_TYPE_FLOAT, 32)
+    vec4_t = b.add_type(OP_TYPE_VECTOR, float_t, 4)
+    runtime_array_t = b.add_type(OP_TYPE_RUNTIME_ARRAY, float_t)
+    block_t = b.add_type(OP_TYPE_STRUCT, runtime_array_t)
+    ptr_sb_block = b.add_type(OP_TYPE_POINTER, SC_STORAGE_BUFFER, block_t)
+    ptr_sb_float = b.add_type(OP_TYPE_POINTER, SC_STORAGE_BUFFER, float_t)
+    ptr_out_vec4 = b.add_type(OP_TYPE_POINTER, SC_OUTPUT, vec4_t)
+    fn_t = b.add_type(OP_TYPE_FUNCTION, void_t)
+
+    c_zero_u = b.add_const(uint_t, 0)
+    c_zero_f = b.add_const(float_t, f32(0.0))
+    c_one_f = b.add_const(float_t, f32(1.0))
+
+    b.decorate(runtime_array_t, DEC_ARRAY_STRIDE, 4)
+    b.decorate(block_t, DEC_BLOCK)
+    b.member_decorate(block_t, 0, DEC_OFFSET, 0)
+
+    buffer_var = b.add_variable(ptr_sb_block, SC_STORAGE_BUFFER)
+    b.decorate(buffer_var, DEC_DESCRIPTOR_SET, 0)
+    b.decorate(buffer_var, DEC_BINDING, 0)
+    b.decorate(buffer_var, DEC_NON_WRITABLE)
+    out_color = b.add_variable(ptr_out_vec4, SC_OUTPUT)
+    b.decorate(out_color, DEC_LOCATION, 0)
+
+    fn_id = b.new_id()
+    b.entry_point(EM_FRAGMENT, fn_id, "main", [buffer_var, out_color])
+    b.execution_mode(fn_id, EXEC_ORIGIN_UPPER_LEFT)
+
+    w = []
+    w += inst(OP_FUNCTION, void_t, fn_id, 0, fn_t)
+    w += inst(OP_LABEL, b.new_id())
+    elem_ptr = b.new_id()
+    w += inst(OP_ACCESS_CHAIN, ptr_sb_float, elem_ptr, buffer_var, c_zero_u, c_zero_u)
+    value = b.new_id()
+    emit_load(w, float_t, value, elem_ptr)
+    color = b.new_id()
+    w += inst(OP_COMPOSITE_CONSTRUCT, vec4_t, color, value, c_zero_f, c_zero_f, c_one_f)
+    w += inst(OP_STORE, out_color, color)
+    w += inst(OP_RETURN)
+    w += inst(OP_FUNCTION_END)
+    return b.finish(w)
+
+
 def to_bytes(words):
     return b"".join(struct.pack("<I", w & 0xFFFFFFFF) for w in words)
 
@@ -1066,6 +1177,8 @@ def main():
         "sprite.vert.spv": build_sprite_vertex(),
         "sprite.frag.spv": build_sprite_fragment(),
         "compute_fill.spv": build_compute_fill(),
+        "compute_double.spv": build_compute_double(),
+        "storage.frag.spv": build_storage_fragment(),
         "unsupported_stage.spv": build_fullscreen_vertex(False, 3),
     }
     for name, words in modules.items():

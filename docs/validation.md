@@ -44,13 +44,17 @@ passes in the compiled order on real Vulkan hardware, shares one mesh across
 a material pipeline and a sprite pipeline, and composites one target into
 another.
 
-Phase 7 validation (in progress) adds compute pipeline creation and descriptor
-setup on real Vulkan hardware: compute-stage shader loading, storage-buffer
-bind groups and pipeline layouts with compute push-constant ranges, storage
-buffer allocation helpers, plain and cached compute pipelines, the compute
-submodule wrappers, and cross-stage and stale-handle rejection. Compute
-dispatch, compute-to-graphics synchronization, and compute readback are not yet
-part of this phase's validation.
+Phase 7 validation (in progress) adds compute pipeline creation, descriptor
+setup, dispatch, synchronization, and readback on real Vulkan hardware:
+compute-stage shader loading, storage-buffer bind groups and pipeline layouts
+with compute push-constant ranges, storage buffer allocation helpers, plain
+and cached compute pipelines, the compute submodule wrappers, cross-stage and
+stale-handle rejection, compute recording outside render passes, dispatch and
+barrier validation errors, compute-to-compute and compute-to-graphics barrier
+ordering, storage-buffer readback of dispatch results, and fragment-shader
+reads of compute output. Barrier ordering is validated by observed results on
+this adapter; no Vulkan validation layers are installed, so the barrier
+access/stage masks are not layer-verified.
 
 Shader test assets are committed SPIR-V binaries under `tests/shaders/`
 assembled by the committed Python helper `tools/make_spirv.py`; no `glslc` or
@@ -287,7 +291,7 @@ Phase 6 (`math_camera.nrqba`, `render_target.nrqba`,
   readbacks, planner accessors, dead-plan behavior, and resource statistics
   are asserted.
 
-Phase 7 (`compute_pipeline.nrqba` so far):
+Phase 7 (`compute_pipeline.nrqba`, `compute_dispatch.nrqba`):
 
 - `compute_pipeline` (117 checks): `compute_fill.spv` loads as a compute-stage
   shader; storage-buffer descriptions and `create_storage_buffer` produce
@@ -298,10 +302,35 @@ Phase 7 (`compute_pipeline.nrqba` so far):
   cached compute pipelines are valid, report `is_compute()`, and leave
   resource statistics unchanged; compute and graphics pipelines reject shaders
   from the wrong stage in both directions; destroyed shader, layout, and cache
-  handles fail as `InvalidState`; every compute-submodule v2 wrapper creates
-  valid handles; destroying all handles restores live resource counters while
-  cumulative allocation counters stay monotonic; and post-device-teardown
-  creation reports `InvalidState` on returned handles.
+  handles fail as `InvalidState`; every compute-submodule v3 wrapper creates
+  valid handles (version check updated to 3); destroying all handles restores
+  live resource counters while cumulative allocation counters stay monotonic;
+  and post-device-teardown creation reports `InvalidState` on returned
+  handles.
+- `compute_dispatch` (113 checks): `compute_fill.spv`, `compute_double.spv`,
+  and `storage.frag.spv` load in the expected stages; compute pipeline
+  layouts with compute-visible and fragment-visible storage-buffer bindings
+  and a four-byte push-constant range are created; a fresh encoder rejects
+  dispatch before a pipeline is bound, accepts barriers, rejects graphics
+  binding, pre-pipeline bind groups, and pre-pipeline push constants outside a
+  pass, allows a compute pipeline to bind before its group, rejects dispatch
+  with a missing set, rejects misaligned, oversized, or zero-byte push
+  constants, rejects cross-layout bind groups and out-of-range set indices,
+  rejects zero group counts on every axis, and rejects dispatch, compute
+  pipeline binding, and both barriers inside a render pass and on a completed
+  encoder. On hardware, one encoder records a fill dispatch (addend 0.125)
+  over 16 floats, a compute barrier, a doubling dispatch, a
+  compute-to-graphics barrier, and a render pass whose fragment shader reads
+  storage element 0 into a 4x4 color target; readback verifies all 16 storage
+  values equal `(i + 0.125) * 2.0` and all 16 pixels carry red in 63..64 with
+  green 0, blue 0, alpha 255. A second encoder exercises the compute
+  submodule v3 wrappers (`dispatch`, both barriers, and
+  `readback_storage_buffer`) with addend 0.5, verifies values
+  `i + 0.5`, checks a missing-pipeline wrapper dispatch reports
+  `InvalidState`, and checks zero-size wrapper readback reports
+  `InvalidArgument`. Stale handle checks, resource statistics returning to the
+  baseline with monotonic cumulative counters, and late-encoder compute calls
+  reporting `InvalidState` after device teardown are also asserted.
 
 Hardware note (validated Intel Iris Xe, UMA): all buffer kinds selected memory
 type index `1`, which is both `DEVICE_LOCAL` and `HOST_VISIBLE` (and coherent).
@@ -328,9 +357,12 @@ other GPU, operating system, or Vulkan driver has been tested.
   bindings and 8 vertex attributes per pipeline, 8 descriptor bindings per
   bind group layout, 3 descriptor sets per pipeline layout, and 8 render
   passes per command encoder. No dynamic rendering or storage images are
-  exposed yet. Compute pipelines can be created and given a storage-buffer
-  bind group, but the encoder does not yet record compute dispatch,
-  compute-to-graphics barriers, or compute readback.
+  exposed yet. Compute recording covers compute pipelines, storage-buffer
+  bind groups, push constants, dispatch, coarse compute and
+  compute-to-graphics memory barriers, and host readback through `Buffer.download`
+  or the compute submodule wrapper; indirect dispatch, per-buffer barriers,
+  storage images, and dedicated compute queues are not implemented. No Vulkan
+  validation layers are installed, so barrier masks are not layer-verified.
 - The render graph is a planner only: it computes execution order,
   dependencies, and an image-layout transition plan, but inserts no barriers
   and allocates no transient or aliased resources. Applications record passes
@@ -344,8 +376,8 @@ other GPU, operating system, or Vulkan driver has been tested.
   is no batching or instanced material path.
 - 2D drawing consists of the shared quad mesh and clip-space transform/tint
   push constants; there is no sprite batch, atlas, or text renderer, and no
-  alpha blending. Compute dispatch and readback, device feature selection,
-  mipmaps, and post-processing are not implemented yet.
+  alpha blending. Device feature selection, mipmaps, and post-processing are
+  not implemented yet.
 - Buffer and image memory is one allocation per resource (no sub-allocation).
 - Deferred tracking holds at most 64 parked resources and 16 pending
   transfers; when the deferred table is full the device flushes before parking.

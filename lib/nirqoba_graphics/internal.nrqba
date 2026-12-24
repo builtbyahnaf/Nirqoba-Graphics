@@ -459,7 +459,8 @@ vk_ext.GfxVkDeviceExt function empty_device_ext() {
         pfn_cmd_bind_index_buffer: nullptr,
         pfn_cmd_bind_descriptor_sets: nullptr,
         pfn_cmd_draw_indexed: nullptr,
-        pfn_create_compute_pipelines: nullptr
+        pfn_create_compute_pipelines: nullptr,
+        pfn_cmd_dispatch: nullptr
     };
 }
 
@@ -510,7 +511,8 @@ bool function device_ext_complete(borrow ptr vk_ext.GfxVkDeviceExt ext) {
         (*ext).pfn_cmd_bind_index_buffer != nullptr &&
         (*ext).pfn_cmd_bind_descriptor_sets != nullptr &&
         (*ext).pfn_cmd_draw_indexed != nullptr &&
-        (*ext).pfn_create_compute_pipelines != nullptr;
+        (*ext).pfn_create_compute_pipelines != nullptr &&
+        (*ext).pfn_cmd_dispatch != nullptr;
 }
 
 string_owned function record_name(borrow ptr GfxAdapterRecord record) {
@@ -7592,6 +7594,7 @@ public struct GfxCommandEncoderState {
     public int32 pipeline_set_count;
     public uint64[3] pipeline_set_serials;
     public uint32 pipeline_vertex_mask;
+    public bool pipeline_is_compute;
     public int32 error_kind;
     public int32 error_code;
 }
@@ -7851,6 +7854,7 @@ void function command_encoder_reset(borrow mut ptr GfxCommandEncoderState state)
     (*state).pipeline_set_serials[1] = 0 as uint64;
     (*state).pipeline_set_serials[2] = 0 as uint64;
     (*state).pipeline_vertex_mask = 0 as uint32;
+    (*state).pipeline_is_compute = false;
     (*state).index_owner = nullptr;
     (*state).index_buffer = nullptr;
     (*state).index_offset = 0 as uint64;
@@ -7929,6 +7933,7 @@ void function encoder_reset_tracking(borrow mut ptr GfxCommandEncoderState state
     (*state).pipeline_set_serials[1] = 0 as uint64;
     (*state).pipeline_set_serials[2] = 0 as uint64;
     (*state).pipeline_vertex_mask = 0 as uint32;
+    (*state).pipeline_is_compute = false;
 }
 
 // Attachment layouts are updated only after the submission fence has been
@@ -8366,9 +8371,9 @@ public int32 function command_encoder_bind_pipeline(
     borrow mut ptr GfxCommandEncoderState state,
     borrow mut ptr GfxPipelineState pipeline
 ) {
-    let int32 err = command_encoder_check_in_pass(state);
-    if (err != GFX_ERR_NONE) {
-        return err;
+    let int32 rec_err = command_encoder_check_recording(state);
+    if (rec_err != GFX_ERR_NONE) {
+        return rec_err;
     }
     if (pipeline == nullptr || !pipeline_is_valid(pipeline)) {
         return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
@@ -8376,6 +8381,71 @@ public int32 function command_encoder_bind_pipeline(
     if ((*pipeline).device != (*state).device ||
         (*pipeline).device_owner != (*state).device_owner) {
         return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if ((*pipeline).is_compute) {
+        if ((*state).in_render_pass) {
+            return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        }
+        // Compute pipelines may bind before their descriptor sets. Any set
+        // already bound must be live and come from the same set-layout serial;
+        // missing sets are rejected when dispatch is recorded.
+        var int ci = 0;
+        while (ci < ((*pipeline).set_count as int)) {
+            let GfxEncoderSetBinding cbound = (*state).sets[ci];
+            if (cbound.bound) {
+                if (cbound.owner == nullptr || cbound.set == nullptr) {
+                    return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+                }
+                var ptr GfxBindGroupState cgroup = cbound.owner as ptr GfxBindGroupState;
+                if (!bind_group_is_valid(cgroup)) {
+                    return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+                }
+                if ((*cgroup).device != (*state).device ||
+                    (*cgroup).device_owner != (*state).device_owner) {
+                    return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+                }
+                if (cbound.serial != (*pipeline).set_serials[ci]) {
+                    return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+                }
+            }
+            ci = ci + 1;
+        }
+        let vk.PFN_vkCmdBindPipeline fn_cbind = (*state).dispatch.pfn_cmd_bind_pipeline;
+        fn_cbind((*state).cmd, vt.VK_PIPELINE_BIND_POINT_COMPUTE, (*pipeline).pipeline);
+        (*state).pipeline_owner = (&*pipeline) as ptr void;
+        (*state).pipeline = (*pipeline).pipeline;
+        (*state).pipeline_layout = (*pipeline).vk_layout;
+        (*state).pipeline_push_constant_size = (*pipeline).push_constant_size;
+        (*state).pipeline_set_count = (*pipeline).set_count;
+        (*state).pipeline_set_serials[0] = (*pipeline).set_serials[0];
+        (*state).pipeline_set_serials[1] = (*pipeline).set_serials[1];
+        (*state).pipeline_set_serials[2] = (*pipeline).set_serials[2];
+        (*state).pipeline_vertex_mask = 0 as uint32;
+        (*state).pipeline_is_compute = true;
+        var int cri = 0;
+        while (cri < ((*state).pipeline_set_count as int)) {
+            if ((*state).sets[cri].bound) {
+                var vt.VkDescriptorSet cone = (*state).sets[cri].set;
+                let vk_ext.GfxPfnCmdBindDescriptorSets cfn_sets =
+                    (*state).ext.pfn_cmd_bind_descriptor_sets;
+                cfn_sets(
+                    (*state).cmd,
+                    vt.VK_PIPELINE_BIND_POINT_COMPUTE,
+                    (*state).pipeline_layout,
+                    cri as uint32,
+                    1 as uint32,
+                    &cone,
+                    0 as uint32,
+                    nullptr
+                );
+            }
+            cri = cri + 1;
+        }
+        command_encoder_clear_error(state);
+        return GFX_ERR_NONE;
+    }
+    if (!(*state).in_render_pass) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
     }
     if ((*pipeline).color_format != (*state).active_color_format ||
         (*pipeline).uses_depth != (*state).active_uses_depth) {
@@ -8411,6 +8481,7 @@ public int32 function command_encoder_bind_pipeline(
     (*state).pipeline_set_serials[1] = (*pipeline).set_serials[1];
     (*state).pipeline_set_serials[2] = (*pipeline).set_serials[2];
     (*state).pipeline_vertex_mask = (*pipeline).vertex_binding_mask;
+    (*state).pipeline_is_compute = false;
     var int ri = 0;
     while (ri < ((*state).pipeline_set_count as int)) {
         var vt.VkDescriptorSet one = (*state).sets[ri].set;
@@ -8437,9 +8508,16 @@ public int32 function command_encoder_bind_group(
     uint32 set_index,
     borrow mut ptr GfxBindGroupState group
 ) {
-    let int32 err = command_encoder_check_in_pass(state);
-    if (err != GFX_ERR_NONE) {
-        return err;
+    let int32 rec_err = command_encoder_check_recording(state);
+    if (rec_err != GFX_ERR_NONE) {
+        return rec_err;
+    }
+    // Bind groups are recorded inside a render pass for graphics, or outside
+    // any pass after a compute pipeline has been bound.
+    if (!(*state).in_render_pass) {
+        if (!(*state).pipeline_is_compute || (*state).pipeline_owner == nullptr) {
+            return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        }
     }
     if (group == nullptr || !bind_group_is_valid(group)) {
         return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
@@ -8471,12 +8549,16 @@ public int32 function command_encoder_bind_group(
         bound: true
     };
     if ((*state).pipeline_owner != nullptr) {
+        var int32 bind_point = vt.VK_PIPELINE_BIND_POINT_GRAPHICS;
+        if ((*state).pipeline_is_compute) {
+            bind_point = vt.VK_PIPELINE_BIND_POINT_COMPUTE;
+        }
         var vt.VkDescriptorSet one = (*group).descriptor_set;
         let vk_ext.GfxPfnCmdBindDescriptorSets fn_sets =
             (*state).ext.pfn_cmd_bind_descriptor_sets;
         fn_sets(
             (*state).cmd,
-            vt.VK_PIPELINE_BIND_POINT_GRAPHICS,
+            bind_point,
             (*state).pipeline_layout,
             set_index,
             1 as uint32,
@@ -8647,11 +8729,18 @@ public int32 function command_encoder_push_constants(
     uint32 size,
     borrow ptr uint8 data
 ) {
-    let int32 err = command_encoder_check_in_pass(state);
-    if (err != GFX_ERR_NONE) {
-        return err;
+    let int32 rec_err = command_encoder_check_recording(state);
+    if (rec_err != GFX_ERR_NONE) {
+        return rec_err;
     }
     if ((*state).pipeline_owner == nullptr || (*state).pipeline == nullptr) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*state).pipeline_is_compute) {
+        if ((*state).in_render_pass) {
+            return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        }
+    } else if (!(*state).in_render_pass) {
         return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
     }
     if (data == nullptr || size == (0 as uint32) ||
@@ -8664,11 +8753,16 @@ public int32 function command_encoder_push_constants(
         return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
     }
     var ptr void data_ptr = data as ptr void;
+    var uint32 stage_flags =
+        vt.VK_SHADER_STAGE_VERTEX_BIT | vt.VK_SHADER_STAGE_FRAGMENT_BIT;
+    if ((*state).pipeline_is_compute) {
+        stage_flags = vt.VK_SHADER_STAGE_COMPUTE_BIT;
+    }
     let vk.PFN_vkCmdPushConstants fn_push = (*state).dispatch.pfn_cmd_push_constants;
     fn_push(
         (*state).cmd,
         (*state).pipeline_layout,
-        vt.VK_SHADER_STAGE_VERTEX_BIT | vt.VK_SHADER_STAGE_FRAGMENT_BIT,
+        stage_flags,
         offset,
         size,
         data_ptr
@@ -8690,6 +8784,9 @@ int32 function command_encoder_prepare_draw(borrow mut ptr GfxCommandEncoderStat
     }
     var ptr GfxPipelineState pipeline = (*state).pipeline_owner as ptr GfxPipelineState;
     if (!pipeline_is_valid(pipeline)) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*pipeline).is_compute || (*state).pipeline_is_compute) {
         return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
     }
     if ((*pipeline).color_format != (*state).active_color_format ||
@@ -8796,6 +8893,129 @@ public int32 function command_encoder_draw_indexed(
     );
     command_encoder_clear_error(state);
     return GFX_ERR_NONE;
+}
+
+public int32 function command_encoder_dispatch(
+    borrow mut ptr GfxCommandEncoderState state,
+    uint32 group_count_x,
+    uint32 group_count_y,
+    uint32 group_count_z
+) {
+    let int32 rec_err = command_encoder_check_recording(state);
+    if (rec_err != GFX_ERR_NONE) {
+        return rec_err;
+    }
+    if ((*state).in_render_pass) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*state).pipeline_owner == nullptr || (*state).pipeline == nullptr ||
+        !(*state).pipeline_is_compute) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    var ptr GfxPipelineState pipeline = (*state).pipeline_owner as ptr GfxPipelineState;
+    if (!pipeline_is_valid(pipeline) || !(*pipeline).is_compute) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if (group_count_x == (0 as uint32) || group_count_y == (0 as uint32) ||
+        group_count_z == (0 as uint32)) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if ((*state).ext.pfn_cmd_dispatch == nullptr) {
+        return command_encoder_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+    }
+    var int si = 0;
+    while (si < ((*state).pipeline_set_count as int)) {
+        let GfxEncoderSetBinding binding = (*state).sets[si];
+        if (!binding.bound || binding.owner == nullptr || binding.set == nullptr) {
+            return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        }
+        var ptr GfxBindGroupState group = binding.owner as ptr GfxBindGroupState;
+        if (!bind_group_is_valid(group) || !bind_group_is_complete(group)) {
+            return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        }
+        if ((*group).device != (*state).device ||
+            (*group).device_owner != (*state).device_owner) {
+            return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        }
+        if (binding.serial != (*state).pipeline_set_serials[si]) {
+            return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        }
+        si = si + 1;
+    }
+    let vk_ext.GfxPfnCmdDispatch fn_dispatch = (*state).ext.pfn_cmd_dispatch;
+    fn_dispatch((*state).cmd, group_count_x, group_count_y, group_count_z);
+    command_encoder_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+int32 function command_encoder_memory_barrier(
+    borrow mut ptr GfxCommandEncoderState state,
+    uint32 src_stage,
+    uint32 src_access,
+    uint32 dst_stage,
+    uint32 dst_access
+) {
+    let int32 rec_err = command_encoder_check_recording(state);
+    if (rec_err != GFX_ERR_NONE) {
+        return rec_err;
+    }
+    if ((*state).in_render_pass) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*state).ext.pfn_cmd_pipeline_barrier == nullptr) {
+        return command_encoder_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+    }
+    var vt.VkMemoryBarrier barrier = vt.VkMemoryBarrier {
+        sType: vt.VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        pNext: nullptr,
+        srcAccessMask: src_access,
+        dstAccessMask: dst_access
+    };
+    let vk_ext.GfxPfnCmdPipelineBarrier fn_barrier =
+        (*state).ext.pfn_cmd_pipeline_barrier;
+    fn_barrier(
+        (*state).cmd,
+        src_stage,
+        dst_stage,
+        0 as uint32,
+        1 as uint32,
+        &barrier,
+        0 as uint32,
+        nullptr,
+        0 as uint32,
+        nullptr
+    );
+    command_encoder_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+// Orders storage-buffer writes from earlier compute dispatches before later
+// compute dispatches that read and write the same memory.
+public int32 function command_encoder_compute_barrier(
+    borrow mut ptr GfxCommandEncoderState state
+) {
+    return command_encoder_memory_barrier(
+        state,
+        vk_ext.GFX_VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        vk_ext.GFX_VK_ACCESS_SHADER_WRITE_BIT,
+        vk_ext.GFX_VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        vk_ext.GFX_VK_ACCESS_SHADER_READ_BIT | vk_ext.GFX_VK_ACCESS_SHADER_WRITE_BIT
+    );
+}
+
+// Makes storage-buffer writes from earlier compute dispatches visible to
+// graphics shader reads recorded after this barrier.
+public int32 function command_encoder_compute_to_graphics_barrier(
+    borrow mut ptr GfxCommandEncoderState state
+) {
+    return command_encoder_memory_barrier(
+        state,
+        vk_ext.GFX_VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        vk_ext.GFX_VK_ACCESS_SHADER_WRITE_BIT,
+        vk_ext.GFX_VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+            vk_ext.GFX_VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        vk_ext.GFX_VK_ACCESS_SHADER_READ_BIT
+    );
 }
 
 public int32 function command_encoder_end(borrow mut ptr GfxCommandEncoderState state) {

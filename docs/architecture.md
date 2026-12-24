@@ -386,7 +386,7 @@ from `win32.vulkan`.
   composited again. Pixel and depth readbacks, resource statistics, and
   planner accessors are all asserted.
 
-## Compute pipeline foundation (Phase 7)
+## Compute pipelines, dispatch, and synchronization (Phase 7)
 
 - Compute pipelines reuse `GfxPipelineState` and the public `Pipeline` handle
   with an `is_compute` flag. `Device.create_compute_pipeline(shader, layout)`
@@ -405,16 +405,39 @@ from `win32.vulkan`.
   `BufferKind.Storage` buffer for a storage-buffer binding.
 - `storage_buffer_desc(size)` returns a host-visible `BufferKind.Storage`
   description and `create_storage_buffer(device, size)` allocates it through
-  the device. `nirqoba_graphics.compute` (module version 2) re-exports the
+  the device. `nirqoba_graphics.compute` (module version 3) re-exports the
   related types and adds wrappers for storage buffers, bind-group layout
-  entries, and plain/cached compute pipelines.
-- `tests/shaders/compute_fill.spv` is assembled by `tools/make_spirv.py`. It
-  declares set 0 binding 0 as a storage-buffer runtime array of `float`. With
-  local size (4, 1, 1), each invocation writes
-  `float(gl_GlobalInvocationID.x) + push_constant.addend` to the element at
-  the same index. Only pipeline creation and descriptor setup are part of this
-  milestone: the encoder does not yet record compute dispatch or
-  compute-to-graphics barriers, and there is no compute readback helper yet.
+  entries, plain/cached compute pipelines, dispatch, compute and
+  compute-to-graphics barriers, and `readback_storage_buffer`, which delegates
+  to `Buffer.download` after the caller has waited on submission.
+- Compute recording is separate from render passes. `CommandEncoder.bind_pipeline`
+  accepts a compute pipeline only outside a render pass; it validates any
+  already-bound descriptor sets against the compute pipeline's set-layout
+  serials, records the pipeline with `VK_PIPELINE_BIND_POINT_COMPUTE`, and
+  re-binds bound sets. `bind_group` outside a pass requires a bound compute
+  pipeline and records against the compute bind point, and `push_constants`
+  outside a pass requires a compute pipeline and uses
+  `VK_SHADER_STAGE_COMPUTE_BIT`. Graphics bind group before pipeline ordering
+  inside render passes is unchanged.
+- `CommandEncoder.dispatch(x, y, z)` requires a recording encoder, no active
+  render pass, a live compute pipeline, nonzero counts on all three axes, and
+  every descriptor set in the pipeline layout bound, live, complete,
+  device-matching, and serial-matching. It records `vkCmdDispatch` through
+  `GfxVkDeviceExt.pfn_cmd_dispatch`.
+- `CommandEncoder.compute_barrier()` records a global memory barrier from
+  compute shader writes to compute shader reads and writes.
+  `CommandEncoder.compute_to_graphics_barrier()` records a barrier from compute
+  shader writes to vertex and fragment shader reads. Both require a recording
+  encoder outside a render pass. They are coarse pipeline barriers, not
+  per-buffer barriers.
+- `tests/shaders/compute_fill.spv`, `compute_double.spv`, and
+  `storage.frag.spv` are assembled by `tools/make_spirv.py`.
+  `compute_fill.spv` declares set 0 binding 0 as a storage-buffer runtime array
+  of `float` and, with local size (4, 1, 1), writes
+  `float(gl_GlobalInvocationID.x) + push_constant.addend` at the same index.
+  `compute_double.spv` doubles each element of the same runtime array in place.
+  `storage.frag.spv` reads element 0 of a read-only storage buffer at set 0
+  binding 0 and outputs `vec4(value, 0, 0, 1)`.
 
 ## Error and naming conventions
 

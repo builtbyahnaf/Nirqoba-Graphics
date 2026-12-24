@@ -3611,6 +3611,44 @@ public class CommandEncoder {
         return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
     }
 
+    // Records a compute dispatch outside any render pass. A valid compute
+    // pipeline must be bound and every descriptor set in its layout must be
+    // bound, complete, and match the pipeline's set-layout serials. Group
+    // counts must all be nonzero.
+    public function dispatch(
+        uint32 group_count_x,
+        uint32 group_count_y,
+        uint32 group_count_z
+    ) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.command_encoder_dispatch(
+            &*self.state, group_count_x, group_count_y, group_count_z
+        );
+        return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+    }
+
+    // Orders storage-buffer writes from earlier compute dispatches before
+    // later compute dispatches that read and write the same memory.
+    public function compute_barrier() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.command_encoder_compute_barrier(&*self.state);
+        return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+    }
+
+    // Makes storage-buffer writes from earlier compute dispatches visible to
+    // vertex and fragment shader reads recorded after this barrier.
+    public function compute_to_graphics_barrier() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.command_encoder_compute_to_graphics_barrier(&*self.state);
+        return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+    }
+
     public function end() -> GraphicsError {
         if (self.state == nullptr) {
             return invalid_state_error();

@@ -304,6 +304,30 @@ uses its own release version, independent of the Nirqoba compiler version.
   pipeline creation, compute submodule wrappers, graphics/compute stage
   mismatch rejection in both directions, stale shader/layout/cache handles,
   resource statistics, dead-device helpers, and full teardown.
+- Phase 7 compute dispatch and synchronization:
+  `CommandEncoder.dispatch(x, y, z)` records `vkCmdDispatch` outside render
+  passes after a valid compute pipeline and all of its complete, serial-matched
+  descriptor sets are bound; `CommandEncoder.compute_barrier()` orders earlier
+  compute writes before later compute reads and writes, and
+  `compute_to_graphics_barrier()` makes compute writes visible to vertex and
+  fragment shader reads. Compute pipelines bind, and accept bind groups and
+  compute-stage push constants, outside render passes; graphics binding order
+  inside render passes is unchanged. Dispatch rejects zero group counts,
+  missing or incompatible sets, and graphics pipelines with `InvalidState` or
+  `InvalidArgument`; barriers and dispatch are rejected inside render passes.
+  New test shaders `compute_double.spv` (in-place storage-buffer doubling) and
+  `storage.frag.spv` (fragment read of storage element 0) are assembled by
+  `tools/make_spirv.py`. `nirqoba_graphics.compute` is now module version 3
+  and adds `dispatch`, `compute_barrier`, `compute_to_graphics_barrier`, and
+  `readback_storage_buffer` wrappers. Barrier correctness is verified by
+  hardware results and invalid-command tests, not validation layers.
+- Phase 7 compute dispatch validation: `tests/compute_dispatch.nrqba` runs 113
+  checks covering compute recording order and validation errors, a fill
+  dispatch followed by a doubling dispatch separated by a compute barrier, a
+  compute-to-graphics barrier before a fragment shader reads element 0 of the
+  same storage buffer into a 4x4 color target, exact storage-buffer readback,
+  fragment output pixel checks, compute submodule v3 wrappers including their
+  error paths, resource statistics, and teardown.
 
 ### Fixed
 

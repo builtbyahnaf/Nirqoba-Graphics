@@ -341,7 +341,9 @@ public const uint32 GFX_VK_FENCE_CREATE_SIGNALED_BIT = 0x00000001;
 public const uint32 GFX_VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT = 0x00000001;
 public const uint32 GFX_VK_PIPELINE_STAGE_TRANSFER_BIT = 0x00001000;
 public const uint32 GFX_VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT = 0x00002000;
+public const uint32 GFX_VK_PIPELINE_STAGE_VERTEX_SHADER_BIT = 0x00000008;
 public const uint32 GFX_VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT = 0x00000080;
+public const uint32 GFX_VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT = 0x00000800;
 public const uint32 GFX_VK_PIPELINE_STAGE_HOST_BIT = 0x00004000;
 public const uint32 GFX_VK_PIPELINE_STAGE_ALL_COMMANDS_BIT = 0x00010000;
 public const uint32 GFX_VK_ACCESS_MEMORY_READ_BIT = 0x00008000;
@@ -349,6 +351,7 @@ public const uint32 GFX_VK_ACCESS_MEMORY_READ_BIT = 0x00008000;
 public const uint32 GFX_VK_ACCESS_TRANSFER_READ_BIT = 0x00000800;
 public const uint32 GFX_VK_ACCESS_TRANSFER_WRITE_BIT = 0x00001000;
 public const uint32 GFX_VK_ACCESS_SHADER_READ_BIT = 0x00000020;
+public const uint32 GFX_VK_ACCESS_SHADER_WRITE_BIT = 0x00000040;
 public const uint32 GFX_VK_ACCESS_HOST_READ_BIT = 0x00002000;
 public const uint32 GFX_VK_ACCESS_HOST_WRITE_BIT = 0x00004000;
 public const int32 GFX_VK_IMAGE_VIEW_TYPE_2D = 1;
@@ -765,6 +768,10 @@ public type GfxPfnCreateComputePipelines = ptr fn(
     ptr vt.VkPipeline
 ) -> int32;
 
+public type GfxPfnCmdDispatch = ptr fn(
+    vt.VkCommandBuffer, uint32, uint32, uint32
+) -> void;
+
 // Exact 40-byte `VkPipelineCacheCreateInfo` layout on x64:
 // sType(4) + pad(4) + pNext(8) + flags(4) + pad(4) +
 // initialDataSize(8) + pInitialData(8).
@@ -829,6 +836,7 @@ public class GfxVkDeviceExt {
     public GfxPfnCmdBindDescriptorSets pfn_cmd_bind_descriptor_sets;
     public GfxPfnCmdDrawIndexed pfn_cmd_draw_indexed;
     public GfxPfnCreateComputePipelines pfn_create_compute_pipelines;
+    public GfxPfnCmdDispatch pfn_cmd_dispatch;
 
     public static function load(vt.VkDevice dev) -> GfxVkDeviceExt {
         return GfxVkDeviceExt {
@@ -944,7 +952,9 @@ public class GfxVkDeviceExt {
                     as GfxPfnCmdDrawIndexed,
             pfn_create_compute_pipelines:
                 vk.vkGetDeviceProcAddr(dev, "vkCreateComputePipelines")
-                    as GfxPfnCreateComputePipelines
+                    as GfxPfnCreateComputePipelines,
+            pfn_cmd_dispatch:
+                vk.vkGetDeviceProcAddr(dev, "vkCmdDispatch") as GfxPfnCmdDispatch
         };
     }
 }

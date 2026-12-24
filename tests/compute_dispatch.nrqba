@@ -1,0 +1,470 @@
+import nirqoba_graphics as gfx;
+import nirqoba_graphics.compute as gcompute;
+
+// Compute dispatch and synchronization on real hardware: compute recording
+// outside render passes, bind-group ordering, dispatch validation, compute
+// and compute-to-graphics barriers, storage-buffer results read back to the
+// host, fragment-shader reads of compute output, compute submodule v3
+// wrappers, resource statistics, and full teardown.
+
+int function check(bool condition, int failures) {
+    print(condition);
+    if (!condition) {
+        return failures + 1;
+    }
+    return failures;
+}
+
+bool function failed_with(gfx.GraphicsError error, gfx.ErrorKind kind) {
+    return error.kind == kind;
+}
+
+bool function pixel_zero_tail(borrow ptr uint8 data, int index) {
+    let int o = index * 4;
+    if (data[o + 1] != (0 as uint8)) { return false; }
+    if (data[o + 2] != (0 as uint8)) { return false; }
+    if (data[o + 3] != (255 as uint8)) { return false; }
+    return data[o] >= (63 as uint8) && data[o] <= (64 as uint8);
+}
+
+int function main() {
+    var int failures = 0;
+
+    var gfx.Instance instance = gfx.Instance.create();
+    var gfx.Adapter adapter = instance.request_adapter();
+    var gfx.Device device = adapter.request_device();
+    if (!device.is_valid()) {
+        print("device-invalid");
+        return 1;
+    }
+
+    let gfx.ResourceStats base = device.resource_stats();
+    failures = check(gcompute.compute_module_version() == (3 as int32), failures);
+
+    // Shaders for both compute passes and the fragment readback pass.
+    var gfx.Shader sh_fill =
+        device.create_shader("tests/shaders/compute_fill.spv");
+    var gfx.Shader sh_double =
+        device.create_shader("tests/shaders/compute_double.spv");
+    var gfx.Shader vs_full =
+        device.create_shader("tests/shaders/fullscreen.vert.spv");
+    var gfx.Shader fs_storage =
+        device.create_shader("tests/shaders/storage.frag.spv");
+    failures = check(sh_fill.is_valid(), failures);
+    failures = check(sh_fill.stage() == gfx.ShaderStage.Compute, failures);
+    failures = check(sh_double.is_valid(), failures);
+    failures = check(sh_double.stage() == gfx.ShaderStage.Compute, failures);
+    failures = check(vs_full.is_valid(), failures);
+    failures = check(fs_storage.is_valid(), failures);
+    failures = check(fs_storage.stage() == gfx.ShaderStage.Fragment, failures);
+
+    // Compute layout: one compute-visible storage buffer and four bytes of
+    // push constants for the fill addend.
+    var gfx.BindGroupLayoutDesc bgl_compute_desc =
+        gfx.empty_bind_group_layout_desc();
+    gfx.bind_group_layout_add_binding(
+        &bgl_compute_desc,
+        0 as uint32,
+        gfx.DescriptorKind.StorageBuffer,
+        gfx.ShaderStage.Compute
+    );
+    var gfx.BindGroupLayout bgl_compute =
+        device.create_bind_group_layout(bgl_compute_desc);
+    var gfx.PipelineLayout pl_compute =
+        device.create_pipeline_layout_1(&bgl_compute, 4 as uint32);
+    var gfx.PipelineCache cache = device.create_pipeline_cache();
+    var gfx.Pipeline p_fill =
+        device.create_compute_pipeline(&sh_fill, &pl_compute);
+    var gfx.Pipeline p_double =
+        device.create_compute_pipeline_cached(&sh_double, &pl_compute, &cache);
+    failures = check(bgl_compute.is_valid(), failures);
+    failures = check(pl_compute.is_valid(), failures);
+    failures = check(cache.is_valid(), failures);
+    failures = check(p_fill.is_valid() && p_fill.is_compute(), failures);
+    failures = check(!p_fill.is_cached(), failures);
+    failures = check(p_double.is_valid() && p_double.is_compute(), failures);
+    failures = check(p_double.is_cached(), failures);
+
+    // Graphics layout: the same storage buffer read from the fragment stage.
+    var gfx.BindGroupLayoutDesc bgl_frag_desc =
+        gfx.empty_bind_group_layout_desc();
+    gfx.bind_group_layout_add_binding(
+        &bgl_frag_desc,
+        0 as uint32,
+        gfx.DescriptorKind.StorageBuffer,
+        gfx.ShaderStage.Fragment
+    );
+    var gfx.BindGroupLayout bgl_frag =
+        device.create_bind_group_layout(bgl_frag_desc);
+    var gfx.PipelineLayout pl_frag =
+        device.create_pipeline_layout_1(&bgl_frag, 0 as uint32);
+    var gfx.Pipeline p_storage = device.create_graphics_pipeline(
+        &pl_frag, &vs_full, &fs_storage, gfx.default_pipeline_desc()
+    );
+    failures = check(bgl_frag.is_valid(), failures);
+    failures = check(pl_frag.is_valid(), failures);
+    failures = check(p_storage.is_valid(), failures);
+    failures = check(!p_storage.is_compute(), failures);
+
+    // Storage buffer, bind groups for both stages, and the color target.
+    var gfx.Buffer storage = gfx.create_storage_buffer(&device, 64 as uint64);
+    failures = check(storage.is_valid(), failures);
+    failures = check(storage.size() == (64 as uint64), failures);
+    var gfx.BindGroup g_compute =
+        device.create_bind_group(&pl_compute, 0 as uint32);
+    var gfx.BindGroup g_frag = device.create_bind_group(&pl_frag, 0 as uint32);
+    let gfx.GraphicsError bind_c = g_compute.update_buffer(
+        0 as uint32, &storage, 0 as uint64, 0 as uint64
+    );
+    let gfx.GraphicsError bind_f = g_frag.update_buffer(
+        0 as uint32, &storage, 0 as uint64, 0 as uint64
+    );
+    failures = check(g_compute.is_valid() && g_compute.is_complete(), failures);
+    failures = check(!gfx.graphics_failed(bind_c), failures);
+    failures = check(g_frag.is_valid() && g_frag.is_complete(), failures);
+    failures = check(!gfx.graphics_failed(bind_f), failures);
+
+    var gfx.Image img = device.create_image(
+        gfx.image_desc(4 as int32, 4 as int32, 1 as int32, gfx.ImageFormat.Rgba8Unorm)
+    );
+    var gfx.ImageView view = img.create_view();
+    failures = check(img.is_valid() && view.is_valid(), failures);
+
+    var ptr float init_vals = memory.allocate<float>(64);
+    var ptr float pc_val = memory.allocate<float>(4);
+    var ptr uint8 raw = memory.allocate<uint8>(64);
+    var ptr uint8 pixels = memory.allocate<uint8>(64);
+    var ptr float raw_f = raw as ptr float;
+    var ptr uint8 pc_bytes = pc_val as ptr uint8;
+    var ptr uint8 init_bytes = init_vals as ptr uint8;
+
+    var gfx.RenderPassDesc rp = gfx.default_render_pass_desc();
+    rp.use_depth = false;
+    rp.clear_r = 0.0 as float;
+    rp.clear_g = 0.0 as float;
+    rp.clear_b = 1.0 as float;
+    rp.clear_a = 1.0 as float;
+
+    // ------------------------------------------------------------------
+    // Recording-order and validation checks on an encoder that is never
+    // submitted until its final clear-only pass.
+    // ------------------------------------------------------------------
+    var gfx.CommandEncoder enc_bad = device.create_command_encoder();
+    failures = check(enc_bad.is_valid() && enc_bad.is_recording(), failures);
+    failures = check(
+        failed_with(enc_bad.dispatch(1 as uint32, 1 as uint32, 1 as uint32), gfx.ErrorKind.InvalidState),
+        failures
+    );
+    failures = check(enc_bad.last_error().kind == gfx.ErrorKind.InvalidState, failures);
+    // Barriers need only a recording encoder outside any render pass.
+    failures = check(!gfx.graphics_failed(enc_bad.compute_barrier()), failures);
+    failures = check(enc_bad.last_error().kind == gfx.ErrorKind.None, failures);
+    failures = check(
+        !gfx.graphics_failed(enc_bad.compute_to_graphics_barrier()), failures
+    );
+    failures = check(
+        failed_with(enc_bad.bind_pipeline(&p_storage), gfx.ErrorKind.InvalidState),
+        failures
+    );
+    failures = check(
+        failed_with(enc_bad.bind_group(0 as uint32, &g_compute), gfx.ErrorKind.InvalidState),
+        failures
+    );
+    failures = check(
+        failed_with(enc_bad.push_constants(0 as uint32, 4 as uint32, pc_bytes), gfx.ErrorKind.InvalidState),
+        failures
+    );
+
+    // Binding a compute pipeline outside a pass can precede its group.
+    failures = check(!gfx.graphics_failed(enc_bad.bind_pipeline(&p_fill)), failures);
+    failures = check(enc_bad.last_error().kind == gfx.ErrorKind.None, failures);
+    failures = check(
+        failed_with(enc_bad.dispatch(1 as uint32, 1 as uint32, 1 as uint32), gfx.ErrorKind.InvalidState),
+        failures
+    );
+    failures = check(
+        failed_with(enc_bad.push_constants(4 as uint32, 4 as uint32, pc_bytes), gfx.ErrorKind.InvalidArgument),
+        failures
+    );
+    failures = check(
+        failed_with(enc_bad.push_constants(0 as uint32, 3 as uint32, pc_bytes), gfx.ErrorKind.InvalidArgument),
+        failures
+    );
+    failures = check(
+        failed_with(enc_bad.push_constants(2 as uint32, 2 as uint32, pc_bytes), gfx.ErrorKind.InvalidArgument),
+        failures
+    );
+    failures = check(
+        failed_with(enc_bad.push_constants(0 as uint32, 0 as uint32, pc_bytes), gfx.ErrorKind.InvalidArgument),
+        failures
+    );
+    failures = check(
+        failed_with(enc_bad.bind_group(0 as uint32, &g_frag), gfx.ErrorKind.InvalidArgument),
+        failures
+    );
+    failures = check(
+        failed_with(enc_bad.bind_group(1 as uint32, &g_compute), gfx.ErrorKind.InvalidArgument),
+        failures
+    );
+    failures = check(
+        failed_with(enc_bad.dispatch(0 as uint32, 1 as uint32, 1 as uint32), gfx.ErrorKind.InvalidArgument),
+        failures
+    );
+    failures = check(
+        failed_with(enc_bad.dispatch(1 as uint32, 0 as uint32, 1 as uint32), gfx.ErrorKind.InvalidArgument),
+        failures
+    );
+    failures = check(
+        failed_with(enc_bad.dispatch(1 as uint32, 1 as uint32, 0 as uint32), gfx.ErrorKind.InvalidArgument),
+        failures
+    );
+    failures = check(
+        !gfx.graphics_failed(enc_bad.bind_group(0 as uint32, &g_compute)), failures
+    );
+    failures = check(
+        !gfx.graphics_failed(enc_bad.push_constants(0 as uint32, 4 as uint32, pc_bytes)),
+        failures
+    );
+    failures = check(enc_bad.last_error().kind == gfx.ErrorKind.None, failures);
+
+    // Compute recording is rejected inside a render pass.
+    failures = check(!gfx.graphics_failed(enc_bad.begin_render_pass(&view, rp)), failures);
+    failures = check(
+        failed_with(enc_bad.dispatch(1 as uint32, 1 as uint32, 1 as uint32), gfx.ErrorKind.InvalidState),
+        failures
+    );
+    failures = check(
+        failed_with(enc_bad.bind_pipeline(&p_fill), gfx.ErrorKind.InvalidState),
+        failures
+    );
+    failures = check(
+        failed_with(enc_bad.bind_pipeline(&p_double), gfx.ErrorKind.InvalidState),
+        failures
+    );
+    failures = check(
+        failed_with(enc_bad.compute_barrier(), gfx.ErrorKind.InvalidState),
+        failures
+    );
+    failures = check(
+        failed_with(enc_bad.compute_to_graphics_barrier(), gfx.ErrorKind.InvalidState),
+        failures
+    );
+    failures = check(!gfx.graphics_failed(enc_bad.end_render_pass()), failures);
+    failures = check(!gfx.graphics_failed(enc_bad.end()), failures);
+    failures = check(!gfx.graphics_failed(enc_bad.submit_and_wait()), failures);
+    failures = check(enc_bad.is_complete(), failures);
+    failures = check(
+        failed_with(enc_bad.dispatch(1 as uint32, 1 as uint32, 1 as uint32), gfx.ErrorKind.InvalidState),
+        failures
+    );
+    failures = check(
+        failed_with(enc_bad.compute_barrier(), gfx.ErrorKind.InvalidState),
+        failures
+    );
+    failures = check(
+        failed_with(enc_bad.compute_to_graphics_barrier(), gfx.ErrorKind.InvalidState),
+        failures
+    );
+    enc_bad.destroy();
+
+    // ------------------------------------------------------------------
+    // Real dispatch: fill 16 elements with index + 0.125, barrier, double
+    // them, compute-to-graphics barrier, then read element 0 from a
+    // fragment shader and draw a full-screen triangle.
+    // ------------------------------------------------------------------
+    var int i = 0;
+    while (i < 16) {
+        init_vals[i] = 0.0 as float;
+        i = i + 1;
+    }
+    // Upload zeroed storage; compute_fill overwrites every element.
+    failures = check(!gfx.graphics_failed(storage.upload(init_bytes, 64 as uint64)), failures);
+    pc_val[0] = 0.125 as float;
+
+    var gfx.CommandEncoder enc = device.create_command_encoder();
+    failures = check(enc.is_valid() && enc.is_recording(), failures);
+    failures = check(!gfx.graphics_failed(enc.bind_pipeline(&p_fill)), failures);
+    failures = check(!gfx.graphics_failed(enc.bind_group(0 as uint32, &g_compute)), failures);
+    failures = check(
+        !gfx.graphics_failed(enc.push_constants(0 as uint32, 4 as uint32, pc_bytes)),
+        failures
+    );
+    failures = check(
+        !gfx.graphics_failed(enc.dispatch(4 as uint32, 1 as uint32, 1 as uint32)),
+        failures
+    );
+    failures = check(!gfx.graphics_failed(enc.compute_barrier()), failures);
+    failures = check(!gfx.graphics_failed(enc.bind_pipeline(&p_double)), failures);
+    failures = check(
+        !gfx.graphics_failed(enc.dispatch(4 as uint32, 1 as uint32, 1 as uint32)),
+        failures
+    );
+    failures = check(!gfx.graphics_failed(enc.compute_to_graphics_barrier()), failures);
+    failures = check(enc.last_error().kind == gfx.ErrorKind.None, failures);
+
+    failures = check(!gfx.graphics_failed(enc.begin_render_pass(&view, rp)), failures);
+    failures = check(!gfx.graphics_failed(enc.bind_group(0 as uint32, &g_frag)), failures);
+    failures = check(!gfx.graphics_failed(enc.bind_pipeline(&p_storage)), failures);
+    failures = check(
+        !gfx.graphics_failed(enc.draw(3 as uint32, 1 as uint32, 0 as uint32, 0 as uint32)),
+        failures
+    );
+    failures = check(!gfx.graphics_failed(enc.end_render_pass()), failures);
+    failures = check(!gfx.graphics_failed(enc.end()), failures);
+    failures = check(!gfx.graphics_failed(enc.submit_and_wait()), failures);
+    failures = check(enc.is_complete(), failures);
+    enc.destroy();
+    failures = check(!enc.is_valid(), failures);
+
+    // Results: (i + 0.125) * 2.0 for i in 0..15.
+    failures = check(
+        !gfx.graphics_failed(storage.download(raw, 64 as uint64)), failures
+    );
+    var float expected = 0.25 as float;
+    i = 0;
+    while (i < 16) {
+        if (raw_f[i] != expected) {
+            failures = check(false, failures);
+        }
+        expected = expected + (2.0 as float);
+        i = i + 1;
+    }
+    failures = check(raw_f[0] == (0.25 as float), failures);
+    failures = check(raw_f[15] == (30.25 as float), failures);
+
+    // Fragment shader output: vec4(0.25, 0, 0, 1) stored to RGBA8 UNORM.
+    failures = check(!gfx.graphics_failed(img.readback(pixels, 64 as uint64)), failures);
+    i = 0;
+    while (i < 16) {
+        if (!pixel_zero_tail(pixels, i)) {
+            failures = check(false, failures);
+        }
+        i = i + 1;
+    }
+    failures = check(pixel_zero_tail(pixels, 0), failures);
+
+    // ------------------------------------------------------------------
+    // Compute submodule v3 wrappers: dispatch, barriers, and readback.
+    // ------------------------------------------------------------------
+    var gfx.CommandEncoder enc_we = device.create_command_encoder();
+    let gfx.GraphicsError we_missing = gcompute.dispatch(
+        &enc_we, 1 as uint32, 1 as uint32, 1 as uint32
+    );
+    failures = check(we_missing.kind == gfx.ErrorKind.InvalidState, failures);
+    let gfx.GraphicsError we_barrier = gcompute.compute_barrier(&enc_we);
+    failures = check(we_barrier.kind == gfx.ErrorKind.None, failures);
+    enc_we.destroy();
+
+    i = 0;
+    while (i < 16) {
+        init_vals[i] = 0.5 as float;
+        i = i + 1;
+    }
+    failures = check(!gfx.graphics_failed(storage.upload(init_bytes, 64 as uint64)), failures);
+    pc_val[0] = 0.5 as float;
+
+    var gfx.CommandEncoder enc_w = device.create_command_encoder();
+    failures = check(!gfx.graphics_failed(enc_w.bind_pipeline(&p_fill)), failures);
+    failures = check(!gfx.graphics_failed(enc_w.bind_group(0 as uint32, &g_compute)), failures);
+    failures = check(
+        !gfx.graphics_failed(enc_w.push_constants(0 as uint32, 4 as uint32, pc_bytes)),
+        failures
+    );
+    let gfx.GraphicsError w_dispatch = gcompute.dispatch(
+        &enc_w, 4 as uint32, 1 as uint32, 1 as uint32
+    );
+    failures = check(w_dispatch.kind == gfx.ErrorKind.None, failures);
+    let gfx.GraphicsError w_cb = gcompute.compute_barrier(&enc_w);
+    failures = check(w_cb.kind == gfx.ErrorKind.None, failures);
+    let gfx.GraphicsError w_gb = gcompute.compute_to_graphics_barrier(&enc_w);
+    failures = check(w_gb.kind == gfx.ErrorKind.None, failures);
+    failures = check(!gfx.graphics_failed(enc_w.end()), failures);
+    failures = check(!gfx.graphics_failed(enc_w.submit_and_wait()), failures);
+    enc_w.destroy();
+
+    failures = check(
+        !gfx.graphics_failed(gcompute.readback_storage_buffer(&storage, raw, 64 as uint64)),
+        failures
+    );
+    expected = 0.5 as float;
+    i = 0;
+    while (i < 16) {
+        if (raw_f[i] != expected) {
+            failures = check(false, failures);
+        }
+        expected = expected + (1.0 as float);
+        i = i + 1;
+    }
+    failures = check(raw_f[0] == (0.5 as float), failures);
+    failures = check(raw_f[15] == (15.5 as float), failures);
+
+    // Wrapper readback surfaces buffer errors.
+    let gfx.GraphicsError w_zero = gcompute.readback_storage_buffer(
+        &storage, raw, 0 as uint64
+    );
+    failures = check(w_zero.kind == gfx.ErrorKind.InvalidArgument, failures);
+
+    // ------------------------------------------------------------------
+    // Teardown: dependents before parents, then statistics.
+    // ------------------------------------------------------------------
+    p_storage.destroy();
+    p_double.destroy();
+    p_fill.destroy();
+    g_frag.destroy();
+    g_compute.destroy();
+    storage.destroy();
+    view.destroy();
+    img.destroy();
+    pl_frag.destroy();
+    pl_compute.destroy();
+    bgl_frag.destroy();
+    bgl_compute.destroy();
+    cache.destroy();
+    sh_fill.destroy();
+    sh_double.destroy();
+    vs_full.destroy();
+    fs_storage.destroy();
+
+    failures = check(!p_fill.is_valid() && !p_fill.is_compute(), failures);
+    failures = check(!p_storage.is_valid() && !p_storage.is_compute(), failures);
+    failures = check(!storage.is_valid(), failures);
+    let gfx.ResourceStats final_stats = device.resource_stats();
+    failures = check(
+        final_stats.live_buffers == base.live_buffers &&
+        final_stats.live_images == base.live_images &&
+        final_stats.live_image_views == base.live_image_views &&
+        final_stats.live_samplers == base.live_samplers &&
+        final_stats.allocated_bytes == base.allocated_bytes &&
+        final_stats.deferred_bytes == base.deferred_bytes,
+        failures
+    );
+    failures = check(
+        final_stats.allocation_count > base.allocation_count, failures
+    );
+    failures = check(
+        final_stats.total_allocated_bytes > base.total_allocated_bytes, failures
+    );
+
+    // After device teardown, dispatch on a late encoder fails invalid state.
+    device.destroy();
+    var gfx.CommandEncoder late_enc = device.create_command_encoder();
+    failures = check(!late_enc.is_valid(), failures);
+    failures = check(
+        failed_with(late_enc.dispatch(1 as uint32, 1 as uint32, 1 as uint32), gfx.ErrorKind.InvalidState),
+        failures
+    );
+    failures = check(
+        failed_with(late_enc.compute_barrier(), gfx.ErrorKind.InvalidState),
+        failures
+    );
+    failures = check(
+        failed_with(late_enc.compute_to_graphics_barrier(), gfx.ErrorKind.InvalidState),
+        failures
+    );
+    late_enc.destroy();
+
+    adapter.destroy();
+    instance.destroy();
+    print(failures);
+    return failures;
+}

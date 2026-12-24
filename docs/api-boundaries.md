@@ -109,11 +109,25 @@ backend-independent descriptors and enums:
   `create_compute_pipeline_cached(shader, layout, cache)` create `Pipeline`
   handles from a `ShaderStage.Compute` module and a `PipelineLayout` whose
   push-constant range covers compute; `Pipeline.is_compute()` distinguishes
-  compute pipelines. `nirqoba_graphics.compute` (module version 2) re-exports
-  these types and wrappers. Compute dispatch recording, barriers, and readback
-  are not part of this milestone.
+  compute pipelines. `CommandEncoder.dispatch(x, y, z)` records a compute
+  dispatch outside any render pass after a compute pipeline and all required
+  descriptor sets are bound. `CommandEncoder.compute_barrier()` orders earlier
+  compute writes before later compute reads and writes;
+  `CommandEncoder.compute_to_graphics_barrier()` makes compute writes visible
+  to vertex and fragment shader reads. `nirqoba_graphics.compute` (module
+  version 3) re-exports these types and wraps storage buffers, bind-group
+  layout entries, compute pipelines, dispatch, barriers, and
+  `readback_storage_buffer(buffer, out_data, size)`.
 - Recording model: `IndexType`, `RenderPassDesc`, `default_render_pass_desc`,
-  and `CommandEncoder` via `Device.create_command_encoder()`.
+  and `CommandEncoder` via `Device.create_command_encoder()`. Graphics
+  pipelines bind inside a render pass with bind groups recorded before or
+  after the pipeline. Compute pipelines bind, accept bind groups, push
+  constants, dispatch, and record barriers only outside render passes; no
+  compute recording call is valid while a render pass is active. Dispatch
+  requires a live compute pipeline, nonzero group counts, and complete,
+  serial-matched bind groups; it rejects graphics pipelines and missing sets.
+  Barriers are coarse global memory barriers and require only a recording
+  encoder outside a render pass.
 - `nirqoba_graphics.render` (module version 2) re-exports `GraphicsError`,
   `ErrorKind`, `DeviceCapabilities`, `IndexType`, `RenderPassDesc`,
   `CommandEncoder`, and `default_render_pass_desc()`.

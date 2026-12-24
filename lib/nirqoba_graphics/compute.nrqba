@@ -23,7 +23,7 @@ public type Pipeline = gfx.Pipeline;
 public type CommandEncoder = gfx.CommandEncoder;
 
 public int32 function compute_module_version() {
-    return 2 as int32;
+    return 3 as int32;
 }
 
 // Host-visible storage buffer description for compute inputs and results.
@@ -66,4 +66,39 @@ public gfx.Pipeline function create_compute_pipeline_cached(
     borrow ptr PipelineCache cache
 ) {
     return (*device).create_compute_pipeline_cached(shader, layout, cache);
+}
+
+// Records a compute dispatch on an encoder outside any render pass.
+public gfx.GraphicsError function dispatch(
+    borrow mut ptr gfx.CommandEncoder encoder,
+    uint32 group_count_x,
+    uint32 group_count_y,
+    uint32 group_count_z
+) {
+    return (*encoder).dispatch(group_count_x, group_count_y, group_count_z);
+}
+
+// Orders earlier compute writes before later compute reads and writes.
+public gfx.GraphicsError function compute_barrier(
+    borrow mut ptr gfx.CommandEncoder encoder
+) {
+    return (*encoder).compute_barrier();
+}
+
+// Makes compute writes visible to graphics shaders recorded after this point.
+public gfx.GraphicsError function compute_to_graphics_barrier(
+    borrow mut ptr gfx.CommandEncoder encoder
+) {
+    return (*encoder).compute_to_graphics_barrier();
+}
+
+// Copies a storage buffer into caller memory. The command encoder that wrote
+// the buffer must have been submitted and waited on first; this call only
+// performs the buffer download.
+public gfx.GraphicsError function readback_storage_buffer(
+    borrow mut ptr gfx.Buffer buffer,
+    borrow mut ptr uint8 out_data,
+    uint64 size
+) {
+    return (*buffer).download(out_data, size);
 }
