@@ -161,6 +161,15 @@ uses its own release version, independent of the Nirqoba compiler version.
 - Public submodule `nirqoba_graphics.render`, `nirqoba_graphics.surface`, and
   `nirqoba_graphics.texture` are now module version 3, adding the Phase 5
   swapchain, frame, render-pass, and texture types and helpers.
+- Camera and transform math layered on the shared `math3d` package: `Quat`
+  (identity, axis-angle, Hamilton product, conjugate, normalize, vector
+  rotation, rotation matrix), `Transform` (position, rotation, scale; TRS
+  matrix, point/direction transforms, parent/child composition), and `Camera`
+  (perspective and orthographic look-at constructors, `camera_view`,
+  `camera_projection`, `camera_view_projection`, `camera_is_valid`, plus
+  `mat4_ortho_vk` for Y-down Vulkan clip space). `nirqoba_graphics.math` is now
+  module version 2 and re-exports the `math3d` vector/matrix helpers together
+  with the new quaternion, transform, and camera helpers.
 
 ### Fixed
 

@@ -1,13 +1,202 @@
 module math;
 
-// nirqoba_graphics.math - cameras, transforms, and projection helpers backed
-// by the stdlib math3d implementation.
+// nirqoba_graphics.math - cameras, transforms, quaternions, and projection
+// helpers backed by the stdlib math3d implementation.
 
+import math3d;
 import nirqoba_graphics as gfx;
 
 public type GraphicsError = gfx.GraphicsError;
 public type ErrorKind = gfx.ErrorKind;
 
+public type Vec3 = math3d.Vec3;
+public type Vec4 = math3d.Vec4;
+public type Mat4 = math3d.Mat4;
+public type Quat = gfx.Quat;
+public type Transform = gfx.Transform;
+public type Camera = gfx.Camera;
+
+public Vec3 function vec3_new(float x, float y, float z) {
+    return math3d.vec3_new(x, y, z);
+}
+
+public Vec3 function vec3_zero() {
+    return math3d.vec3_zero();
+}
+
+public Vec4 function vec4_new(float x, float y, float z, float w) {
+    return math3d.vec4_new(x, y, z, w);
+}
+
+public Mat4 function mat4_identity() {
+    return math3d.mat4_identity();
+}
+
+public Mat4 function mat4_mul(Mat4 a, Mat4 b) {
+    return math3d.mat4_mul(a, b);
+}
+
+public Mat4 function mat4_translate(Vec3 t) {
+    return math3d.mat4_translate(t);
+}
+
+public Mat4 function mat4_rotate_x(float radians) {
+    return math3d.mat4_rotate_x(radians);
+}
+
+public Mat4 function mat4_rotate_y(float radians) {
+    return math3d.mat4_rotate_y(radians);
+}
+
+public Mat4 function mat4_rotate_z(float radians) {
+    return math3d.mat4_rotate_z(radians);
+}
+
+public Mat4 function mat4_rotate_axis(Vec3 axis, float radians) {
+    return math3d.mat4_rotate_axis(axis, radians);
+}
+
+public Mat4 function perspective_vk(
+    float fov_rad,
+    float aspect,
+    float near_z,
+    float far_z
+) {
+    return math3d.perspective_vk(fov_rad, aspect, near_z, far_z);
+}
+
+public Mat4 function look_at_vk(Vec3 eye, Vec3 center, Vec3 up) {
+    return math3d.look_at_vk(eye, center, up);
+}
+
+public Mat4 function mat4_ortho_vk(
+    float left,
+    float right,
+    float bottom,
+    float top,
+    float near_z,
+    float far_z
+) {
+    return gfx.mat4_ortho_vk(left, right, bottom, top, near_z, far_z);
+}
+
+public Quat function quat_identity() {
+    return gfx.quat_identity();
+}
+
+public Quat function quat_from_axis_angle(Vec3 axis, float radians) {
+    return gfx.quat_from_axis_angle(axis, radians);
+}
+
+public Quat function quat_conjugate(Quat q) {
+    return gfx.quat_conjugate(q);
+}
+
+public Quat function quat_normalize(Quat q) {
+    return gfx.quat_normalize(q);
+}
+
+public Quat function quat_mul(Quat a, Quat b) {
+    return gfx.quat_mul(a, b);
+}
+
+public Vec3 function quat_rotate_vec3(Quat q, Vec3 v) {
+    return gfx.quat_rotate_vec3(q, v);
+}
+
+public Mat4 function quat_to_mat4(Quat q) {
+    return gfx.quat_to_mat4(q);
+}
+
+public Transform function transform_identity() {
+    return gfx.transform_identity();
+}
+
+public Transform function transform_from_position(Vec3 position) {
+    return gfx.transform_from_position(position);
+}
+
+public Transform function transform_from_rotation(Quat rotation) {
+    return gfx.transform_from_rotation(rotation);
+}
+
+public Transform function transform_from_trs(
+    Vec3 position,
+    Quat rotation,
+    Vec3 scale
+) {
+    return gfx.transform_from_trs(position, rotation, scale);
+}
+
+public Mat4 function transform_to_matrix(Transform t) {
+    return gfx.transform_to_matrix(t);
+}
+
+public Vec3 function transform_point(Transform t, Vec3 point) {
+    return gfx.transform_point(t, point);
+}
+
+public Vec3 function transform_direction(Transform t, Vec3 direction) {
+    return gfx.transform_direction(t, direction);
+}
+
+public Transform function transform_mul(Transform parent, Transform child) {
+    return gfx.transform_mul(parent, child);
+}
+
+public Camera function camera_perspective(
+    float fov_y_radians,
+    float aspect,
+    float near_z,
+    float far_z
+) {
+    return gfx.camera_perspective(fov_y_radians, aspect, near_z, far_z);
+}
+
+public Camera function camera_perspective_look_at(
+    Vec3 eye,
+    Vec3 target,
+    Vec3 up,
+    float fov_y_radians,
+    float aspect,
+    float near_z,
+    float far_z
+) {
+    return gfx.camera_perspective_look_at(
+        eye, target, up, fov_y_radians, aspect, near_z, far_z
+    );
+}
+
+public Camera function camera_orthographic_look_at(
+    Vec3 eye,
+    Vec3 target,
+    Vec3 up,
+    float view_height,
+    float aspect,
+    float near_z,
+    float far_z
+) {
+    return gfx.camera_orthographic_look_at(
+        eye, target, up, view_height, aspect, near_z, far_z
+    );
+}
+
+public Mat4 function camera_view(Camera c) {
+    return gfx.camera_view(c);
+}
+
+public Mat4 function camera_projection(Camera c) {
+    return gfx.camera_projection(c);
+}
+
+public Mat4 function camera_view_projection(Camera c) {
+    return gfx.camera_view_projection(c);
+}
+
+public bool function camera_is_valid(Camera c) {
+    return gfx.camera_is_valid(c);
+}
+
 public int32 function math_module_version() {
-    return 1 as int32;
+    return 2 as int32;
 }

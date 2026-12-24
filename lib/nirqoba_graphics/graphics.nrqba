@@ -1,6 +1,14 @@
 module nirqoba_graphics;
 
+import math3d;
 import "internal.nrqba" as internal;
+
+// Single-precision math needed by the quaternion helpers. The stdlib math
+// package cannot be imported here because the compiler resolves `math` to the
+// sibling nirqoba_graphics.math submodule inside this package.
+extern "C" __cdecl float function sinf(float x);
+extern "C" __cdecl float function cosf(float x);
+extern "C" __cdecl float function sqrtf(float x);
 
 // Nirqoba Graphics root package API.
 //
@@ -28,6 +36,341 @@ public int32 function version_minor() {
 
 public int32 function version_patch() {
     return GFX_VERSION_PATCH;
+}
+
+// ---------------------------------------------------------------------------
+// Cameras, transforms, and quaternion math
+// ---------------------------------------------------------------------------
+
+// Unit quaternion (x, y, z, w). Rotation helpers assume unit length; call
+// quat_normalize() after accumulating products if precision matters.
+@repr(C)
+public struct Quat {
+    public float x;
+    public float y;
+    public float z;
+    public float w;
+}
+
+public Quat function quat_identity() {
+    return Quat {
+        x: 0.0 as float,
+        y: 0.0 as float,
+        z: 0.0 as float,
+        w: 1.0 as float
+    };
+}
+
+public Quat function quat_from_axis_angle(math3d.Vec3 axis, float radians) {
+    if (math3d.vec3_length_sq(axis) <= (0.0000001 as float)) {
+        return quat_identity();
+    }
+    let math3d.Vec3 unit_axis = math3d.vec3_normalize(axis);
+    let float half_angle = radians * (0.5 as float);
+    let float sine = sinf(half_angle);
+    return Quat {
+        x: unit_axis.x * sine,
+        y: unit_axis.y * sine,
+        z: unit_axis.z * sine,
+        w: cosf(half_angle)
+    };
+}
+
+public Quat function quat_conjugate(Quat q) {
+    return Quat {
+        x: (0.0 as float) - q.x,
+        y: (0.0 as float) - q.y,
+        z: (0.0 as float) - q.z,
+        w: q.w
+    };
+}
+
+public Quat function quat_normalize(Quat q) {
+    let float len = sqrtf(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    if (len <= (0.0000001 as float)) {
+        return quat_identity();
+    }
+    let float inv = (1.0 as float) / len;
+    return Quat { x: q.x * inv, y: q.y * inv, z: q.z * inv, w: q.w * inv };
+}
+
+// Hamilton product a * b: the rotation b is applied first, then a.
+public Quat function quat_mul(Quat a, Quat b) {
+    return Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    };
+}
+
+public math3d.Vec3 function quat_rotate_vec3(Quat q, math3d.Vec3 v) {
+    let math3d.Vec3 axis = math3d.vec3_new(q.x, q.y, q.z);
+    let math3d.Vec3 t = math3d.vec3_scale(
+        math3d.vec3_cross(axis, v), 2.0 as float
+    );
+    return math3d.vec3_add(
+        math3d.vec3_add(v, math3d.vec3_scale(t, q.w)),
+        math3d.vec3_cross(axis, t)
+    );
+}
+
+// Column-major rotation matrix matching math3d.mat4_rotate_axis().
+public math3d.Mat4 function quat_to_mat4(Quat q) {
+    let float xx = q.x * q.x;
+    let float yy = q.y * q.y;
+    let float zz = q.z * q.z;
+    let float xy = q.x * q.y;
+    let float xz = q.x * q.z;
+    let float yz = q.y * q.z;
+    let float wx = q.w * q.x;
+    let float wy = q.w * q.y;
+    let float wz = q.w * q.z;
+    let float two = 2.0 as float;
+    let float one = 1.0 as float;
+    var math3d.Mat4 m = math3d.mat4_identity();
+    m.data[0] = one - two * (yy + zz);
+    m.data[1] = two * (xy + wz);
+    m.data[2] = two * (xz - wy);
+    m.data[4] = two * (xy - wz);
+    m.data[5] = one - two * (xx + zz);
+    m.data[6] = two * (yz + wx);
+    m.data[8] = two * (xz + wy);
+    m.data[9] = two * (yz - wx);
+    m.data[10] = one - two * (xx + yy);
+    return m;
+}
+
+// Position, rotation, and non-uniform scale. transform_to_matrix() applies
+// scale first, then rotation, then translation (T * R * S).
+@repr(C)
+public struct Transform {
+    public math3d.Vec3 position;
+    public Quat rotation;
+    public math3d.Vec3 scale;
+}
+
+public Transform function transform_identity() {
+    return Transform {
+        position: math3d.vec3_zero(),
+        rotation: quat_identity(),
+        scale: math3d.vec3_new(1.0 as float, 1.0 as float, 1.0 as float)
+    };
+}
+
+public Transform function transform_from_position(math3d.Vec3 position) {
+    var Transform t = transform_identity();
+    t.position = position;
+    return t;
+}
+
+public Transform function transform_from_rotation(Quat rotation) {
+    return Transform {
+        position: math3d.vec3_zero(),
+        rotation: rotation,
+        scale: math3d.vec3_new(1.0 as float, 1.0 as float, 1.0 as float)
+    };
+}
+
+public Transform function transform_from_trs(
+    math3d.Vec3 position,
+    Quat rotation,
+    math3d.Vec3 scale
+) {
+    return Transform { position: position, rotation: rotation, scale: scale };
+}
+
+public math3d.Mat4 function transform_to_matrix(Transform t) {
+    let math3d.Mat4 rotation = quat_to_mat4(t.rotation);
+    let math3d.Mat4 scaling = math3d.mat4_scale(t.scale);
+    let math3d.Mat4 translation = math3d.mat4_translate(t.position);
+    return math3d.mat4_mul(translation, math3d.mat4_mul(rotation, scaling));
+}
+
+public math3d.Vec3 function transform_point(Transform t, math3d.Vec3 point) {
+    let math3d.Vec3 scaled = math3d.vec3_new(
+        point.x * t.scale.x, point.y * t.scale.y, point.z * t.scale.z
+    );
+    let math3d.Vec3 rotated = quat_rotate_vec3(t.rotation, scaled);
+    return math3d.vec3_add(t.position, rotated);
+}
+
+public math3d.Vec3 function transform_direction(Transform t, math3d.Vec3 direction) {
+    let math3d.Vec3 scaled = math3d.vec3_new(
+        direction.x * t.scale.x,
+        direction.y * t.scale.y,
+        direction.z * t.scale.z
+    );
+    return quat_rotate_vec3(t.rotation, scaled);
+}
+
+// Composes a parent and local child transform. The returned TRS reproduces
+// parent_matrix * child_matrix for unit quaternions and TRS inputs.
+public Transform function transform_mul(Transform parent, Transform child) {
+    let math3d.Vec3 child_scaled = math3d.vec3_new(
+        child.position.x * parent.scale.x,
+        child.position.y * parent.scale.y,
+        child.position.z * parent.scale.z
+    );
+    let math3d.Vec3 child_rotated = quat_rotate_vec3(parent.rotation, child_scaled);
+    return Transform {
+        position: math3d.vec3_add(parent.position, child_rotated),
+        rotation: quat_normalize(quat_mul(parent.rotation, child.rotation)),
+        scale: math3d.vec3_new(
+            parent.scale.x * child.scale.x,
+            parent.scale.y * child.scale.y,
+            parent.scale.z * child.scale.z
+        )
+    };
+}
+
+// Right-handed orthographic projection for Vulkan clip space: Y is inverted
+// (Y-down NDC, matching math3d.perspective_vk) and depth maps the view-space
+// range [-near_z, -far_z] to [0.0, 1.0].
+public math3d.Mat4 function mat4_ortho_vk(
+    float left,
+    float right,
+    float bottom,
+    float top,
+    float near_z,
+    float far_z
+) {
+    let float zero = 0.0 as float;
+    let float one = 1.0 as float;
+    let float two = 2.0 as float;
+    var math3d.Mat4 m = math3d.mat4_zero();
+    m.data[0] = two / (right - left);
+    m.data[5] = (zero - two) / (top - bottom);
+    m.data[10] = one / (near_z - far_z);
+    m.data[12] = (zero - (right + left)) / (right - left);
+    m.data[13] = (top + bottom) / (top - bottom);
+    m.data[14] = near_z / (near_z - far_z);
+    m.data[15] = one;
+    return m;
+}
+
+// A view camera: view is built from position/target/up with
+// math3d.look_at_vk; projection is perspective_vk or mat4_ortho_vk centered
+// on the view axis (ortho_height is the full visible height, width follows
+// aspect).
+public struct Camera {
+    public math3d.Vec3 position;
+    public math3d.Vec3 target;
+    public math3d.Vec3 up;
+    public float fov_y_radians;
+    public float aspect;
+    public float near_z;
+    public float far_z;
+    public bool orthographic;
+    public float ortho_height;
+}
+
+public Camera function camera_perspective(
+    float fov_y_radians,
+    float aspect,
+    float near_z,
+    float far_z
+) {
+    return Camera {
+        position: math3d.vec3_zero(),
+        target: math3d.vec3_new(0.0 as float, 0.0 as float, (0.0 as float) - (1.0 as float)),
+        up: math3d.vec3_new(0.0 as float, 1.0 as float, 0.0 as float),
+        fov_y_radians: fov_y_radians,
+        aspect: aspect,
+        near_z: near_z,
+        far_z: far_z,
+        orthographic: false,
+        ortho_height: 2.0 as float
+    };
+}
+
+public Camera function camera_perspective_look_at(
+    math3d.Vec3 eye,
+    math3d.Vec3 target,
+    math3d.Vec3 up,
+    float fov_y_radians,
+    float aspect,
+    float near_z,
+    float far_z
+) {
+    var Camera c = camera_perspective(fov_y_radians, aspect, near_z, far_z);
+    c.position = eye;
+    c.target = target;
+    c.up = up;
+    return c;
+}
+
+public Camera function camera_orthographic_look_at(
+    math3d.Vec3 eye,
+    math3d.Vec3 target,
+    math3d.Vec3 up,
+    float view_height,
+    float aspect,
+    float near_z,
+    float far_z
+) {
+    return Camera {
+        position: eye,
+        target: target,
+        up: up,
+        fov_y_radians: 1.0471976 as float,
+        aspect: aspect,
+        near_z: near_z,
+        far_z: far_z,
+        orthographic: true,
+        ortho_height: view_height
+    };
+}
+
+public math3d.Mat4 function camera_view(Camera c) {
+    return math3d.look_at_vk(c.position, c.target, c.up);
+}
+
+public math3d.Mat4 function camera_projection(Camera c) {
+    if (c.orthographic) {
+        let float half_h = c.ortho_height * (0.5 as float);
+        let float half_w = half_h * c.aspect;
+        return mat4_ortho_vk(
+            (0.0 as float) - half_w,
+            half_w,
+            (0.0 as float) - half_h,
+            half_h,
+            c.near_z,
+            c.far_z
+        );
+    }
+    return math3d.perspective_vk(
+        c.fov_y_radians, c.aspect, c.near_z, c.far_z
+    );
+}
+
+public math3d.Mat4 function camera_view_projection(Camera c) {
+    return math3d.mat4_mul(camera_projection(c), camera_view(c));
+}
+
+// Checks that a camera describes a usable, non-degenerate projection.
+public bool function camera_is_valid(Camera c) {
+    let float tiny = 0.0001 as float;
+    if (c.aspect <= (0.0 as float) || c.near_z <= (0.0 as float) ||
+        c.far_z <= c.near_z) {
+        return false;
+    }
+    let float distance = math3d.vec3_distance(c.position, c.target);
+    if (distance <= tiny || math3d.vec3_length_sq(c.up) <= tiny) {
+        return false;
+    }
+    let math3d.Vec3 forward = math3d.vec3_normalize(
+        math3d.vec3_sub(c.target, c.position)
+    );
+    let math3d.Vec3 side = math3d.vec3_cross(forward, c.up);
+    if (math3d.vec3_length_sq(side) <= tiny) {
+        return false;
+    }
+    if (c.orthographic) {
+        return c.ortho_height > (0.0 as float);
+    }
+    return c.fov_y_radians > (0.0 as float) &&
+        c.fov_y_radians < (3.1415927 as float);
 }
 
 // ---------------------------------------------------------------------------

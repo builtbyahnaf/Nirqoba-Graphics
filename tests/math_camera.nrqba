@@ -1,0 +1,348 @@
+import math3d;
+import nirqoba_graphics as gfx;
+import nirqoba_graphics.math as gmath;
+
+// Camera, transform, quaternion, and orthographic projection math on the CPU.
+// No GPU or window is created by this test.
+
+bool function near(float a, float b, float eps) {
+    let float d = a - b;
+    return d < eps && d > ((0.0 as float) - eps);
+}
+
+bool function near_vec(math3d.Vec3 a, math3d.Vec3 b, float eps) {
+    return near(a.x, b.x, eps) && near(a.y, b.y, eps) && near(a.z, b.z, eps);
+}
+
+bool function near_vec4(math3d.Vec4 a, math3d.Vec4 b, float eps) {
+    return near(a.x, b.x, eps) && near(a.y, b.y, eps) &&
+        near(a.z, b.z, eps) && near(a.w, b.w, eps);
+}
+
+bool function near_mat(math3d.Mat4 a, math3d.Mat4 b, float eps) {
+    var int i = 0;
+    while (i < 16) {
+        if (!near(a.data[i], b.data[i], eps)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+bool function near_quat(gfx.Quat a, gfx.Quat b, float eps) {
+    return near(a.x, b.x, eps) && near(a.y, b.y, eps) &&
+        near(a.z, b.z, eps) && near(a.w, b.w, eps);
+}
+
+int function check(bool condition, int failures) {
+    print(condition);
+    if (!condition) { return failures + 1; }
+    return failures;
+}
+
+int function main() {
+    var int failures = 0;
+    let float eps = 0.0001 as float;
+    let math3d.Vec3 x_axis = math3d.vec3_new(1.0 as float, 0.0 as float, 0.0 as float);
+    let math3d.Vec3 y_axis = math3d.vec3_new(0.0 as float, 1.0 as float, 0.0 as float);
+    let math3d.Vec3 z_axis = math3d.vec3_new(0.0 as float, 0.0 as float, 1.0 as float);
+    let math3d.Vec3 sample = math3d.vec3_new(1.0 as float, 2.0 as float, 3.0 as float);
+    let float quarter_turn = 1.5707964 as float;
+
+    // Identity and axis-angle rotations.
+    let gfx.Quat qi = gfx.quat_identity();
+    failures = check(near_vec(gfx.quat_rotate_vec3(qi, sample), sample, eps), failures);
+    failures = check(near_mat(gfx.quat_to_mat4(qi), math3d.mat4_identity(), eps), failures);
+
+    let gfx.Quat qz = gfx.quat_from_axis_angle(z_axis, quarter_turn);
+    failures = check(near_vec(gfx.quat_rotate_vec3(qz, x_axis), y_axis, eps), failures);
+    failures = check(
+        near_vec(
+            gfx.quat_rotate_vec3(qz, y_axis),
+            math3d.vec3_new((0.0 as float) - (1.0 as float), 0.0 as float, 0.0 as float),
+            eps
+        ),
+        failures
+    );
+    failures = check(
+        near_mat(gfx.quat_to_mat4(qz), math3d.mat4_rotate_z(quarter_turn), eps),
+        failures
+    );
+    let gfx.Quat qx = gfx.quat_from_axis_angle(x_axis, quarter_turn);
+    failures = check(
+        near_mat(gfx.quat_to_mat4(qx), math3d.mat4_rotate_x(quarter_turn), eps),
+        failures
+    );
+    let gfx.Quat qy = gfx.quat_from_axis_angle(y_axis, quarter_turn);
+    failures = check(
+        near_mat(gfx.quat_to_mat4(qy), math3d.mat4_rotate_y(quarter_turn), eps),
+        failures
+    );
+
+    // Composition matches matrix composition: qz * qx applies qx then qz.
+    let gfx.Quat combined = gfx.quat_mul(qz, qx);
+    failures = check(
+        near_vec(gfx.quat_rotate_vec3(combined, y_axis), z_axis, eps),
+        failures
+    );
+    failures = check(
+        near_mat(
+            gfx.quat_to_mat4(combined),
+            math3d.mat4_mul(
+                math3d.mat4_rotate_z(quarter_turn),
+                math3d.mat4_rotate_x(quarter_turn)
+            ),
+            eps
+        ),
+        failures
+    );
+
+    // Conjugation and normalization.
+    let gfx.Quat unit_identity = gfx.quat_normalize(
+        gfx.quat_mul(combined, gfx.quat_conjugate(combined))
+    );
+    failures = check(near_quat(unit_identity, qi, eps), failures);
+    let gfx.Quat scaled = gfx.quat_normalize(
+        gfx.Quat { x: 0.0 as float, y: 0.0 as float, z: 2.0 as float, w: 2.0 as float }
+    );
+    failures = check(
+        near_vec(gfx.quat_rotate_vec3(scaled, x_axis), y_axis, eps),
+        failures
+    );
+    let gfx.Quat degenerate = gfx.quat_from_axis_angle(
+        math3d.vec3_zero(), quarter_turn
+    );
+    failures = check(near_quat(degenerate, qi, eps), failures);
+
+    // Transform composition (T * R * S).
+    let gfx.Transform identity_transform = gfx.transform_identity();
+    failures = check(
+        near_mat(gfx.transform_to_matrix(identity_transform), math3d.mat4_identity(), eps),
+        failures
+    );
+
+    let gfx.Transform trs = gfx.transform_from_trs(
+        math3d.vec3_new(0.0 as float, 0.0 as float, 5.0 as float),
+        qz,
+        math3d.vec3_new(2.0 as float, 1.0 as float, 1.0 as float)
+    );
+    let math3d.Vec3 trs_point = gfx.transform_point(trs, x_axis);
+    failures = check(
+        near_vec(
+            trs_point,
+            math3d.vec3_new(0.0 as float, 2.0 as float, 5.0 as float),
+            eps
+        ),
+        failures
+    );
+    let math3d.Vec4 trs_clip = math3d.mat4_mul_vec4(
+        gfx.transform_to_matrix(trs),
+        math3d.vec4_new(1.0 as float, 0.0 as float, 0.0 as float, 1.0 as float)
+    );
+    failures = check(
+        near_vec4(
+            trs_clip,
+            math3d.vec4_new(0.0 as float, 2.0 as float, 5.0 as float, 1.0 as float),
+            eps
+        ),
+        failures
+    );
+
+    // Parent/child composition and direction transforms.
+    let gfx.Transform parent = gfx.transform_from_trs(
+        math3d.vec3_new(1.0 as float, 0.0 as float, 0.0 as float),
+        qz,
+        math3d.vec3_new(2.0 as float, 1.0 as float, 1.0 as float)
+    );
+    let gfx.Transform child = gfx.transform_from_position(x_axis);
+    let gfx.Transform world = gfx.transform_mul(parent, child);
+    let math3d.Mat4 parent_matrix = gfx.transform_to_matrix(parent);
+    failures = check(
+        near_mat(
+            gfx.transform_to_matrix(world),
+            math3d.mat4_mul(parent_matrix, gfx.transform_to_matrix(child)),
+            eps
+        ),
+        failures
+    );
+    failures = check(
+        near_vec(
+            world.position,
+            gfx.transform_point(parent, child.position),
+            eps
+        ),
+        failures
+    );
+    failures = check(
+        near_vec(
+            gfx.transform_direction(parent, x_axis),
+            math3d.vec3_new(0.0 as float, 2.0 as float, 0.0 as float),
+            eps
+        ),
+        failures
+    );
+
+    // Orthographic Vulkan projection: Y-down NDC, depth in [0, 1].
+    let math3d.Mat4 ortho = gfx.mat4_ortho_vk(
+        (0.0 as float) - (2.0 as float),
+        2.0 as float,
+        (0.0 as float) - (1.0 as float),
+        1.0 as float,
+        1.0 as float,
+        5.0 as float
+    );
+    let math3d.Vec4 ortho_near = math3d.mat4_mul_vec4(
+        ortho, math3d.vec4_new(0.0 as float, 0.0 as float, (0.0 as float) - (1.0 as float), 1.0 as float)
+    );
+    let math3d.Vec4 ortho_far = math3d.mat4_mul_vec4(
+        ortho, math3d.vec4_new(0.0 as float, 0.0 as float, (0.0 as float) - (5.0 as float), 1.0 as float)
+    );
+    failures = check(near(ortho_near.z, 0.0 as float, eps), failures);
+    failures = check(near(ortho_near.w, 1.0 as float, eps), failures);
+    failures = check(near(ortho_far.z, 1.0 as float, eps), failures);
+    let math3d.Vec4 ortho_right = math3d.mat4_mul_vec4(
+        ortho, math3d.vec4_new(2.0 as float, 0.0 as float, 0.0 as float, 1.0 as float)
+    );
+    let math3d.Vec4 ortho_top = math3d.mat4_mul_vec4(
+        ortho, math3d.vec4_new(0.0 as float, 1.0 as float, 0.0 as float, 1.0 as float)
+    );
+    failures = check(near(ortho_right.x, 1.0 as float, eps), failures);
+    failures = check(near(ortho_top.y, (0.0 as float) - (1.0 as float), eps), failures);
+
+    // Perspective camera looking down -Z from (0, 0, 3).
+    let gfx.Camera perspective = gfx.camera_perspective_look_at(
+        math3d.vec3_new(0.0 as float, 0.0 as float, 3.0 as float),
+        math3d.vec3_zero(),
+        y_axis,
+        quarter_turn,
+        1.0 as float,
+        0.1 as float,
+        10.0 as float
+    );
+    failures = check(gfx.camera_is_valid(perspective), failures);
+    let math3d.Mat4 pv = gfx.camera_view_projection(perspective);
+    let math3d.Vec4 center_clip = math3d.mat4_mul_vec4(
+        pv, math3d.vec4_new(0.0 as float, 0.0 as float, 0.0 as float, 1.0 as float)
+    );
+    failures = check(near(center_clip.x, 0.0 as float, eps), failures);
+    failures = check(near(center_clip.y, 0.0 as float, eps), failures);
+    failures = check(center_clip.z > (0.0 as float) && center_clip.z < center_clip.w, failures);
+    failures = check(near(center_clip.w, 3.0 as float, eps), failures);
+    let math3d.Vec4 near_clip = math3d.mat4_mul_vec4(
+        pv, math3d.vec4_new(0.0 as float, 0.0 as float, 2.9 as float, 1.0 as float)
+    );
+    let math3d.Vec4 far_clip = math3d.mat4_mul_vec4(
+        pv, math3d.vec4_new(0.0 as float, 0.0 as float, (0.0 as float) - (7.0 as float), 1.0 as float)
+    );
+    failures = check(near(near_clip.z, 0.0 as float, eps), failures);
+    failures = check(near(far_clip.z, far_clip.w, eps), failures);
+    let math3d.Vec4 above_clip = math3d.mat4_mul_vec4(
+        pv, math3d.vec4_new(0.0 as float, 1.0 as float, 0.0 as float, 1.0 as float)
+    );
+    failures = check(above_clip.y < (0.0 as float), failures);
+    let math3d.Vec4 right_clip = math3d.mat4_mul_vec4(
+        pv, math3d.vec4_new(1.0 as float, 0.0 as float, 0.0 as float, 1.0 as float)
+    );
+    failures = check(near(right_clip.x * (3.0 as float), right_clip.w, eps), failures);
+
+    // Orthographic camera: 4:2 visible area, near 1, far 5.
+    let gfx.Camera orthographic = gfx.camera_orthographic_look_at(
+        math3d.vec3_new(0.0 as float, 0.0 as float, 3.0 as float),
+        math3d.vec3_zero(),
+        y_axis,
+        2.0 as float,
+        2.0 as float,
+        1.0 as float,
+        5.0 as float
+    );
+    failures = check(gfx.camera_is_valid(orthographic), failures);
+    let math3d.Mat4 ov = gfx.camera_view_projection(orthographic);
+    let math3d.Vec4 ortho_center = math3d.mat4_mul_vec4(
+        ov, math3d.vec4_new(0.0 as float, 0.0 as float, 0.0 as float, 1.0 as float)
+    );
+    failures = check(near(ortho_center.x, 0.0 as float, eps), failures);
+    failures = check(near(ortho_center.y, 0.0 as float, eps), failures);
+    failures = check(near(ortho_center.z, 0.5 as float, eps), failures);
+    failures = check(near(ortho_center.w, 1.0 as float, eps), failures);
+    let math3d.Vec4 ortho_world_right = math3d.mat4_mul_vec4(
+        ov, math3d.vec4_new(2.0 as float, 0.0 as float, 0.0 as float, 1.0 as float)
+    );
+    let math3d.Vec4 ortho_world_top = math3d.mat4_mul_vec4(
+        ov, math3d.vec4_new(0.0 as float, 1.0 as float, 0.0 as float, 1.0 as float)
+    );
+    failures = check(near(ortho_world_right.x, 1.0 as float, eps), failures);
+    failures = check(near(ortho_world_top.y, (0.0 as float) - (1.0 as float), eps), failures);
+
+    // Invalid camera configurations are rejected by camera_is_valid.
+    let gfx.Camera bad_aspect = gfx.camera_perspective(
+        quarter_turn, 0.0 as float, 0.1 as float, 10.0 as float
+    );
+    failures = check(!gfx.camera_is_valid(bad_aspect), failures);
+    let gfx.Camera bad_range = gfx.camera_perspective(
+        quarter_turn, 1.0 as float, 10.0 as float, 10.0 as float
+    );
+    failures = check(!gfx.camera_is_valid(bad_range), failures);
+    let gfx.Camera bad_fov = gfx.camera_perspective(
+        4.0 as float, 1.0 as float, 0.1 as float, 10.0 as float
+    );
+    failures = check(!gfx.camera_is_valid(bad_fov), failures);
+    let gfx.Camera bad_eye = gfx.camera_perspective_look_at(
+        math3d.vec3_zero(),
+        math3d.vec3_zero(),
+        y_axis,
+        quarter_turn,
+        1.0 as float,
+        0.1 as float,
+        10.0 as float
+    );
+    failures = check(!gfx.camera_is_valid(bad_eye), failures);
+    let gfx.Camera bad_up = gfx.camera_perspective_look_at(
+        math3d.vec3_new(0.0 as float, 0.0 as float, 3.0 as float),
+        math3d.vec3_zero(),
+        math3d.vec3_new(0.0 as float, 0.0 as float, (0.0 as float) - (1.0 as float)),
+        quarter_turn,
+        1.0 as float,
+        0.1 as float,
+        10.0 as float
+    );
+    failures = check(!gfx.camera_is_valid(bad_up), failures);
+    let gfx.Camera bad_ortho = gfx.camera_orthographic_look_at(
+        math3d.vec3_new(0.0 as float, 0.0 as float, 3.0 as float),
+        math3d.vec3_zero(),
+        y_axis,
+        0.0 as float,
+        1.0 as float,
+        0.1 as float,
+        10.0 as float
+    );
+    failures = check(!gfx.camera_is_valid(bad_ortho), failures);
+
+    // The nirqoba_graphics.math submodule exposes the same types and helpers.
+    failures = check(gmath.math_module_version() == (2 as int32), failures);
+    let gmath.Quat sub_q = gmath.quat_from_axis_angle(
+        gmath.vec3_new(0.0 as float, 0.0 as float, 1.0 as float),
+        quarter_turn
+    );
+    let gmath.Vec3 sub_rotated = gmath.quat_rotate_vec3(
+        sub_q, gmath.vec3_new(1.0 as float, 0.0 as float, 0.0 as float)
+    );
+    failures = check(near_vec(sub_rotated, y_axis, eps), failures);
+    let gmath.Camera sub_cam = gmath.camera_perspective_look_at(
+        gmath.vec3_new(0.0 as float, 0.0 as float, 3.0 as float),
+        gmath.vec3_new(0.0 as float, 0.0 as float, 0.0 as float),
+        gmath.vec3_new(0.0 as float, 1.0 as float, 0.0 as float),
+        quarter_turn,
+        1.0 as float,
+        0.1 as float,
+        10.0 as float
+    );
+    failures = check(gmath.camera_is_valid(sub_cam), failures);
+    failures = check(
+        near_mat(gmath.camera_view_projection(sub_cam), pv, eps),
+        failures
+    );
+
+    print(failures == 0);
+    return failures;
+}
