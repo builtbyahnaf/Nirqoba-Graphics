@@ -210,6 +210,86 @@ from `win32.vulkan`.
   submit time rather than retaining references. Destroying a resource the
   encoder still references invalidates later encoder checks.
 
+## Presentation, frames, and textured rendering (Phase 5)
+
+- `Swapchain`, `Frame`, and `Texture` are root-package handles following the
+  same convention: one `owned ptr` to an internal state block, a device state
+  snapshot for liveness checks, idempotent `destroy()`, and `Drop` cleanup.
+  Only one heap allocation is made per handle: `GfxSwapchainState` embeds its
+  per-image `GfxImageState`/`GfxImageViewState` blocks, and `GfxTextureState`
+  embeds its image, view, and sampler blocks. Helper routines receive named
+  state locals by `borrow ptr`, so the compiler still sees the allocation as
+  moved into the returned handle.
+- `Device.create_swapchain(surface, desc)` validates width/height (`>= 0`),
+  present mode (FIFO only), frame count (`1..=3`), and live device/surface
+  before touching the backend. Invalid descriptions yield an invalid handle
+  whose `last_error()` says why; every later operation on that handle reports
+  `InvalidState`. The native swapchain is FIFO, creates its own image views,
+  and uses the requested size on non-Win32 surfaces or the surface's current
+  extent when defined.
+  `Device.create_texture(desc, pixels, byte_count, sampler)` creates the image,
+  uploads the pixel data, creates the view and sampler, and rolls back partial
+  creation on failure.
+- `Swapchain.acquire_frame()` waits on the slot's in-flight fence if needed,
+  resets it, acquires the next image with the slot's `image_available`
+  semaphore, and returns a `Frame` recording slot, image index, extent,
+  and the swapchain generation. Submitted frames signal the per-image
+  `render_finished` semaphore and present waits on it with the slot's fence
+  tracking when the slot may be reused.
+- `Swapchain.recreate(width, height)` waits for device idle, rebuilds the
+  native swapchain and image views, destroys and recreates all per-slot and
+  per-image semaphores and fences (so an acquired-but-abandoned frame cannot
+  leave a signaled semaphore that would be waited on again), and bumps the
+  generation. On a zero-sized extent it records `minimized`, clears the
+  extent and image metadata, and returns `Ok`; `acquire_frame()` then reports
+  `SwapchainOutOfDate` and `recreate()` keeps the swapchain minimized until a
+  positive extent arrives. `is_valid()` is true only when usable, not
+  minimized, and not out of date.
+- A `Frame` is valid only while alive, acquired, not presented, and the owning
+  swapchain is alive and at the same generation. `Frame.present()` requires
+  that an encoder bound to the frame has already submitted (otherwise the
+  frame is left alive and `InvalidState` is returned); an acquired frame
+  destroyed or dropped without submission/presentation is presented
+  implicitly using an empty submission to consume the acquire semaphore, so
+  the swapchain remains consistent. A frame from an older generation reports
+  invalid, `present()` returns `InvalidState`, and an encoder bound to it
+  rejects `submit()` with `InvalidState`.
+- Frame passes: `CommandEncoder.begin_render_pass_frame(frame, desc)` and
+  `begin_render_pass_frame_with_depth(frame, depth_view, desc)` begin a render
+  pass whose color attachment is the acquired swapchain image view. The
+  desired `RenderPassDesc.use_depth` must match the entry point, depth
+  views must match the depth pipeline's format and the frame extent, and a
+  second encoder cannot begin a pass on a frame bound to another encoder.
+  Encoder record failures set `error_kind` without invalidating the encoder.
+- Bind order: descriptor sets may be bound before the pipeline (each
+  `BindGroup` is validated against its layout serial) and the encoder records
+  `vkCmdBindDescriptorSets` when the pipeline is bound; binding a group after
+  the pipeline is also accepted. Pipelines compiled with depth state are
+  rejected in color-only passes. Push constants are staged from a caller byte
+  buffer into the pipeline layout's declared range.
+- `Texture` pairs an uploaded `Image`, its `ImageView`, and a `Sampler`.
+  `upload` validates byte count and refreshes the image (retaining the
+  shader-read layout); `bind(group, binding)` is a convenience over
+  `BindGroup.update_image_sampler` that validates the binding kind and liveness.
+- Shader assets for tests and the example are produced by the committed
+  `tools/make_spirv.py`, a small Python SPIR-V assembler (no `glslc`/`spirv-val`
+  on the validation machine). It emits the vertex/fragment mesh pair used by
+  the textured cube workflow: position/UV/normal attributes, an MVP + model
+  matrix push-constant block, a combined image sampler at set 0 binding 0, a
+  GLSL.std.450 `FMax` extended instruction, and Y-flipped Vulkan clip space.
+  Winding matches a world-CCW-from-outside area with
+  `math3d.perspective_vk` Y-flip under `FrontFace.CounterClockwise` and
+  `CullMode.Back`.
+- The public 3D workflow is demonstrated by `examples/rotating_cube`: a
+  hidden-window render loop drawing an indexed, checker-textured,
+  depth-tested cube through `CommandEncoder.begin_render_pass_frame_with_depth`,
+  resizing through `Swapchain.recreate`, and exiting after `--frames=N`
+  presented frames.
+- Known driver behavior on the validation machine: `vkCreateGraphicsPipelines`
+  can return `VK_SUCCESS` with a null pipeline when SPIR-V is invalid; the
+  library treats a null pipeline as `PipelineCreationFailed` (with diagnostic
+  code 0).
+
 ## Error and naming conventions
 
 - Functions that can fail return `GraphicsError` or write one through an output

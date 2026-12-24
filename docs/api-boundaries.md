@@ -136,6 +136,57 @@ Boundary contracts:
 - No `Vk*` type, `VkFormat`, `VkShaderStageFlagBits`, or descriptor-set-layout
   handle appears in these public signatures.
 
+## Swapchain, frame, and texture handles
+
+`Surface`, `Swapchain`, `Frame`, and `Texture` live in the root package with
+backend-independent descriptors and enums:
+
+- Presentation: `PresentMode` (FIFO, Immediate, Mailbox), `SwapchainDesc`,
+  `default_swapchain_desc(width, height)`, `Device.create_swapchain(surface,
+  desc)`, and `Swapchain` (`is_valid`, `last_error`, `width`, `height`,
+  `format`, `present_mode`, `image_count`, `frames_in_flight`, `is_minimized`,
+  `recreate`, `acquire_frame`, `destroy`). FIFO is the only implemented mode;
+  Immediate and Mailbox yield an invalid swapchain with `Unsupported`.
+- Frames: `Swapchain.acquire_frame()` returns a `Frame` carrying
+  `is_valid`, `last_error`, `image_index`, `width`, `height`, `present`, and
+  `destroy`. Frames must be destroyed or dropped before the `Swapchain` and
+  `Device`; an acquired frame destroyed or dropped without a prior `present`
+  is presented implicitly.
+- Frame rendering: `CommandEncoder.begin_render_pass_frame(frame, desc)` and
+  `begin_render_pass_frame_with_depth(frame, depth_view, desc)` record into
+  the acquired swapchain image; `RenderPassDesc.use_depth` must match the
+  entry point and `default_render_pass_desc()` defaults to depth enabled.
+- Textures: `Device.create_texture(desc, pixels, byte_count, sampler)` and
+  `Texture` (`upload`, `bind`, `width`, `height`, `format`, `destroy`).
+  `texture.depth_image_desc(width, height)` builds a Depth32Float image
+  descriptor, and `Device.create_depth_image(width, height)` creates a depth
+  `Image` directly.
+- `nirqoba_graphics.render` (module version 3) additionally re-exports `Frame`,
+  `Swapchain`, `SwapchainDesc`, `PresentMode`, and `default_swapchain_desc`.
+  `nirqoba_graphics.surface` (module version 3) re-exports `Surface`,
+  `Swapchain`, `SwapchainDesc`, `PresentMode`, `Frame`, and
+  `default_swapchain_desc`. `nirqoba_graphics.texture` (module version 3)
+  additionally re-exports `Texture` and `depth_image_desc`.
+
+Boundary contracts:
+
+- A swapchain generation advances on every successful recreation (including
+  minimize/restore transitions). A `Frame` acquired before a recreation reports
+  `is_valid() == false`; `present()` returns `InvalidState` without presenting,
+  and an encoder bound to that frame rejects `submit()` with `InvalidState`.
+  `Frame.destroy()` on such a stale frame does not present it.
+- Frame extents are the swapchain's current client extent, not the requested
+  window size; on Win32 the surface's current extent wins. `recreate` accepts
+  non-negative sizes and reports `InvalidArgument` for negative values.
+- `Texture.upload` replaces the full base-level image and reports
+  `InvalidArgument` for null or wrongly sized data; `Texture.bind` requires a
+  combined-image-sampler binding at the given index and reports `InvalidState`
+  after destruction.
+- `Swapchain` images are color attachments only; there is no public readback
+  of presented swapchain images.
+- No `VkSwapchainKHR`, `VkImage`, `VkSemaphore`, or `VkFence` appears in these
+  public signatures.
+
 ## Compatibility rules
 
 - Within the `0.1.x` line, existing public names and signatures are preserved

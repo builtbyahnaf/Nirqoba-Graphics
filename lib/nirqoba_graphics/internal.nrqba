@@ -8776,6 +8776,21 @@ void function swapchain_reset_pending_slots(borrow mut ptr GfxSwapchainState sta
     }
 }
 
+// Replaces the per-slot and per-image semaphores once the device is idle after
+// a native swapchain recreation. A frame abandoned mid-flight (still acquired
+// or submitted but never presented when a resize arrives) can leave a binary
+// semaphore signaled; Vulkan requires semaphores to be unsignaled when they are
+// next waited on, so fresh objects are created instead of reusing the old ones.
+int32 function swapchain_replace_sync_objects(borrow mut ptr GfxSwapchainState state) {
+    swapchain_reset_pending_slots(state);
+    swapchain_destroy_slot_objects(state);
+    let int32 create_err = swapchain_create_slot_objects(state);
+    if (create_err != GFX_ERR_NONE) {
+        return create_err;
+    }
+    return GFX_ERR_NONE;
+}
+
 int32 function swapchain_apply_native(borrow mut ptr GfxSwapchainState state) {
     (*state).generation = (*state).generation + (1 as uint64);
     (*state).frame_counter = 0 as uint64;
@@ -9114,8 +9129,12 @@ public int32 function swapchain_recreate(
         height as uint32
     );
     // The native recreate waits for the device to idle before retiring the
-    // previous swapchain, so pending slot fences are signaled and reusable.
-    swapchain_reset_pending_slots(state);
+    // previous swapchain; replace the synchronization objects before new
+    // frames can acquire or submit against them.
+    let int32 sync_err = swapchain_replace_sync_objects(state);
+    if (sync_err != GFX_ERR_NONE) {
+        return swapchain_fail(state, sync_err, 0 as int32);
+    }
     let int32 applied = swapchain_apply_native(state);
     if (applied != GFX_ERR_NONE) {
         return swapchain_fail(state, applied, 0 as int32);
@@ -9434,8 +9453,17 @@ public void function frame_destroy(borrow mut ptr GfxFrameState frame) {
 }
 
 public bool function frame_is_valid(borrow ptr GfxFrameState state) {
-    return (*state).alive && !(*state).destroyed && (*state).acquired &&
-        !(*state).presented;
+    if (!(*state).alive || (*state).destroyed || !(*state).acquired ||
+        (*state).presented) {
+        return false;
+    }
+    var ptr GfxSwapchainState swap = (*state).swapchain_owner as ptr GfxSwapchainState;
+    if (swap == nullptr || !(*swap).alive || (*swap).destroyed) {
+        return false;
+    }
+    // A frame acquired before the swapchain was recreated, minimized, or
+    // destroyed can no longer be submitted or presented.
+    return (*swap).generation == (*state).generation;
 }
 
 public int32 function frame_error_kind(borrow ptr GfxFrameState state) {

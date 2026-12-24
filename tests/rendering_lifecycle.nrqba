@@ -1,0 +1,1492 @@
+import win32;
+import win32.types as wtypes;
+import win32.user32 as wuser;
+import nirqoba_graphics as gfx;
+
+// Complete Vulkan presentation lifecycle on real hardware: swapchain
+// description validation and rejection, creation properties, clear-and-present
+// frames, empty submissions and multiple frames in flight, implicit
+// presentation through Frame.destroy and scope drop, frame and encoder error
+// paths, stale frames across recreation, same-size recreate, rejection of
+// invalid extents, window resize through SetWindowPos, minimize and restore,
+// destroyed-swapchain behavior, a textured depth-tested cube frame through the
+// public 3D workflow (including depth rebuild after recreation), texture
+// upload and bind checks, and ordered shutdown.
+
+extern "C" __stdcall wtypes.BOOL function SetWindowPos(
+    wtypes.HWND hWnd,
+    ptr void hWndInsertAfter,
+    int32 x,
+    int32 y,
+    int32 cx,
+    int32 cy,
+    uint32 flags
+);
+
+bool function failed_with(gfx.GraphicsError error, gfx.ErrorKind kind) {
+    return gfx.graphics_failed(error) && error.kind == kind;
+}
+
+int function check(bool condition, int failures) {
+    print(condition);
+    if (!condition) { return failures + 1; }
+    return failures;
+}
+
+// Clears the frame to a solid color through a frame-attached render pass,
+// submits it through the bound encoder, and presents it. Returns the swapchain
+// image index that was presented, or -1 when any step failed.
+int32 function present_cleared_frame(
+    borrow ptr gfx.Device device,
+    borrow ptr gfx.Swapchain swap,
+    float r,
+    float g,
+    float b
+) {
+    var gfx.Frame frame = (*swap).acquire_frame();
+    if (!frame.is_valid()) {
+        print("cleared: acquire failed");
+        print(gfx.error_kind_name(frame.last_error().kind));
+        return (0 - 1) as int32;
+    }
+    let int32 index = frame.image_index();
+    if (index < (0 as int32) || index >= (*swap).image_count()) {
+        print("cleared: image index out of range");
+        return (0 - 1) as int32;
+    }
+    if (frame.width() != (*swap).width() ||
+        frame.height() != (*swap).height()) {
+        print("cleared: frame extent mismatch");
+        return (0 - 1) as int32;
+    }
+    var gfx.CommandEncoder enc = (*device).create_command_encoder();
+    var gfx.RenderPassDesc rp = gfx.default_render_pass_desc();
+    rp.clear_r = r;
+    rp.clear_g = g;
+    rp.clear_b = b;
+    rp.clear_a = 1.0 as float;
+    rp.use_depth = false;
+    let gfx.GraphicsError e_begin = enc.begin_render_pass_frame(&frame, rp);
+    if (gfx.graphics_failed(e_begin)) {
+        print("cleared: begin");
+        print(gfx.error_kind_name(e_begin.kind));
+        return (0 - 1) as int32;
+    }
+    let gfx.GraphicsError e_pass = enc.end_render_pass();
+    if (gfx.graphics_failed(e_pass)) {
+        print("cleared: end pass");
+        print(gfx.error_kind_name(e_pass.kind));
+        return (0 - 1) as int32;
+    }
+    let gfx.GraphicsError e_end = enc.end();
+    if (gfx.graphics_failed(e_end)) {
+        print("cleared: end");
+        print(gfx.error_kind_name(e_end.kind));
+        return (0 - 1) as int32;
+    }
+    let gfx.GraphicsError e_submit = enc.submit();
+    if (gfx.graphics_failed(e_submit)) {
+        print("cleared: submit");
+        print(gfx.error_kind_name(e_submit.kind));
+        return (0 - 1) as int32;
+    }
+    let gfx.GraphicsError e_present = frame.present();
+    if (gfx.graphics_failed(e_present)) {
+        print("cleared: present");
+        print(gfx.error_kind_name(e_present.kind));
+        return (0 - 1) as int32;
+    }
+    let gfx.GraphicsError e_wait = enc.wait();
+    if (gfx.graphics_failed(e_wait)) {
+        print("cleared: wait");
+        print(gfx.error_kind_name(e_wait.kind));
+        return (0 - 1) as int32;
+    }
+    enc.destroy();
+    return index;
+}
+
+// Draws the indexed cube through the descriptors-first bind order into a
+// depth-tested frame pass, submits it, and presents it. The identity matrices
+// in the push constants place the cube in clip space directly.
+bool function present_cube_frame(
+    borrow ptr gfx.Device device,
+    borrow ptr gfx.Swapchain swap,
+    borrow ptr gfx.ImageView depth_view,
+    borrow ptr gfx.BindGroup group,
+    borrow ptr gfx.Pipeline pipeline,
+    borrow ptr gfx.Buffer vbuf,
+    borrow ptr gfx.Buffer ibuf
+) {
+    var gfx.Frame frame = (*swap).acquire_frame();
+    if (!frame.is_valid()) {
+        print("cube: acquire failed");
+        print(gfx.error_kind_name(frame.last_error().kind));
+        return false;
+    }
+    if (frame.width() != (*swap).width() ||
+        frame.height() != (*swap).height()) {
+        print("cube: frame extent mismatch");
+        return false;
+    }
+    var gfx.CommandEncoder enc = (*device).create_command_encoder();
+    var gfx.RenderPassDesc rp = gfx.default_render_pass_desc();
+    rp.clear_r = 0.07 as float;
+    rp.clear_g = 0.08 as float;
+    rp.clear_b = 0.11 as float;
+    rp.clear_a = 1.0 as float;
+    rp.clear_depth_value = 1.0 as float;
+    let gfx.GraphicsError e_begin = enc.begin_render_pass_frame_with_depth(
+        &frame, depth_view, rp
+    );
+    if (gfx.graphics_failed(e_begin)) {
+        print("cube: begin");
+        print(gfx.error_kind_name(e_begin.kind));
+        return false;
+    }
+    let gfx.GraphicsError e_group = enc.bind_group(0 as uint32, group);
+    if (gfx.graphics_failed(e_group)) {
+        print("cube: bind group");
+        print(gfx.error_kind_name(e_group.kind));
+        return false;
+    }
+    let gfx.GraphicsError e_pipe = enc.bind_pipeline(pipeline);
+    if (gfx.graphics_failed(e_pipe)) {
+        print("cube: bind pipeline");
+        print(gfx.error_kind_name(e_pipe.kind));
+        return false;
+    }
+    let gfx.GraphicsError e_vb = enc.bind_vertex_buffer(
+        0 as uint32, vbuf, 0 as uint64
+    );
+    if (gfx.graphics_failed(e_vb)) {
+        print("cube: bind vertex buffer");
+        print(gfx.error_kind_name(e_vb.kind));
+        return false;
+    }
+    let gfx.GraphicsError e_ib = enc.bind_index_buffer(
+        ibuf, 0 as uint64, gfx.IndexType.Uint32
+    );
+    if (gfx.graphics_failed(e_ib)) {
+        print("cube: bind index buffer");
+        print(gfx.error_kind_name(e_ib.kind));
+        return false;
+    }
+    var ptr float pc = memory.allocate<float>(128);
+    var int pi = 0;
+    while (pi < 32) {
+        pc[pi] = 0.0 as float;
+        pi = pi + 1;
+    }
+    pc[0] = 1.0 as float;
+    pc[5] = 1.0 as float;
+    pc[10] = 1.0 as float;
+    pc[15] = 1.0 as float;
+    pc[16] = 1.0 as float;
+    pc[21] = 1.0 as float;
+    pc[26] = 1.0 as float;
+    pc[31] = 1.0 as float;
+    var ptr uint8 pc_bytes = pc as ptr uint8;
+    let gfx.GraphicsError e_pc = enc.push_constants(
+        0 as uint32, 128 as uint32, pc_bytes
+    );
+    if (gfx.graphics_failed(e_pc)) {
+        print("cube: push constants");
+        print(gfx.error_kind_name(e_pc.kind));
+        return false;
+    }
+    let gfx.GraphicsError e_draw = enc.draw_indexed(
+        36 as uint32, 1 as uint32, 0 as uint32, 0 as int32, 0 as uint32
+    );
+    if (gfx.graphics_failed(e_draw)) {
+        print("cube: draw");
+        print(gfx.error_kind_name(e_draw.kind));
+        return false;
+    }
+    let gfx.GraphicsError e_pass = enc.end_render_pass();
+    if (gfx.graphics_failed(e_pass)) {
+        print("cube: end pass");
+        print(gfx.error_kind_name(e_pass.kind));
+        return false;
+    }
+    let gfx.GraphicsError e_end = enc.end();
+    if (gfx.graphics_failed(e_end)) {
+        print("cube: end");
+        print(gfx.error_kind_name(e_end.kind));
+        return false;
+    }
+    let gfx.GraphicsError e_submit = enc.submit();
+    if (gfx.graphics_failed(e_submit)) {
+        print("cube: submit");
+        print(gfx.error_kind_name(e_submit.kind));
+        return false;
+    }
+    let gfx.GraphicsError e_present = frame.present();
+    if (gfx.graphics_failed(e_present)) {
+        print("cube: present");
+        print(gfx.error_kind_name(e_present.kind));
+        return false;
+    }
+    let bool presented_frame_released = !frame.is_valid();
+    let gfx.GraphicsError e_wait = enc.wait();
+    if (gfx.graphics_failed(e_wait)) {
+        print("cube: wait");
+        print(gfx.error_kind_name(e_wait.kind));
+        return false;
+    }
+    enc.destroy();
+    return presented_frame_released;
+}
+
+int function main() {
+    var int failures = 0;
+
+    var win32.NativeWindow window = win32.NativeWindow.create(
+        "NirqobaGraphicsLifecycleTest",
+        "Nirqoba Graphics Lifecycle Test",
+        200 as int32,
+        150 as int32,
+        false
+    );
+    if (!window.is_valid()) {
+        print("window-invalid");
+        return 1;
+    }
+
+    {
+        var gfx.Instance instance = gfx.Instance.create();
+        var gfx.Adapter adapter = instance.request_adapter();
+        var gfx.Device device = adapter.request_device();
+        if (!device.is_valid()) {
+            print("device-invalid");
+            return 1;
+        }
+        var gfx.Surface surface = instance.create_surface(window.handle());
+        if (!surface.is_valid()) {
+            print("surface-invalid");
+            return 1;
+        }
+
+        // ---- 1. swapchain description defaults and rejected descriptions ----
+        var gfx.SwapchainDesc defaults = gfx.default_swapchain_desc(
+            200 as int32, 150 as int32
+        );
+        failures = check(defaults.width == (200 as int32), failures);
+        failures = check(defaults.height == (150 as int32), failures);
+        failures = check(defaults.present_mode == gfx.PresentMode.Fifo, failures);
+        failures = check(defaults.frames_in_flight == (2 as int32), failures);
+
+        var gfx.SwapchainDesc desc_immediate = gfx.default_swapchain_desc(
+            200 as int32, 150 as int32
+        );
+        desc_immediate.present_mode = gfx.PresentMode.Immediate;
+        var gfx.Swapchain sw_immediate = device.create_swapchain(
+            &surface, desc_immediate
+        );
+        failures = check(!sw_immediate.is_valid(), failures);
+        failures = check(
+            failed_with(sw_immediate.last_error(), gfx.ErrorKind.Unsupported),
+            failures
+        );
+
+        var gfx.SwapchainDesc desc_mailbox = gfx.default_swapchain_desc(
+            200 as int32, 150 as int32
+        );
+        desc_mailbox.present_mode = gfx.PresentMode.Mailbox;
+        var gfx.Swapchain sw_mailbox = device.create_swapchain(
+            &surface, desc_mailbox
+        );
+        failures = check(!sw_mailbox.is_valid(), failures);
+        failures = check(
+            failed_with(sw_mailbox.last_error(), gfx.ErrorKind.Unsupported),
+            failures
+        );
+
+        var gfx.SwapchainDesc desc_zero_fif = gfx.default_swapchain_desc(
+            200 as int32, 150 as int32
+        );
+        desc_zero_fif.frames_in_flight = 0 as int32;
+        var gfx.Swapchain sw_zero_fif = device.create_swapchain(
+            &surface, desc_zero_fif
+        );
+        failures = check(!sw_zero_fif.is_valid(), failures);
+        failures = check(
+            failed_with(sw_zero_fif.last_error(), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+
+        var gfx.SwapchainDesc desc_many_fif = gfx.default_swapchain_desc(
+            200 as int32, 150 as int32
+        );
+        desc_many_fif.frames_in_flight = 99 as int32;
+        var gfx.Swapchain sw_many_fif = device.create_swapchain(
+            &surface, desc_many_fif
+        );
+        failures = check(!sw_many_fif.is_valid(), failures);
+        failures = check(
+            failed_with(sw_many_fif.last_error(), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+
+        var gfx.SwapchainDesc desc_neg_w = gfx.default_swapchain_desc(
+            (0 - 1) as int32, 150 as int32
+        );
+        var gfx.Swapchain sw_neg_w = device.create_swapchain(&surface, desc_neg_w);
+        failures = check(!sw_neg_w.is_valid(), failures);
+        failures = check(
+            failed_with(sw_neg_w.last_error(), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+
+        var gfx.SwapchainDesc desc_neg_h = gfx.default_swapchain_desc(
+            200 as int32, (0 - 1) as int32
+        );
+        var gfx.Swapchain sw_neg_h = device.create_swapchain(&surface, desc_neg_h);
+        failures = check(!sw_neg_h.is_valid(), failures);
+        failures = check(
+            failed_with(sw_neg_h.last_error(), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+
+        // A rejected swapchain stays unusable for every later operation.
+        failures = check(
+            failed_with(
+                sw_zero_fif.recreate(200 as int32, 150 as int32),
+                gfx.ErrorKind.InvalidState
+            ),
+            failures
+        );
+        {
+            var gfx.Frame rejected_frame = sw_zero_fif.acquire_frame();
+            failures = check(!rejected_frame.is_valid(), failures);
+            failures = check(
+                failed_with(rejected_frame.last_error(), gfx.ErrorKind.InvalidState),
+                failures
+            );
+        }
+
+        // ---- 2. valid swapchain creation and reported properties ----
+        var gfx.SwapchainDesc sdesc = gfx.default_swapchain_desc(
+            200 as int32, 150 as int32
+        );
+        var gfx.Swapchain swap = device.create_swapchain(&surface, sdesc);
+        failures = check(swap.is_valid(), failures);
+        failures = check(swap.last_error().kind == gfx.ErrorKind.None, failures);
+        failures = check(
+            swap.width() > (0 as int32) && swap.width() <= (200 as int32),
+            failures
+        );
+        failures = check(
+            swap.height() > (0 as int32) && swap.height() <= (150 as int32),
+            failures
+        );
+        failures = check(swap.image_count() >= (2 as int32), failures);
+        failures = check(swap.frames_in_flight() == (2 as int32), failures);
+        failures = check(swap.present_mode() == gfx.PresentMode.Fifo, failures);
+        failures = check(!swap.is_minimized(), failures);
+        let gfx.ImageFormat swap_format = swap.format();
+        let bool swap_format_ok =
+            swap_format == gfx.ImageFormat.Bgra8Srgb ||
+            swap_format == gfx.ImageFormat.Bgra8Unorm ||
+            swap_format == gfx.ImageFormat.Rgba8Srgb ||
+            swap_format == gfx.ImageFormat.Rgba8Unorm;
+        failures = check(swap_format_ok, failures);
+
+        // ---- 3. clear-and-present frames across in-flight slots ----
+        var int32 first_index = (0 - 1) as int32;
+        var int different_indices = 0;
+        var int cleared_ok = 0;
+        var int clear_i = 0;
+        while (clear_i < 6) {
+            let float shade = (clear_i as float) * (0.1 as float);
+            let int32 index = present_cleared_frame(
+                &device, &swap, shade, 0.35 as float, 0.6 as float
+            );
+            if (index < (0 as int32)) {
+                failures = failures + 1;
+            } else {
+                cleared_ok = cleared_ok + 1;
+                if (first_index < (0 as int32)) {
+                    first_index = index;
+                } else {
+                    if (index != first_index) {
+                        different_indices = different_indices + 1;
+                    }
+                }
+            }
+            clear_i = clear_i + 1;
+        }
+        failures = check(cleared_ok == 6, failures);
+        failures = check(different_indices > 0, failures);
+
+        // ---- 4. acquire and present without any encoder ----
+        {
+            var gfx.Frame frame = swap.acquire_frame();
+            failures = check(frame.is_valid(), failures);
+            failures = check(
+                frame.width() == swap.width() &&
+                frame.height() == swap.height(),
+                failures
+            );
+            failures = check(!gfx.graphics_failed(frame.present()), failures);
+            failures = check(!frame.is_valid(), failures);
+            failures = check(
+                failed_with(frame.present(), gfx.ErrorKind.InvalidState),
+                failures
+            );
+        }
+
+        // Two frames acquired before either is presented keep both swapchain
+        // slots and semaphore pairs independent.
+        {
+            var gfx.Frame frame_a = swap.acquire_frame();
+            var gfx.Frame frame_b = swap.acquire_frame();
+            failures = check(frame_a.is_valid() && frame_b.is_valid(), failures);
+            failures = check(
+                frame_a.image_index() != frame_b.image_index(), failures
+            );
+            failures = check(!gfx.graphics_failed(frame_a.present()), failures);
+            failures = check(!frame_a.is_valid(), failures);
+            failures = check(frame_b.is_valid(), failures);
+            failures = check(!gfx.graphics_failed(frame_b.present()), failures);
+            failures = check(!frame_b.is_valid(), failures);
+            failures = check(
+                present_cleared_frame(
+                    &device, &swap, 0.12 as float, 0.22 as float, 0.32 as float
+                ) >= (0 as int32),
+                failures
+            );
+        }
+
+        // ---- 5. implicit presentation through destroy and scope drop ----
+        {
+            var gfx.Frame frame = swap.acquire_frame();
+            failures = check(frame.is_valid(), failures);
+            frame.destroy();
+            failures = check(!frame.is_valid(), failures);
+            frame.destroy();
+            failures = check(!frame.is_valid(), failures);
+        }
+        failures = check(
+            present_cleared_frame(
+                &device, &swap, 0.2 as float, 0.4 as float, 0.6 as float
+            ) >= (0 as int32),
+            failures
+        );
+        {
+            var gfx.Frame frame = swap.acquire_frame();
+            failures = check(frame.is_valid(), failures);
+        }
+        failures = check(
+            present_cleared_frame(
+                &device, &swap, 0.3 as float, 0.5 as float, 0.7 as float
+            ) >= (0 as int32),
+            failures
+        );
+
+        // ---- 6. frame and encoder error paths ----
+        // Presenting before the bound encoder has submitted is rejected and
+        // leaves the frame alive so the submit and present can still follow.
+        {
+            var gfx.Frame frame = swap.acquire_frame();
+            failures = check(frame.is_valid(), failures);
+            var gfx.CommandEncoder enc = device.create_command_encoder();
+            var gfx.RenderPassDesc rp_plain = gfx.default_render_pass_desc();
+            rp_plain.use_depth = false;
+            failures = check(
+                !gfx.graphics_failed(
+                    enc.begin_render_pass_frame(&frame, rp_plain)
+                ),
+                failures
+            );
+            failures = check(
+                !gfx.graphics_failed(enc.end_render_pass()), failures
+            );
+            failures = check(!gfx.graphics_failed(enc.end()), failures);
+            failures = check(
+                failed_with(frame.present(), gfx.ErrorKind.InvalidState),
+                failures
+            );
+            failures = check(frame.is_valid(), failures);
+            failures = check(!gfx.graphics_failed(enc.submit()), failures);
+            failures = check(!gfx.graphics_failed(frame.present()), failures);
+            failures = check(!frame.is_valid(), failures);
+            failures = check(
+                failed_with(frame.present(), gfx.ErrorKind.InvalidState),
+                failures
+            );
+            failures = check(!gfx.graphics_failed(enc.wait()), failures);
+            enc.destroy();
+        }
+
+        // A second encoder cannot take over a frame another encoder owns; the
+        // owner keeps recording and presents normally.
+        {
+            var gfx.Frame frame = swap.acquire_frame();
+            failures = check(frame.is_valid(), failures);
+            var gfx.CommandEncoder owner = device.create_command_encoder();
+            var gfx.RenderPassDesc rp_plain = gfx.default_render_pass_desc();
+            rp_plain.use_depth = false;
+            failures = check(
+                !gfx.graphics_failed(
+                    owner.begin_render_pass_frame(&frame, rp_plain)
+                ),
+                failures
+            );
+            var gfx.CommandEncoder intruder = device.create_command_encoder();
+            failures = check(
+                failed_with(
+                    intruder.begin_render_pass_frame(&frame, rp_plain),
+                    gfx.ErrorKind.InvalidState
+                ),
+                failures
+            );
+            failures = check(frame.is_valid(), failures);
+            intruder.destroy();
+            failures = check(
+                !gfx.graphics_failed(owner.end_render_pass()), failures
+            );
+            failures = check(!gfx.graphics_failed(owner.end()), failures);
+            failures = check(!gfx.graphics_failed(owner.submit()), failures);
+            failures = check(!gfx.graphics_failed(frame.present()), failures);
+            failures = check(!frame.is_valid(), failures);
+            failures = check(!gfx.graphics_failed(owner.wait()), failures);
+            owner.destroy();
+        }
+
+        // The no-depth entry point rejects a description that asks for depth.
+        {
+            var gfx.Frame frame = swap.acquire_frame();
+            failures = check(frame.is_valid(), failures);
+            var gfx.CommandEncoder enc = device.create_command_encoder();
+            var gfx.RenderPassDesc rp_with_depth = gfx.default_render_pass_desc();
+            failures = check(
+                failed_with(
+                    enc.begin_render_pass_frame(&frame, rp_with_depth),
+                    gfx.ErrorKind.InvalidArgument
+                ),
+                failures
+            );
+            failures = check(frame.is_valid(), failures);
+            enc.destroy();
+        }
+
+        // ---- 7. stale frames across recreation ----
+        // An encoder that ended but never submitted, and a frame still held,
+        // are both rejected once the swapchain has been recreated; the frame's
+        // destroy does not present against the new swapchain.
+        {
+            var gfx.Frame frame = swap.acquire_frame();
+            failures = check(frame.is_valid(), failures);
+            var gfx.CommandEncoder enc = device.create_command_encoder();
+            var gfx.RenderPassDesc rp_plain = gfx.default_render_pass_desc();
+            rp_plain.use_depth = false;
+            failures = check(
+                !gfx.graphics_failed(
+                    enc.begin_render_pass_frame(&frame, rp_plain)
+                ),
+                failures
+            );
+            failures = check(
+                !gfx.graphics_failed(enc.end_render_pass()), failures
+            );
+            failures = check(!gfx.graphics_failed(enc.end()), failures);
+
+            let gfx.GraphicsError same_recreate = swap.recreate(
+                swap.width(), swap.height()
+            );
+            failures = check(!gfx.graphics_failed(same_recreate), failures);
+            failures = check(swap.is_valid(), failures);
+            failures = check(!frame.is_valid(), failures);
+            failures = check(
+                failed_with(frame.present(), gfx.ErrorKind.InvalidState),
+                failures
+            );
+            failures = check(
+                failed_with(enc.submit(), gfx.ErrorKind.InvalidState),
+                failures
+            );
+            enc.destroy();
+            frame.destroy();
+            failures = check(!frame.is_valid(), failures);
+            failures = check(swap.is_valid(), failures);
+        }
+        failures = check(
+            present_cleared_frame(
+                &device, &swap, 0.15 as float, 0.25 as float, 0.35 as float
+            ) >= (0 as int32),
+            failures
+        );
+
+        // ---- 8. recreation: invalid extents, resize, restore ----
+        let int32 base_width = swap.width();
+        let int32 base_height = swap.height();
+        let gfx.GraphicsError same_extent = swap.recreate(base_width, base_height);
+        failures = check(!gfx.graphics_failed(same_extent), failures);
+        failures = check(swap.is_valid(), failures);
+        failures = check(swap.last_error().kind == gfx.ErrorKind.None, failures);
+        failures = check(
+            swap.width() == base_width && swap.height() == base_height,
+            failures
+        );
+        failures = check(
+            present_cleared_frame(
+                &device, &swap, 0.1 as float, 0.2 as float, 0.3 as float
+            ) >= (0 as int32),
+            failures
+        );
+
+        failures = check(
+            failed_with(
+                swap.recreate((0 - 1) as int32, base_height),
+                gfx.ErrorKind.InvalidArgument
+            ),
+            failures
+        );
+        failures = check(
+            failed_with(
+                swap.recreate(base_width, (0 - 1) as int32),
+                gfx.ErrorKind.InvalidArgument
+            ),
+            failures
+        );
+        // A rejected recreate leaves the live swapchain extent untouched.
+        failures = check(swap.is_valid(), failures);
+        failures = check(
+            swap.width() == base_width && swap.height() == base_height,
+            failures
+        );
+        failures = check(
+            present_cleared_frame(
+                &device, &swap, 0.18 as float, 0.28 as float, 0.38 as float
+            ) >= (0 as int32),
+            failures
+        );
+
+        // Growing the window makes the next recreate pick up the larger client
+        // extent from the surface.
+        let wtypes.BOOL grew = SetWindowPos(
+            window.handle(), nullptr, 0 as int32, 0 as int32,
+            320 as int32, 240 as int32, 0x0016 as uint32
+        );
+        failures = check(grew != (0 as wtypes.BOOL), failures);
+        window.poll_events();
+        let gfx.GraphicsError resize_error = swap.recreate(320 as int32, 240 as int32);
+        failures = check(!gfx.graphics_failed(resize_error), failures);
+        failures = check(swap.is_valid(), failures);
+        failures = check(
+            swap.width() > base_width && swap.height() > base_height, failures
+        );
+        failures = check(
+            swap.width() <= (320 as int32) && swap.height() <= (240 as int32),
+            failures
+        );
+        failures = check(
+            present_cleared_frame(
+                &device, &swap, 0.2 as float, 0.3 as float, 0.4 as float
+            ) >= (0 as int32),
+            failures
+        );
+
+        let wtypes.BOOL shrank = SetWindowPos(
+            window.handle(), nullptr, 0 as int32, 0 as int32,
+            200 as int32, 150 as int32, 0x0016 as uint32
+        );
+        failures = check(shrank != (0 as wtypes.BOOL), failures);
+        window.poll_events();
+        let gfx.GraphicsError shrink_error = swap.recreate(200 as int32, 150 as int32);
+        failures = check(!gfx.graphics_failed(shrink_error), failures);
+        failures = check(swap.is_valid(), failures);
+        failures = check(
+            swap.width() == base_width && swap.height() == base_height,
+            failures
+        );
+        failures = check(
+            present_cleared_frame(
+                &device, &swap, 0.25 as float, 0.35 as float, 0.45 as float
+            ) >= (0 as int32),
+            failures
+        );
+
+        // ---- 9. minimize and restore ----
+        wuser.ShowWindow(window.handle(), 6 as int32);
+        window.poll_events();
+        let gfx.GraphicsError minimized = swap.recreate(200 as int32, 150 as int32);
+        failures = check(!gfx.graphics_failed(minimized), failures);
+        failures = check(swap.is_minimized(), failures);
+        failures = check(!swap.is_valid(), failures);
+        failures = check(swap.image_count() == (0 as int32), failures);
+        failures = check(
+            swap.width() == (0 as int32) && swap.height() == (0 as int32),
+            failures
+        );
+        {
+            var gfx.Frame lost = swap.acquire_frame();
+            failures = check(!lost.is_valid(), failures);
+            failures = check(
+                failed_with(lost.last_error(), gfx.ErrorKind.SwapchainOutOfDate),
+                failures
+            );
+        }
+        // Recreating while still minimized keeps reporting the minimized state.
+        let gfx.GraphicsError still_minimized = swap.recreate(
+            200 as int32, 150 as int32
+        );
+        failures = check(!gfx.graphics_failed(still_minimized), failures);
+        failures = check(swap.is_minimized(), failures);
+        failures = check(!swap.is_valid(), failures);
+
+        wuser.ShowWindow(window.handle(), 9 as int32);
+        window.poll_events();
+        let gfx.GraphicsError restore_error = swap.recreate(
+            200 as int32, 150 as int32
+        );
+        failures = check(!gfx.graphics_failed(restore_error), failures);
+        failures = check(!swap.is_minimized(), failures);
+        failures = check(swap.is_valid(), failures);
+        failures = check(
+            swap.width() == base_width && swap.height() == base_height,
+            failures
+        );
+        failures = check(
+            present_cleared_frame(
+                &device, &swap, 0.3 as float, 0.4 as float, 0.5 as float
+            ) >= (0 as int32),
+            failures
+        );
+
+        // ---- 10. complete 3D workflow through the public API ----
+        var gfx.Shader vs = device.create_shader("tests/shaders/mesh.vert.spv");
+        var gfx.Shader fs = device.create_shader("tests/shaders/mesh.frag.spv");
+        failures = check(vs.is_valid(), failures);
+        failures = check(vs.stage() == gfx.ShaderStage.Vertex, failures);
+        failures = check(fs.is_valid(), failures);
+        failures = check(fs.stage() == gfx.ShaderStage.Fragment, failures);
+
+        var gfx.BindGroupLayoutDesc bgl_desc = gfx.empty_bind_group_layout_desc();
+        gfx.bind_group_layout_add_binding(
+            &bgl_desc, 0 as uint32,
+            gfx.DescriptorKind.CombinedImageSampler, gfx.ShaderStage.Fragment
+        );
+        var gfx.BindGroupLayout bgl = device.create_bind_group_layout(bgl_desc);
+        var gfx.PipelineLayout pl = device.create_pipeline_layout_1(
+            &bgl, 128 as uint32
+        );
+        failures = check(bgl.is_valid(), failures);
+        failures = check(pl.is_valid(), failures);
+        failures = check(pl.set_layout_count() == (1 as int32), failures);
+        failures = check(pl.push_constant_size() == (128 as uint32), failures);
+
+        var gfx.PipelineDesc pd = gfx.default_pipeline_desc();
+        gfx.pipeline_desc_add_vertex_binding(
+            &pd, gfx.vertex_binding_desc(0 as uint32, 32 as uint32, false)
+        );
+        gfx.pipeline_desc_add_vertex_attribute(
+            &pd,
+            gfx.vertex_attribute_desc(
+                0 as uint32, 0 as uint32, gfx.VertexFormat.Float32x3, 0 as uint32
+            )
+        );
+        gfx.pipeline_desc_add_vertex_attribute(
+            &pd,
+            gfx.vertex_attribute_desc(
+                1 as uint32, 0 as uint32, gfx.VertexFormat.Float32x2, 12 as uint32
+            )
+        );
+        gfx.pipeline_desc_add_vertex_attribute(
+            &pd,
+            gfx.vertex_attribute_desc(
+                2 as uint32, 0 as uint32, gfx.VertexFormat.Float32x3, 20 as uint32
+            )
+        );
+        pd.cull_mode = gfx.CullMode.Back;
+        pd.front_face = gfx.FrontFace.CounterClockwise;
+        pd.depth_test = true;
+        pd.depth_write = true;
+        pd.color_format = swap.format();
+        var gfx.Pipeline pipe = device.create_graphics_pipeline(
+            &pl, &vs, &fs, pd
+        );
+        failures = check(pipe.is_valid(), failures);
+        failures = check(pipe.last_error().kind == gfx.ErrorKind.None, failures);
+
+        // 24 vertices, 8 float32 each (position, uv, normal), stride 32.
+        var ptr float vdata = memory.allocate<float>(768);
+        // face 0: normal (0, 0, 1)
+        vdata[0] = -1.0 as float;
+        vdata[1] = -1.0 as float;
+        vdata[2] = 1.0 as float;
+        vdata[3] = 0.0 as float;
+        vdata[4] = 1.0 as float;
+        vdata[5] = 0.0 as float;
+        vdata[6] = 0.0 as float;
+        vdata[7] = 1.0 as float;
+        vdata[8] = 1.0 as float;
+        vdata[9] = -1.0 as float;
+        vdata[10] = 1.0 as float;
+        vdata[11] = 1.0 as float;
+        vdata[12] = 1.0 as float;
+        vdata[13] = 0.0 as float;
+        vdata[14] = 0.0 as float;
+        vdata[15] = 1.0 as float;
+        vdata[16] = 1.0 as float;
+        vdata[17] = 1.0 as float;
+        vdata[18] = 1.0 as float;
+        vdata[19] = 1.0 as float;
+        vdata[20] = 0.0 as float;
+        vdata[21] = 0.0 as float;
+        vdata[22] = 0.0 as float;
+        vdata[23] = 1.0 as float;
+        vdata[24] = -1.0 as float;
+        vdata[25] = 1.0 as float;
+        vdata[26] = 1.0 as float;
+        vdata[27] = 0.0 as float;
+        vdata[28] = 0.0 as float;
+        vdata[29] = 0.0 as float;
+        vdata[30] = 0.0 as float;
+        vdata[31] = 1.0 as float;
+        // face 1: normal (0, 0, -1)
+        vdata[32] = 1.0 as float;
+        vdata[33] = -1.0 as float;
+        vdata[34] = -1.0 as float;
+        vdata[35] = 0.0 as float;
+        vdata[36] = 1.0 as float;
+        vdata[37] = 0.0 as float;
+        vdata[38] = 0.0 as float;
+        vdata[39] = -1.0 as float;
+        vdata[40] = -1.0 as float;
+        vdata[41] = -1.0 as float;
+        vdata[42] = -1.0 as float;
+        vdata[43] = 1.0 as float;
+        vdata[44] = 1.0 as float;
+        vdata[45] = 0.0 as float;
+        vdata[46] = 0.0 as float;
+        vdata[47] = -1.0 as float;
+        vdata[48] = -1.0 as float;
+        vdata[49] = 1.0 as float;
+        vdata[50] = -1.0 as float;
+        vdata[51] = 1.0 as float;
+        vdata[52] = 0.0 as float;
+        vdata[53] = 0.0 as float;
+        vdata[54] = 0.0 as float;
+        vdata[55] = -1.0 as float;
+        vdata[56] = 1.0 as float;
+        vdata[57] = 1.0 as float;
+        vdata[58] = -1.0 as float;
+        vdata[59] = 0.0 as float;
+        vdata[60] = 0.0 as float;
+        vdata[61] = 0.0 as float;
+        vdata[62] = 0.0 as float;
+        vdata[63] = -1.0 as float;
+        // face 2: normal (1, 0, 0)
+        vdata[64] = 1.0 as float;
+        vdata[65] = -1.0 as float;
+        vdata[66] = 1.0 as float;
+        vdata[67] = 0.0 as float;
+        vdata[68] = 1.0 as float;
+        vdata[69] = 1.0 as float;
+        vdata[70] = 0.0 as float;
+        vdata[71] = 0.0 as float;
+        vdata[72] = 1.0 as float;
+        vdata[73] = -1.0 as float;
+        vdata[74] = -1.0 as float;
+        vdata[75] = 1.0 as float;
+        vdata[76] = 1.0 as float;
+        vdata[77] = 1.0 as float;
+        vdata[78] = 0.0 as float;
+        vdata[79] = 0.0 as float;
+        vdata[80] = 1.0 as float;
+        vdata[81] = 1.0 as float;
+        vdata[82] = -1.0 as float;
+        vdata[83] = 1.0 as float;
+        vdata[84] = 0.0 as float;
+        vdata[85] = 1.0 as float;
+        vdata[86] = 0.0 as float;
+        vdata[87] = 0.0 as float;
+        vdata[88] = 1.0 as float;
+        vdata[89] = 1.0 as float;
+        vdata[90] = 1.0 as float;
+        vdata[91] = 0.0 as float;
+        vdata[92] = 0.0 as float;
+        vdata[93] = 1.0 as float;
+        vdata[94] = 0.0 as float;
+        vdata[95] = 0.0 as float;
+        // face 3: normal (-1, 0, 0)
+        vdata[96] = -1.0 as float;
+        vdata[97] = -1.0 as float;
+        vdata[98] = -1.0 as float;
+        vdata[99] = 0.0 as float;
+        vdata[100] = 1.0 as float;
+        vdata[101] = -1.0 as float;
+        vdata[102] = 0.0 as float;
+        vdata[103] = 0.0 as float;
+        vdata[104] = -1.0 as float;
+        vdata[105] = -1.0 as float;
+        vdata[106] = 1.0 as float;
+        vdata[107] = 1.0 as float;
+        vdata[108] = 1.0 as float;
+        vdata[109] = -1.0 as float;
+        vdata[110] = 0.0 as float;
+        vdata[111] = 0.0 as float;
+        vdata[112] = -1.0 as float;
+        vdata[113] = 1.0 as float;
+        vdata[114] = 1.0 as float;
+        vdata[115] = 1.0 as float;
+        vdata[116] = 0.0 as float;
+        vdata[117] = -1.0 as float;
+        vdata[118] = 0.0 as float;
+        vdata[119] = 0.0 as float;
+        vdata[120] = -1.0 as float;
+        vdata[121] = 1.0 as float;
+        vdata[122] = -1.0 as float;
+        vdata[123] = 0.0 as float;
+        vdata[124] = 0.0 as float;
+        vdata[125] = -1.0 as float;
+        vdata[126] = 0.0 as float;
+        vdata[127] = 0.0 as float;
+        // face 4: normal (0, 1, 0)
+        vdata[128] = -1.0 as float;
+        vdata[129] = 1.0 as float;
+        vdata[130] = 1.0 as float;
+        vdata[131] = 0.0 as float;
+        vdata[132] = 1.0 as float;
+        vdata[133] = 0.0 as float;
+        vdata[134] = 1.0 as float;
+        vdata[135] = 0.0 as float;
+        vdata[136] = 1.0 as float;
+        vdata[137] = 1.0 as float;
+        vdata[138] = 1.0 as float;
+        vdata[139] = 1.0 as float;
+        vdata[140] = 1.0 as float;
+        vdata[141] = 0.0 as float;
+        vdata[142] = 1.0 as float;
+        vdata[143] = 0.0 as float;
+        vdata[144] = 1.0 as float;
+        vdata[145] = 1.0 as float;
+        vdata[146] = -1.0 as float;
+        vdata[147] = 1.0 as float;
+        vdata[148] = 0.0 as float;
+        vdata[149] = 0.0 as float;
+        vdata[150] = 1.0 as float;
+        vdata[151] = 0.0 as float;
+        vdata[152] = -1.0 as float;
+        vdata[153] = 1.0 as float;
+        vdata[154] = -1.0 as float;
+        vdata[155] = 0.0 as float;
+        vdata[156] = 0.0 as float;
+        vdata[157] = 0.0 as float;
+        vdata[158] = 1.0 as float;
+        vdata[159] = 0.0 as float;
+        // face 5: normal (0, -1, 0)
+        vdata[160] = -1.0 as float;
+        vdata[161] = -1.0 as float;
+        vdata[162] = -1.0 as float;
+        vdata[163] = 0.0 as float;
+        vdata[164] = 1.0 as float;
+        vdata[165] = 0.0 as float;
+        vdata[166] = -1.0 as float;
+        vdata[167] = 0.0 as float;
+        vdata[168] = 1.0 as float;
+        vdata[169] = -1.0 as float;
+        vdata[170] = -1.0 as float;
+        vdata[171] = 1.0 as float;
+        vdata[172] = 1.0 as float;
+        vdata[173] = 0.0 as float;
+        vdata[174] = -1.0 as float;
+        vdata[175] = 0.0 as float;
+        vdata[176] = 1.0 as float;
+        vdata[177] = -1.0 as float;
+        vdata[178] = 1.0 as float;
+        vdata[179] = 1.0 as float;
+        vdata[180] = 0.0 as float;
+        vdata[181] = 0.0 as float;
+        vdata[182] = -1.0 as float;
+        vdata[183] = 0.0 as float;
+        vdata[184] = -1.0 as float;
+        vdata[185] = -1.0 as float;
+        vdata[186] = 1.0 as float;
+        vdata[187] = 0.0 as float;
+        vdata[188] = 0.0 as float;
+        vdata[189] = 0.0 as float;
+        vdata[190] = -1.0 as float;
+        vdata[191] = 0.0 as float;
+        var ptr uint8 vbytes = vdata as ptr uint8;
+        var gfx.Buffer vbuf = device.create_buffer(
+            gfx.buffer_desc(768 as uint64, gfx.BufferKind.Vertex, true)
+        );
+        failures = check(vbuf.is_valid(), failures);
+        failures = check(!gfx.graphics_failed(vbuf.map()), failures);
+        failures = check(
+            !gfx.graphics_failed(
+                vbuf.write(0 as uint64, vbytes, 768 as uint64)
+            ),
+            failures
+        );
+        vbuf.unmap();
+
+        var ptr uint32 idata = memory.allocate<uint32>(144);
+        idata[0] = 0 as uint32; idata[1] = 1 as uint32; idata[2] = 2 as uint32; idata[3] = 2 as uint32; idata[4] = 3 as uint32; idata[5] = 0 as uint32;
+        idata[6] = 4 as uint32; idata[7] = 5 as uint32; idata[8] = 6 as uint32; idata[9] = 6 as uint32; idata[10] = 7 as uint32; idata[11] = 4 as uint32;
+        idata[12] = 8 as uint32; idata[13] = 9 as uint32; idata[14] = 10 as uint32; idata[15] = 10 as uint32; idata[16] = 11 as uint32; idata[17] = 8 as uint32;
+        idata[18] = 12 as uint32; idata[19] = 13 as uint32; idata[20] = 14 as uint32; idata[21] = 14 as uint32; idata[22] = 15 as uint32; idata[23] = 12 as uint32;
+        idata[24] = 16 as uint32; idata[25] = 17 as uint32; idata[26] = 18 as uint32; idata[27] = 18 as uint32; idata[28] = 19 as uint32; idata[29] = 16 as uint32;
+        idata[30] = 20 as uint32; idata[31] = 21 as uint32; idata[32] = 22 as uint32; idata[33] = 22 as uint32; idata[34] = 23 as uint32; idata[35] = 20 as uint32;
+        var ptr uint8 ibytes = idata as ptr uint8;
+        var gfx.Buffer ibuf = device.create_buffer(
+            gfx.buffer_desc(144 as uint64, gfx.BufferKind.Index, true)
+        );
+        failures = check(ibuf.is_valid(), failures);
+        failures = check(!gfx.graphics_failed(ibuf.map()), failures);
+        failures = check(
+            !gfx.graphics_failed(
+                ibuf.write(0 as uint64, ibytes, 144 as uint64)
+            ),
+            failures
+        );
+        ibuf.unmap();
+
+        // 64x64 RGBA8 checkerboard texture uploaded on creation.
+        var ptr uint8 texels = memory.allocate<uint8>(16384);
+        var int ty = 0;
+        var int cell_y = 0;
+        while (ty < 64) {
+            var int tx = 0;
+            var int cell_x = 0;
+            while (tx < 64) {
+                let int o = (ty * 64 + tx) * 4;
+                if (((cell_x + cell_y) % 2) == 0) {
+                    texels[o] = 235 as uint8;
+                    texels[o + 1] = 225 as uint8;
+                    texels[o + 2] = 200 as uint8;
+                    texels[o + 3] = 255 as uint8;
+                } else {
+                    texels[o] = 40 as uint8;
+                    texels[o + 1] = 70 as uint8;
+                    texels[o + 2] = 130 as uint8;
+                    texels[o + 3] = 255 as uint8;
+                }
+                tx = tx + 1;
+                if (tx == (cell_x + 1) * 8) { cell_x = cell_x + 1; }
+            }
+            ty = ty + 1;
+            if (ty == (cell_y + 1) * 8) { cell_y = cell_y + 1; }
+        }
+        var gfx.SamplerDesc sampler = gfx.sampler_desc(
+            gfx.Filter.Linear, gfx.Filter.Linear,
+            gfx.AddressMode.Repeat, gfx.AddressMode.Repeat,
+            gfx.AddressMode.Repeat,
+            false, 1.0 as float
+        );
+        var gfx.Texture texture = device.create_texture(
+            gfx.image_desc(
+                64 as int32, 64 as int32, 1 as int32, gfx.ImageFormat.Rgba8Unorm
+            ),
+            texels, 16384 as uint64, sampler
+        );
+        failures = check(texture.is_valid(), failures);
+        failures = check(
+            texture.width() == (64 as int32) &&
+            texture.height() == (64 as int32),
+            failures
+        );
+        failures = check(
+            texture.format() == gfx.ImageFormat.Rgba8Unorm, failures
+        );
+        var gfx.BindGroup group = device.create_bind_group(&pl, 0 as uint32);
+        failures = check(group.is_valid(), failures);
+        failures = check(!group.is_complete(), failures);
+        failures = check(!gfx.graphics_failed(texture.bind(&group, 0 as uint32)), failures);
+        failures = check(group.is_complete(), failures);
+
+        // Depth-tested cube frames at the current swapchain extent.
+        {
+            var gfx.Image depth_image = device.create_depth_image(
+                swap.width(), swap.height()
+            );
+            var gfx.ImageView depth_view = depth_image.create_view();
+            failures = check(depth_image.is_valid(), failures);
+            failures = check(depth_view.is_valid(), failures);
+            var int cube_i = 0;
+            var int cube_ok = 0;
+            while (cube_i < 3) {
+                if (present_cube_frame(
+                    &device, &swap, &depth_view, &group, &pipe, &vbuf, &ibuf
+                )) {
+                    cube_ok = cube_ok + 1;
+                }
+                cube_i = cube_i + 1;
+            }
+            failures = check(cube_ok == 3, failures);
+
+            // Descriptor sets must be bound before a pipeline that uses them.
+            {
+                var gfx.Frame frame = swap.acquire_frame();
+                failures = check(frame.is_valid(), failures);
+                var gfx.CommandEncoder enc = device.create_command_encoder();
+                var gfx.RenderPassDesc rp_depth = gfx.default_render_pass_desc();
+                failures = check(
+                    !gfx.graphics_failed(
+                        enc.begin_render_pass_frame_with_depth(
+                            &frame, &depth_view, rp_depth
+                        )
+                    ),
+                    failures
+                );
+                failures = check(
+                    failed_with(
+                        enc.bind_pipeline(&pipe), gfx.ErrorKind.InvalidState
+                    ),
+                    failures
+                );
+                failures = check(
+                    !gfx.graphics_failed(enc.bind_group(0 as uint32, &group)),
+                    failures
+                );
+                failures = check(
+                    !gfx.graphics_failed(enc.bind_pipeline(&pipe)), failures
+                );
+                failures = check(
+                    !gfx.graphics_failed(enc.end_render_pass()), failures
+                );
+                failures = check(!gfx.graphics_failed(enc.end()), failures);
+                failures = check(!gfx.graphics_failed(enc.submit()), failures);
+                failures = check(!gfx.graphics_failed(frame.present()), failures);
+                failures = check(!gfx.graphics_failed(enc.wait()), failures);
+                enc.destroy();
+            }
+
+            // A color-only pass rejects the depth-writing pipeline, while the
+            // depth entry point works for the same frame.
+            {
+                var gfx.Frame frame = swap.acquire_frame();
+                failures = check(frame.is_valid(), failures);
+                var gfx.CommandEncoder enc = device.create_command_encoder();
+                var gfx.RenderPassDesc rp_color_only =
+                    gfx.default_render_pass_desc();
+                rp_color_only.use_depth = false;
+                failures = check(
+                    !gfx.graphics_failed(
+                        enc.begin_render_pass_frame(&frame, rp_color_only)
+                    ),
+                    failures
+                );
+                failures = check(
+                    !gfx.graphics_failed(enc.bind_group(0 as uint32, &group)),
+                    failures
+                );
+                failures = check(
+                    failed_with(
+                        enc.bind_pipeline(&pipe), gfx.ErrorKind.InvalidArgument
+                    ),
+                    failures
+                );
+                failures = check(
+                    !gfx.graphics_failed(enc.end_render_pass()), failures
+                );
+                failures = check(!gfx.graphics_failed(enc.end()), failures);
+                failures = check(!gfx.graphics_failed(enc.submit()), failures);
+                failures = check(!gfx.graphics_failed(frame.present()), failures);
+                failures = check(!gfx.graphics_failed(enc.wait()), failures);
+                enc.destroy();
+            }
+
+            // The depth entry point rejects a description without depth and a
+            // depth view whose extent does not match the frame.
+            {
+                var gfx.Frame frame = swap.acquire_frame();
+                failures = check(frame.is_valid(), failures);
+                var gfx.CommandEncoder enc = device.create_command_encoder();
+                var gfx.RenderPassDesc rp_color_only =
+                    gfx.default_render_pass_desc();
+                rp_color_only.use_depth = false;
+                failures = check(
+                    failed_with(
+                        enc.begin_render_pass_frame_with_depth(
+                            &frame, &depth_view, rp_color_only
+                        ),
+                        gfx.ErrorKind.InvalidArgument
+                    ),
+                    failures
+                );
+                failures = check(frame.is_valid(), failures);
+                enc.destroy();
+            }
+            {
+                var gfx.Frame frame = swap.acquire_frame();
+                failures = check(frame.is_valid(), failures);
+                var gfx.CommandEncoder enc = device.create_command_encoder();
+                var gfx.Image wrong_depth_image = device.create_depth_image(
+                    swap.width() + (16 as int32), swap.height()
+                );
+                var gfx.ImageView wrong_depth_view =
+                    wrong_depth_image.create_view();
+                var gfx.RenderPassDesc rp_depth = gfx.default_render_pass_desc();
+                failures = check(
+                    failed_with(
+                        enc.begin_render_pass_frame_with_depth(
+                            &frame, &wrong_depth_view, rp_depth
+                        ),
+                        gfx.ErrorKind.InvalidArgument
+                    ),
+                    failures
+                );
+                failures = check(frame.is_valid(), failures);
+                enc.destroy();
+                wrong_depth_view.destroy();
+                wrong_depth_image.destroy();
+            }
+            depth_view.destroy();
+            depth_image.destroy();
+        }
+
+        // Recreating at a larger window size and rebuilding the depth image at
+        // the new extent keeps the 3D workflow rendering.
+        let wtypes.BOOL grew_again = SetWindowPos(
+            window.handle(), nullptr, 0 as int32, 0 as int32,
+            320 as int32, 240 as int32, 0x0016 as uint32
+        );
+        failures = check(grew_again != (0 as wtypes.BOOL), failures);
+        window.poll_events();
+        let gfx.GraphicsError cube_resize = swap.recreate(
+            320 as int32, 240 as int32
+        );
+        failures = check(!gfx.graphics_failed(cube_resize), failures);
+        failures = check(swap.is_valid(), failures);
+        failures = check(
+            swap.width() > base_width && swap.height() > base_height, failures
+        );
+        {
+            var gfx.Image depth_image = device.create_depth_image(
+                swap.width(), swap.height()
+            );
+            var gfx.ImageView depth_view = depth_image.create_view();
+            failures = check(depth_image.is_valid(), failures);
+            failures = check(depth_view.is_valid(), failures);
+            failures = check(
+                present_cube_frame(
+                    &device, &swap, &depth_view, &group, &pipe, &vbuf, &ibuf
+                ),
+                failures
+            );
+        }
+
+        let wtypes.BOOL back_again = SetWindowPos(
+            window.handle(), nullptr, 0 as int32, 0 as int32,
+            200 as int32, 150 as int32, 0x0016 as uint32
+        );
+        failures = check(back_again != (0 as wtypes.BOOL), failures);
+        window.poll_events();
+        let gfx.GraphicsError cube_restore = swap.recreate(
+            200 as int32, 150 as int32
+        );
+        failures = check(!gfx.graphics_failed(cube_restore), failures);
+        failures = check(swap.is_valid(), failures);
+        failures = check(
+            swap.width() == base_width && swap.height() == base_height,
+            failures
+        );
+        {
+            var gfx.Image depth_image = device.create_depth_image(
+                swap.width(), swap.height()
+            );
+            var gfx.ImageView depth_view = depth_image.create_view();
+            failures = check(
+                present_cube_frame(
+                    &device, &swap, &depth_view, &group, &pipe, &vbuf, &ibuf
+                ),
+                failures
+            );
+        }
+
+        // ---- 11. texture upload and bind checks ----
+        failures = check(
+            !gfx.graphics_failed(texture.upload(texels, 16384 as uint64)),
+            failures
+        );
+        failures = check(texture.last_error().kind == gfx.ErrorKind.None, failures);
+        failures = check(
+            failed_with(
+                texture.upload(texels, 16 as uint64),
+                gfx.ErrorKind.InvalidArgument
+            ),
+            failures
+        );
+        failures = check(texture.is_valid(), failures);
+
+        var gfx.Texture invalid_zero = device.create_texture(
+            gfx.image_desc(
+                0 as int32, 64 as int32, 1 as int32, gfx.ImageFormat.Rgba8Unorm
+            ),
+            texels, 16384 as uint64, sampler
+        );
+        failures = check(!invalid_zero.is_valid(), failures);
+        failures = check(
+            failed_with(invalid_zero.last_error(), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+        failures = check(
+            failed_with(
+                invalid_zero.upload(texels, 16384 as uint64),
+                gfx.ErrorKind.InvalidState
+            ),
+            failures
+        );
+        failures = check(
+            failed_with(
+                invalid_zero.bind(&group, 0 as uint32),
+                gfx.ErrorKind.InvalidState
+            ),
+            failures
+        );
+        invalid_zero.destroy();
+
+        // Too few bytes for the image rejects creation and rolls back.
+        var gfx.Texture invalid_short = device.create_texture(
+            gfx.image_desc(
+                8 as int32, 8 as int32, 1 as int32, gfx.ImageFormat.Rgba8Unorm
+            ),
+            texels, 16 as uint64, sampler
+        );
+        failures = check(!invalid_short.is_valid(), failures);
+        failures = check(
+            failed_with(invalid_short.last_error(), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+        invalid_short.destroy();
+
+        // More than one mip level is unsupported for textures.
+        var gfx.Texture invalid_mips = device.create_texture(
+            gfx.image_desc(
+                8 as int32, 8 as int32, 2 as int32, gfx.ImageFormat.Rgba8Unorm
+            ),
+            texels, 64 as uint64, sampler
+        );
+        failures = check(!invalid_mips.is_valid(), failures);
+        failures = check(
+            failed_with(invalid_mips.last_error(), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+        invalid_mips.destroy();
+
+        // Binding a texture onto a non-sampler binding or an unknown binding
+        // is rejected; a valid sampler binding still succeeds.
+        var gfx.BindGroupLayoutDesc mixed_desc = gfx.empty_bind_group_layout_desc();
+        gfx.bind_group_layout_add_binding(
+            &mixed_desc, 0 as uint32,
+            gfx.DescriptorKind.CombinedImageSampler, gfx.ShaderStage.Fragment
+        );
+        gfx.bind_group_layout_add_binding(
+            &mixed_desc, 1 as uint32,
+            gfx.DescriptorKind.UniformBuffer, gfx.ShaderStage.Fragment
+        );
+        var gfx.BindGroupLayout mixed_bgl = device.create_bind_group_layout(
+            mixed_desc
+        );
+        var gfx.PipelineLayout mixed_pl = device.create_pipeline_layout_1(
+            &mixed_bgl, 0 as uint32
+        );
+        failures = check(mixed_bgl.is_valid(), failures);
+        failures = check(mixed_pl.is_valid(), failures);
+        var gfx.BindGroup mixed_group = device.create_bind_group(
+            &mixed_pl, 0 as uint32
+        );
+        failures = check(mixed_group.is_valid(), failures);
+        failures = check(
+            !gfx.graphics_failed(texture.bind(&mixed_group, 0 as uint32)),
+            failures
+        );
+        failures = check(
+            failed_with(
+                texture.bind(&mixed_group, 1 as uint32),
+                gfx.ErrorKind.InvalidArgument
+            ),
+            failures
+        );
+        failures = check(
+            failed_with(
+                texture.bind(&mixed_group, 5 as uint32),
+                gfx.ErrorKind.InvalidArgument
+            ),
+            failures
+        );
+        failures = check(texture.is_valid(), failures);
+        mixed_group.destroy();
+        mixed_pl.destroy();
+        mixed_bgl.destroy();
+
+        texture.destroy();
+        failures = check(!texture.is_valid(), failures);
+        texture.destroy();
+        failures = check(!texture.is_valid(), failures);
+        failures = check(
+            failed_with(
+                texture.upload(texels, 16384 as uint64),
+                gfx.ErrorKind.InvalidState
+            ),
+            failures
+        );
+        failures = check(
+            failed_with(
+                texture.bind(&group, 0 as uint32),
+                gfx.ErrorKind.InvalidState
+            ),
+            failures
+        );
+
+        // ---- 12. destroyed swapchain behavior ----
+        var gfx.SwapchainDesc swap2_desc = gfx.default_swapchain_desc(
+            200 as int32, 150 as int32
+        );
+        var gfx.Swapchain swap2 = device.create_swapchain(&surface, swap2_desc);
+        failures = check(swap2.is_valid(), failures);
+        swap2.destroy();
+        failures = check(!swap2.is_valid(), failures);
+        swap2.destroy();
+        failures = check(!swap2.is_valid(), failures);
+        failures = check(
+            failed_with(
+                swap2.recreate(200 as int32, 150 as int32),
+                gfx.ErrorKind.InvalidState
+            ),
+            failures
+        );
+        failures = check(!swap2.is_valid(), failures);
+        {
+            var gfx.Frame dead_frame = swap2.acquire_frame();
+            failures = check(!dead_frame.is_valid(), failures);
+            failures = check(
+                failed_with(dead_frame.last_error(), gfx.ErrorKind.InvalidState),
+                failures
+            );
+        }
+
+        // ---- 13. ordered shutdown ----
+        failures = check(!gfx.graphics_failed(device.wait_idle()), failures);
+        failures = check(swap.is_valid(), failures);
+        group.destroy();
+        pipe.destroy();
+        vbuf.destroy();
+        ibuf.destroy();
+        vs.destroy();
+        fs.destroy();
+        pl.destroy();
+        bgl.destroy();
+        swap.destroy();
+        failures = check(!swap.is_valid(), failures);
+        sw_immediate.destroy();
+        sw_mailbox.destroy();
+        sw_zero_fif.destroy();
+        sw_many_fif.destroy();
+        sw_neg_w.destroy();
+        sw_neg_h.destroy();
+        surface.destroy();
+        failures = check(!surface.is_valid(), failures);
+        device.destroy();
+        instance.destroy();
+    }
+
+    window.destroy();
+    failures = check(!window.is_valid(), failures);
+    print(failures == 0);
+    return failures;
+}

@@ -707,7 +707,9 @@ def main():
         "mesh.frag.spv": build_mesh_fragment(),
     }
     for name, words in examples.items():
+        (test_out / name).write_bytes(to_bytes(words))
         (example_out / name).write_bytes(to_bytes(words))
+        print(f"wrote tests/shaders/{name}: {len(words)} words")
         print(f"wrote examples/rotating_cube/shaders/{name}: {len(words)} words")
 
 

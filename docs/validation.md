@@ -21,6 +21,17 @@ index buffer binding, viewport/scissor, non-indexed and indexed draws, uniform
 bind groups, push constants, combined image samplers, and synchronization,
 verified by pixel and depth readback on real Vulkan hardware.
 
+Phase 5 validation adds real window presentation: swapchain creation and
+property reporting, clear-and-present frames cycling through in-flight slots,
+encoder-less and multiple simultaneous acquired frames, implicit presentation
+on frame destroy/drop, frame and encoder error paths, stale frames across
+recreation, resize/minimize/restore handling, a textured depth-tested indexed
+cube rendered into swapchain images through the public 3D workflow, texture
+upload and bind validation, destroyed-swapchain behavior, and ordered
+shutdown. Window pixels were additionally checked manually with a Win32
+`PrintWindow` capture of the running example; swapchain images themselves are
+color-attachment-only and cannot be read back through the public API.
+
 Shader test assets are committed SPIR-V binaries under `tests/shaders/`
 assembled by the committed Python helper `tools/make_spirv.py`; no `glslc` or
 `spirv-val` is required or available on the validation machine.
@@ -171,6 +182,51 @@ Phase 4 (`pipeline_*.nrqba`, `commands_draw.nrqba`):
   safe, encoders reject calls afterwards with `InvalidState`, and cleanup
   destroys handles after device teardown without touching the dead device.
 
+Phase 5 (`rendering_lifecycle.nrqba`):
+
+- Swapchain descriptions: defaults (FIFO, two frames in flight) and rejection
+  of Immediate/Mailbox (`Unsupported`), zero and excessive frame counts
+  (`InvalidArgument`), and negative extents (`InvalidArgument`); rejected
+  swapchains report `InvalidState` for later `recreate`/`acquire_frame`.
+- Valid swapchain creation reports client extent within the requested window
+  size, adapter image count (3 on the validated adapter), configured frame
+  count, FIFO mode, format, and non-minimized state.
+- Six clear-and-present frames record and present through the frame-attached
+  render pass, cycling through swapchain image indices; frames are acquired
+  and presented without an encoder (empty submission) and two frames are held
+  concurrently before either is presented.
+- Acquired frames present implicitly through `Frame.destroy()` and through
+  scope `Drop`; double destroy and double present are safe/rejected; presenting
+  before the bound encoder submits returns `InvalidState` and leaves the frame
+  usable for the later submit and present; a second encoder cannot take over a
+  frame; depth-description mismatches return `InvalidArgument`.
+- Across `Swapchain.recreate` (same size, resize to 320x240, restore to
+  200x150), a held frame and an ended-but-unsubmitted encoder become stale:
+  the frame reports `is_valid() == false`, `frame.present()` and `enc.submit()`
+  return `InvalidState`, `frame.destroy()` does not present, and the swapchain
+  keeps rendering and presenting.
+- Window minimization: the swapchain reports minimized, zero images and zero
+  extent, `is_valid() == false`, `acquire_frame()` returns
+  `SwapchainOutOfDate`, and `recreate()` while minimized stays minimized;
+  restoring produces a valid swapchain at the original extent.
+- Full 3D workflow: SPIR-V mesh shaders under `tests/shaders/` load, a
+  combined-image-sampler bind group and 128-byte push-constant pipeline layout
+  bind, a 32-byte vertex layout (position/UV/normal) declares, and
+  `Device.create_texture` uploads a 64x64 RGBA8 checker texture that renders
+  through `Texture.bind` into a private-depth frame pass. Bind order, depth
+  format/extent checks, and depth pipeline misuse are rejected. Cube frames
+  render at the base extent, after resize + recreate + depth rebuild, and after
+  restore + recreate + depth rebuild.
+- Texture validation: re-upload succeeds; wrong byte counts and invalid
+  descriptors (zero width, short data, two mip levels) return `InvalidArgument`
+  with rollback; binding onto a uniform-buffer or unknown binding returns
+  `InvalidArgument`; destroyed textures reject upload/bind with `InvalidState`.
+- Destroyed-swapchain acquire/frame paths report `InvalidState`, and ordered
+  explicit shutdown completes with `device.wait_idle()`.
+- `examples/rotating_cube` was built and run for five frames (exit 0) and its
+  window was captured manually to confirm a shaded, textured, depth-tested
+  cube with the expected clear color.
+
 Hardware note (validated Intel Iris Xe, UMA): all buffer kinds selected memory
 type index `1`, which is both `DEVICE_LOCAL` and `HOST_VISIBLE` (and coherent).
 Mapping and host access therefore use the direct path on this adapter, and the
@@ -178,11 +234,13 @@ non-host-visible `Unsupported` branches (`map`/`write`/`read`) and the synced
 staged path for device-local buffers are not exercised on this machine. Staged
 GPU transfers are exercised on hardware via images and `upload_async`.
 
-Command recording in Phase 4 is verified offscreen only: draws render into
-images created through `ImageDesc` and are checked by `readback`. Swapchain
-images, presentation, and windowed rendering are not exercised until Phase 5.
-All rendering tests run on the same validated Intel adapter; no other GPU,
-operating system, or Vulkan driver has been tested.
+Phase 4 command recording is verified offscreen through image readback; Phase 5
+adds windowed rendering through the swapchain (clear/present loop and the
+textured depth-tested cube). Swapchain images are not readable through the
+public API, so swapchain output is validated by API state checks, successful
+presentation, and manual capture of the example window rather than by pixel
+readback. All rendering tests run on the same validated Intel adapter; no
+other GPU, operating system, or Vulkan driver has been tested.
 
 ## Known limitations at this phase
 
@@ -195,14 +253,24 @@ operating system, or Vulkan driver has been tested.
   bind group layout, 3 descriptor sets per pipeline layout, and 8 render
   passes per command encoder. No dynamic rendering, storage images, or
   compute pipelines are exposed yet.
-- There is no mesh, material, or camera layer yet and no swapchain
-  presentation; those are Phase 5+ work.
+- There is no mesh, material, camera, render-graph, or 2D drawing layer yet;
+  those are Phase 6 work. Phase 5 render passes target either an offscreen
+  `Image` or an acquired swapchain frame.
 - Buffer and image memory is one allocation per resource (no sub-allocation).
 - Deferred tracking holds at most 64 parked resources and 16 pending
   transfers; when the deferred table is full the device flushes before parking.
-- Swapchain creation is not exercised until Phase 5, although device extension
-  discovery and enablement are implemented and the validated adapter reports
-  support.
+- Presentation is FIFO-only. `PresentMode.Immediate` and `PresentMode.Mailbox`
+  are rejected at swapchain creation with `Unsupported` because the shared
+  `vulkan.Swapchain` wrapper does not expose present-mode or old-swapchain
+  options. Swapchain images are color attachments only; readback from
+  swapchain images is not available.
+- Swapchain recreation waits for `vkDeviceWaitIdle` and rebuilds the native
+  swapchain and synchronization objects; this is simple and safe but not a
+  low-latency resize path. Surface extent handling prefers the surface's
+  current extent when defined (as on Win32), so frame extents follow the
+  client area rather than the requested window size.
+- Frame passes support color with optional depth; there is no multi-target
+  frame pass, MSAA, or per-frame dynamic rendering yet.
 - Validation layers were unavailable on the validation machine; no
   validation-layer run has been performed. Command recording is therefore
   validated by explicit public-API argument checking-test coverage and pixel/

@@ -112,3 +112,61 @@ uses its own release version, independent of the Nirqoba compiler version.
   viewport/scissor, uniforms, push constants, textures, depth, validation
   errors, multiple passes, deferred destroy, and device teardown with live
   encoders on real Vulkan hardware.
+- Presentation abstraction: `PresentMode` (FIFO, Immediate, Mailbox),
+  `SwapchainDesc` (width, height, present mode, frames in flight),
+  `default_swapchain_desc`, `Device.create_swapchain`, and the `Swapchain`
+  handle (`width`, `height`, `format`, `present_mode`, `image_count`,
+  `frames_in_flight`, `is_minimized`, `recreate`, `acquire_frame`, `destroy`).
+  FIFO is the only implemented present mode; Immediate and Mailbox are
+  rejected at creation with `Unsupported`. Invalid extents, frame counts, and
+  dead devices/surfaces are rejected with structured errors, and rejected
+  swapchains reject later `recreate`/`acquire_frame` calls with `InvalidState`.
+- Swapchain and frame lifecycle: `Frame` handles from `acquire_frame()` carry
+  the acquired image index and extent; `CommandEncoder.begin_render_pass_frame`
+  and `begin_render_pass_frame_with_depth` record directly into the acquired
+  swapchain image; `Frame.present`, `Frame.destroy`, and scope `Drop` hand the
+  image to the presentation engine (an acquired frame that was never submitted
+  or presented is presented implicitly on destroy/drop so semaphores stay
+  consistent). Multiple frames may be in flight up to the configured frame
+  count. Presenting before the bound encoder has submitted is rejected with
+  `InvalidState` while the frame stays usable; a second encoder cannot take
+  over a frame owned by another encoder. Minimized swapchains report
+  `is_minimized()`, invalidate their images and extent, and fail
+  `acquire_frame` with `SwapchainOutOfDate`. `recreate` waits for the device,
+  rebuilds the native swapchain and image views, and replaces per-slot and
+  per-image semaphores/fences so abandoned frames cannot leave signaled binary
+  semaphores behind. Every recreation advances a generation; frames acquired
+  before it report `is_valid() == false` and reject `present`, and encoders
+  bound to them reject submission with `InvalidState`.
+- Textured and depth-tested frame rendering: `Device.create_texture`,
+  `Texture` (`upload`, `bind`, `width`, `height`, `format`, `destroy`), and
+  `texture.depth_image_desc` pair an uploaded image, its view, and a sampler
+  for combined-image-sampler bindings. Frame render passes validate depth-view
+  format/extent and pass depth usage against the entry point, and pipelines
+  using depth cannot bind in a color-only pass. Encoder bind order supports
+  descriptor sets before the pipeline (with serial validation) or after it.
+- First public 3D workflow example: `examples/rotating_cube` renders a
+  checker-textured, depth-tested indexed cube through the public API using
+  `math3d.perspective_vk`, push constants (MVP and model matrices), and
+  committed SPIR-V shaders; run with `--frames=N` to render and present N
+  frames and exit.
+- Phase 5 validation: `tests/rendering_lifecycle.nrqba` exercises swapchain
+  description validation and rejection, a full clear-and-present loop across
+  in-flight slots, encoder-less and multi-frame acquisition, implicit
+  presentation, frame/encoder error paths, stale frames across recreation,
+  same-size/invalid/resized/window-resize recreation, minimize and restore,
+  the complete textured depth-tested cube workflow (including depth rebuild
+  after resize), texture upload/bind validation, destroyed-swapchain behavior,
+  and ordered shutdown on real Vulkan hardware.
+- Public submodule `nirqoba_graphics.render`, `nirqoba_graphics.surface`, and
+  `nirqoba_graphics.texture` are now module version 3, adding the Phase 5
+  swapchain, frame, render-pass, and texture types and helpers.
+
+### Fixed
+
+- `Frame.is_valid()` now reports `false` once the swapchain that produced the
+  frame has been recreated (or minimized), matching the rejection of
+  `present()`/encoder submission with `InvalidState`.
+- Swapchain recreation now destroys and recreates its synchronization objects
+  after the device has been idled, preventing a stale signaled semaphore from
+  an abandoned frame from breaking the next acquisition.
