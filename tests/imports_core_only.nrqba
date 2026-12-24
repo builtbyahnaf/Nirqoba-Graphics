@@ -1,0 +1,16 @@
+import nirqoba_graphics as gfx;
+import nirqoba_graphics.core as core;
+
+// A single selective submodule import is self-sufficient: the compiler pulls
+// in only the root module it depends on, not rendering or backend modules.
+int function main() {
+    print(core.core_module_version());
+    print(gfx.ErrorKind.None == gfx.ErrorKind.None);
+
+    var core.GraphicsError err = core.make_error(gfx.ErrorKind.Timeout, 2 as int32);
+    print(err.kind == gfx.ErrorKind.Timeout);
+    print(err.code);
+    print(gfx.error_kind_name(err.kind));
+    print(core.failed(err));
+    return 0;
+}

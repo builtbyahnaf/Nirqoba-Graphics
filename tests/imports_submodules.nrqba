@@ -1,0 +1,38 @@
+import nirqoba_graphics as gfx;
+import nirqoba_graphics.core as gcore;
+import nirqoba_graphics.render as ngr;
+import nirqoba_graphics.vulkan as vk;
+import nirqoba_graphics.buffer as gbuf;
+import nirqoba_graphics.texture as gtex;
+import nirqoba_graphics.shader as gshader;
+import nirqoba_graphics.mesh as gmesh;
+import nirqoba_graphics.material as gmat;
+import nirqoba_graphics.compute as gcompute;
+import nirqoba_graphics.math as gmath;
+import nirqoba_graphics.surface as gsurface;
+
+// Every public submodule can be imported independently, alongside the root
+// package, without duplicate-definition diagnostics or runtime initialization.
+int function main() {
+    print(gcore.core_module_version());
+    print(ngr.render_module_version());
+    print(vk.vulkan_module_version());
+    print(gbuf.buffer_module_version());
+    print(gtex.texture_module_version());
+    print(gshader.shader_module_version());
+    print(gmesh.mesh_module_version());
+    print(gmat.material_module_version());
+    print(gcompute.compute_module_version());
+    print(gmath.math_module_version());
+    print(gsurface.surface_module_version());
+
+    let ngr.RenderPassDesc desc = ngr.default_render_pass_desc();
+    print(desc.clear_color);
+    print(desc.use_depth);
+    print(desc.clear_depth_enabled);
+    print(desc.clear_depth_value);
+
+    print(vk.is_compiled_in());
+    print(vk.backend_name());
+    return 0;
+}

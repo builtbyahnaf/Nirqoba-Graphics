@@ -1,0 +1,29 @@
+import nirqoba_graphics as gfx;
+import nirqoba_graphics.render as ngr;
+import nirqoba_graphics.core as gcore;
+import nirqoba_graphics.compute as gcompute;
+
+// Submodules share one transitive root module. Types named through different
+// import paths are the same type, and values pass between them unchanged.
+int function main() {
+    var gcore.GraphicsError err = make_failure();
+    print(gcore.failed(err));
+
+    var ngr.GraphicsError same = err;
+    print(gfx.graphics_failed(same));
+
+    var ngr.RenderPassDesc desc = ngr.default_render_pass_desc();
+    desc.clear_r = 0.25 as float;
+    print(desc.clear_r > (0.0 as float));
+
+    let gcompute.ErrorKind kind = gfx.ErrorKind.None;
+    print(kind == gfx.ErrorKind.None);
+
+    let gcompute.GraphicsError ok = gfx.graphics_ok();
+    print(ok.kind == kind);
+    return 0;
+}
+
+gcore.GraphicsError function make_failure() {
+    return gcore.make_error(gfx.ErrorKind.Unsupported, 7 as int32);
+}

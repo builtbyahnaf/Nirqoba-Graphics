@@ -1,0 +1,27 @@
+﻿import nirqoba_graphics as gfx;
+
+// Root-package alias resolves the public facade. Every call here is pure and
+// must work without a window, Vulkan driver, or GPU.
+int function main() {
+    print(gfx.version());
+    print(gfx.version_major());
+    print(gfx.version_minor());
+    print(gfx.version_patch());
+
+    let gfx.GraphicsError ok = gfx.graphics_ok();
+    print(gfx.graphics_failed(ok));
+    print(gfx.error_kind_name(ok.kind));
+    print(gfx.error_kind_name(gfx.ErrorKind.AdapterUnavailable));
+
+    let gfx.BackendInfo auto_info = gfx.backend_info(gfx.BackendKind.Auto);
+    let gfx.BackendInfo vk_info = gfx.backend_info(gfx.BackendKind.Vulkan);
+    print(auto_info.name);
+    print(vk_info.name);
+    print(vk_info.priority);
+    print(gfx.resolve_backend(gfx.BackendKind.Auto) == gfx.BackendKind.Vulkan);
+
+    let gfx.DeviceCapabilities caps = gfx.empty_capabilities();
+    print(caps.supports_compute);
+    print(caps.supports_swapchain);
+    return 0;
+}
