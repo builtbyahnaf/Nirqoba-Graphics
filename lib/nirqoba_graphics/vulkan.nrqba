@@ -1,0 +1,27 @@
+module vulkan;
+
+// nirqoba_graphics.vulkan - explicit Vulkan backend entry points.
+// This is the only public module allowed to expose backend-specific concepts;
+// it never leaks Vulkan handles into the shared public API. Probing functions
+// are side-effect free until a backend object is created.
+
+import nirqoba_graphics as gfx;
+
+public type GraphicsError = gfx.GraphicsError;
+public type ErrorKind = gfx.ErrorKind;
+public type BackendKind = gfx.BackendKind;
+public type BackendInfo = gfx.BackendInfo;
+public type AdapterInfo = gfx.AdapterInfo;
+public type DeviceCapabilities = gfx.DeviceCapabilities;
+
+public string function backend_name() {
+    return "vulkan";
+}
+
+public bool function is_compiled_in() {
+    return true;
+}
+
+public int32 function vulkan_module_version() {
+    return 1 as int32;
+}

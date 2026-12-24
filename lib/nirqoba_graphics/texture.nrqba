@@ -1,0 +1,12 @@
+module texture;
+
+// nirqoba_graphics.texture - images, image views, samplers, and pixel uploads.
+
+import nirqoba_graphics as gfx;
+
+public type GraphicsError = gfx.GraphicsError;
+public type ErrorKind = gfx.ErrorKind;
+
+public int32 function texture_module_version() {
+    return 1 as int32;
+}

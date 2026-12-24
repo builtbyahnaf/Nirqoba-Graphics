@@ -1,0 +1,51 @@
+# Public API Boundaries
+
+## Stable public entry points
+
+Consumers may import:
+
+- `nirqoba_graphics` (root package alias, conventionally `gfx`)
+- `nirqoba_graphics.core`
+- `nirqoba_graphics.render`
+- `nirqoba_graphics.buffer`
+- `nirqoba_graphics.texture`
+- `nirqoba_graphics.shader`
+- `nirqoba_graphics.mesh`
+- `nirqoba_graphics.material`
+- `nirqoba_graphics.compute`
+- `nirqoba_graphics.math`
+- `nirqoba_graphics.surface`
+- `nirqoba_graphics.vulkan` (explicit backend facade)
+
+Each module loads independently. There is no package-level `init()`: a module's
+top-level declarations are constants, types, or functions that run only when a
+program calls them.
+
+## Internal boundary
+
+`nirqoba_graphics.internal` and every file under
+`lib/nirqoba_graphics/internal/` are implementation details. They are visible to
+the compiler because Nirqoba resolves imports at module granularity, but they
+carry no compatibility promise, may change in any release, and must not be
+imported by applications. Backend-specific structs, handles, PFN types, and
+Vulkan constants live here or in `vulkan.nrqba` only.
+
+## What the public API must not expose
+
+- Vulkan `Vk*` handles, `VkResult` codes, PFN pointer types, or extension strings
+  outside `nirqoba_graphics.vulkan` and the capability/error snapshots explicitly
+  designed for diagnostics.
+- Platform window handles as a required part of device creation. Window creation
+  stays in `win32`; `Surface` accepts an opaque handle/description separately.
+- Implicit GPU work in constructors of unrelated objects. Constructing a
+  `Device` does not create a surface; constructing a `Surface` does not create a
+  swapchain; constructing a `CommandEncoder` does not submit work.
+
+## Compatibility rules
+
+- Within the `0.1.x` line, existing public names and signatures are preserved
+  where possible; breaking changes are documented in `CHANGELOG.md`.
+- Native backend result codes in `GraphicsError.code` are diagnostic only and
+  may vary by driver; branch on `ErrorKind`.
+- Capability fields are facts about the opened device, not promises that every
+  driver implements optional features. Check them before using optional paths.

@@ -1,0 +1,12 @@
+module material;
+
+// nirqoba_graphics.material - material descriptions and parameter binding.
+
+import nirqoba_graphics as gfx;
+
+public type GraphicsError = gfx.GraphicsError;
+public type ErrorKind = gfx.ErrorKind;
+
+public int32 function material_module_version() {
+    return 1 as int32;
+}

@@ -1,0 +1,28 @@
+module core;
+
+// nirqoba_graphics.core - backend-independent lifecycle and capability types.
+// Importing this module only binds compile-time names; it never loads a driver
+// or creates an adapter/device.
+
+import nirqoba_graphics as gfx;
+
+public type GraphicsError = gfx.GraphicsError;
+public type ErrorKind = gfx.ErrorKind;
+public type BackendKind = gfx.BackendKind;
+public type BackendInfo = gfx.BackendInfo;
+public type AdapterInfo = gfx.AdapterInfo;
+public type DeviceCapabilities = gfx.DeviceCapabilities;
+public type DeviceInfo = gfx.DeviceInfo;
+public type QueueKind = gfx.QueueKind;
+
+public GraphicsError function make_error(gfx.ErrorKind kind, int32 code) {
+    return gfx.graphics_error(kind, code);
+}
+
+public bool function failed(GraphicsError error) {
+    return gfx.graphics_failed(error);
+}
+
+public int32 function core_module_version() {
+    return 1 as int32;
+}

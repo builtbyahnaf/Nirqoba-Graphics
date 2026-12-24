@@ -1,0 +1,13 @@
+module buffer;
+
+// nirqoba_graphics.buffer - GPU buffer allocation, mapping, and transfers.
+// Buffer kinds: vertex, index, uniform, storage, and staging.
+
+import nirqoba_graphics as gfx;
+
+public type GraphicsError = gfx.GraphicsError;
+public type ErrorKind = gfx.ErrorKind;
+
+public int32 function buffer_module_version() {
+    return 1 as int32;
+}

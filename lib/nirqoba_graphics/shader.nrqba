@@ -1,0 +1,12 @@
+module shader;
+
+// nirqoba_graphics.shader - SPIR-V modules, pipeline layouts, and pipelines.
+
+import nirqoba_graphics as gfx;
+
+public type GraphicsError = gfx.GraphicsError;
+public type ErrorKind = gfx.ErrorKind;
+
+public int32 function shader_module_version() {
+    return 1 as int32;
+}

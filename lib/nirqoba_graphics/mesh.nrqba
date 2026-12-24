@@ -1,0 +1,12 @@
+module mesh;
+
+// nirqoba_graphics.mesh - vertex/index data and mesh upload helpers.
+
+import nirqoba_graphics as gfx;
+
+public type GraphicsError = gfx.GraphicsError;
+public type ErrorKind = gfx.ErrorKind;
+
+public int32 function mesh_module_version() {
+    return 1 as int32;
+}

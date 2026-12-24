@@ -1,0 +1,13 @@
+module math;
+
+// nirqoba_graphics.math - cameras, transforms, and projection helpers backed
+// by the stdlib math3d implementation.
+
+import nirqoba_graphics as gfx;
+
+public type GraphicsError = gfx.GraphicsError;
+public type ErrorKind = gfx.ErrorKind;
+
+public int32 function math_module_version() {
+    return 1 as int32;
+}

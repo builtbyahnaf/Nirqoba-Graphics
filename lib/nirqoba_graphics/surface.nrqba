@@ -1,0 +1,12 @@
+module surface;
+
+// nirqoba_graphics.surface - window surfaces, swapchains, and frame lifetime.
+
+import nirqoba_graphics as gfx;
+
+public type GraphicsError = gfx.GraphicsError;
+public type ErrorKind = gfx.ErrorKind;
+
+public int32 function surface_module_version() {
+    return 1 as int32;
+}

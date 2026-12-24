@@ -1,0 +1,12 @@
+module compute;
+
+// nirqoba_graphics.compute - compute pipelines, dispatch, and readback.
+
+import nirqoba_graphics as gfx;
+
+public type GraphicsError = gfx.GraphicsError;
+public type ErrorKind = gfx.ErrorKind;
+
+public int32 function compute_module_version() {
+    return 1 as int32;
+}
