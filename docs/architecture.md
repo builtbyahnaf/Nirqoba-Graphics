@@ -27,9 +27,11 @@ consumer module
 ### Public layer
 
 - `graphics.nrqba` owns the shared public types that do not depend on a
-  backend: error categories, backend kinds, adapter/device descriptions, and
-  capability flags. Backend lifecycle and resource classes are added to this
-  root API as their phases land.
+  backend: error categories, backend kinds, adapter/device descriptions,
+  capability flags, and the backend-independent handle classes (`Instance`,
+  `Adapter`, `Device`, `Queue`, `Surface`). Each handle stores its native state
+  behind a private owned pointer to an internal state struct; no Vulkan type
+  appears in a public signature.
 - Each public subsystem file is flat directly beside `graphics.nrqba`, so the
   compiler's package graph registers it as `nirqoba_graphics.<stem>` and only
   loads it when imported. A consumer may import the root package, a single
@@ -53,14 +55,31 @@ The internal layer has no module-level/static constructors that touch the GPU.
 Loading a module must never call `LoadLibrary`, enumerate adapters, create a
 window, or allocate GPU memory.
 
+`internal/vk_ext.nrqba` is a private ABI extension over the committed
+`lib/vulkan` package. It defines only the physical-device properties and
+memory-properties layouts, extension enumeration, feature-query structures, and
+the additional `vkGetInstanceProcAddr` entry points that the shared loader does
+not expose. Instance, device, queue, and surface dispatch still come from
+`vulkan.VulkanInstance` and `vulkan.VulkanDevice`; Win32 surface creation comes
+from `win32.vulkan`.
+
 ## Ownership and lifetimes
 
 - Public `Instance`, `Adapter`, `Device`, `Queue`, `Surface`, resource, and
   pipeline values are handles with explicit ownership. Passing one to another
   object does not transfer ownership unless an API says so.
+- `Adapter`, `Device`, `Queue`, and `Surface` copy a snapshot of the `Instance`
+  owner (native instance handle, dispatch tables, extension availability).
+  They are non-owning children of that instance: destroy dependents before
+  their parent. Automatic scope cleanup runs in reverse declaration order, so
+  declaring `instance`, then `adapter`, then `device` naturally tears down
+  `device`, `adapter`, `instance`.
 - `destroy()` releases the object once. Double destroy is a safe no-op. A
-  device must be idle before its dependents are released; high-level shutdown
-  helpers enforce that order.
+  device must be idle before its dependents are released; `Device.destroy()`
+  calls `wait_idle` before destroying the device, and high-level shutdown
+  helpers enforce the full order.
+- `Queue` is a non-owning view of a queue owned by its `Device`; its
+  `destroy()` only invalidates the handle.
 - GPU execution lifetime is separate from lexical CPU scope. Submitted command
   buffers may still reference buffers/images after a function returns, so
   resource release is deferred until verified completion (fences first, timeline
@@ -83,14 +102,29 @@ window, or allocate GPU memory.
 
 `BackendKind.Auto` resolves at instance creation time to the highest-priority
 compiled-in backend that can initialize. `BackendKind.Vulkan` forces Vulkan and
-fails with `BackendUnavailable` when its loader, instance extensions, or a
-usable adapter is missing. `BackendKind.Null` is a deterministic, allocation-free
-test backend.
+fails with `BackendUnavailable` when its loader, a required instance entry
+point, or an adapter is missing. Surface extensions (`VK_KHR_surface`,
+`VK_KHR_win32_surface`) are optional at instance creation: when absent, the
+instance is still usable for offscreen work and `create_surface` reports
+`ExtensionUnavailable`. `BackendKind.Null` is a deterministic, driver-free test
+backend: its instance is valid, has zero adapters, adapter requests fail with
+`AdapterUnavailable`, and surface creation reports `Unsupported`.
 
 Capability queries are snapshots. A `DeviceCapabilities` value reports API
 level, push-constant limit, 2D image limit, color attachment count, and feature
 switches discovered from the real adapter/device. Unsupported features report
-`false`/zero rather than being assumed.
+`false`/zero rather than being assumed. Device creation enables
+`VK_KHR_swapchain` only when the physical device reports it, and enables
+timeline semaphores only when the instance supports Vulkan 1.2 feature queries
+and the physical device reports the feature as supported.
+
+Adapter selection scans adapters in three passes: discrete GPU, integrated GPU,
+then any other adapter type, accepting only adapters with a graphics queue.
+An explicit index outside `[0, adapter_count)` fails with `InvalidArgument`; an
+adapter without a graphics queue fails with `Unsupported`. Queue family
+selection prefers a dedicated transfer-only family, otherwise a transfer-capable
+family, then the graphics family; compute uses a compute-capable family and
+falls back to the graphics family.
 
 ## Package distribution
 

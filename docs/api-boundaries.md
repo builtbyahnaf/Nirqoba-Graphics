@@ -36,7 +36,22 @@ Vulkan constants live here or in `vulkan.nrqba` only.
   outside `nirqoba_graphics.vulkan` and the capability/error snapshots explicitly
   designed for diagnostics.
 - Platform window handles as a required part of device creation. Window creation
-  stays in `win32`; `Surface` accepts an opaque handle/description separately.
+  stays in `win32`; `Instance.create_surface` accepts only an opaque `ptr void`
+  native handle, and `Surface` has no window or swapchain responsibilities.
+
+## Lifecycle handles
+
+`Instance`, `Adapter`, `Device`, `Queue`, and `Surface` are declared in the root
+package. Submodules alias these types for annotations; static entry points stay
+on the root classes (`gfx.Instance.create()`, `gfx.Instance.create_with(backend)`)
+and submodules add convenience wrappers (`ncore.create_instance()`,
+`nvk.create_instance()`). A `GraphicsError` returned by `last_error()` or
+`wait_idle()` uses stable `ErrorKind`; `code` is diagnostic.
+
+Parent-before-child destruction is an explicit contract. Each handle's `Drop`
+runs its own `destroy()`; dependents must therefore be declared after their
+parent so automatic cleanup runs child-first. `Queue` and `Surface` never own
+the device or instance that produced them.
 - Implicit GPU work in constructors of unrelated objects. Constructing a
   `Device` does not create a surface; constructing a `Surface` does not create a
   swapchain; constructing a `CommandEncoder` does not submit work.

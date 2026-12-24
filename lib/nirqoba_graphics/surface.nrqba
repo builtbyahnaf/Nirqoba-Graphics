@@ -6,6 +6,7 @@ import nirqoba_graphics as gfx;
 
 public type GraphicsError = gfx.GraphicsError;
 public type ErrorKind = gfx.ErrorKind;
+public type Surface = gfx.Surface;
 
 public int32 function surface_module_version() {
     return 1 as int32;

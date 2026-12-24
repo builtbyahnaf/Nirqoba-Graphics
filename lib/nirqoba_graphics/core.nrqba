@@ -14,6 +14,19 @@ public type AdapterInfo = gfx.AdapterInfo;
 public type DeviceCapabilities = gfx.DeviceCapabilities;
 public type DeviceInfo = gfx.DeviceInfo;
 public type QueueKind = gfx.QueueKind;
+public type Instance = gfx.Instance;
+public type Adapter = gfx.Adapter;
+public type Device = gfx.Device;
+public type Queue = gfx.Queue;
+public type Surface = gfx.Surface;
+
+public gfx.Instance function create_instance() {
+    return gfx.Instance.create();
+}
+
+public gfx.Instance function create_instance_with(gfx.BackendKind backend) {
+    return gfx.Instance.create_with(backend);
+}
 
 public GraphicsError function make_error(gfx.ErrorKind kind, int32 code) {
     return gfx.graphics_error(kind, code);

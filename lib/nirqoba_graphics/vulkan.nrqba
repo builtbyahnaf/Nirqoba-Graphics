@@ -13,6 +13,15 @@ public type BackendKind = gfx.BackendKind;
 public type BackendInfo = gfx.BackendInfo;
 public type AdapterInfo = gfx.AdapterInfo;
 public type DeviceCapabilities = gfx.DeviceCapabilities;
+public type Instance = gfx.Instance;
+public type Adapter = gfx.Adapter;
+public type Device = gfx.Device;
+public type Queue = gfx.Queue;
+public type Surface = gfx.Surface;
+
+public gfx.Instance function create_instance() {
+    return gfx.Instance.create_with(gfx.BackendKind.Vulkan);
+}
 
 public string function backend_name() {
     return "vulkan";
