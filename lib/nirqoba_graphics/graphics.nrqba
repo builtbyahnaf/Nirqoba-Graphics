@@ -1,0 +1,213 @@
+module nirqoba_graphics;
+
+// Nirqoba Graphics root package API.
+//
+// The root module owns the backend-independent public types. Submodules under
+// nirqoba_graphics.* expose focused entry points for one subsystem and import
+// this module for the shared types, so no submodule initializes a backend or
+// allocates GPU resources at import time.
+
+public const int32 GFX_VERSION_MAJOR = 0;
+public const int32 GFX_VERSION_MINOR = 1;
+public const int32 GFX_VERSION_PATCH = 0;
+public const string GFX_VERSION_STRING = "0.1.0";
+
+public string function version() {
+    return GFX_VERSION_STRING;
+}
+
+public int32 function version_major() {
+    return GFX_VERSION_MAJOR;
+}
+
+public int32 function version_minor() {
+    return GFX_VERSION_MINOR;
+}
+
+public int32 function version_patch() {
+    return GFX_VERSION_PATCH;
+}
+
+// ---------------------------------------------------------------------------
+// Backend and capability model
+// ---------------------------------------------------------------------------
+
+public enum BackendKind {
+    Auto,
+    Vulkan,
+    Null
+}
+
+public enum QueueKind {
+    Graphics,
+    Compute,
+    Transfer
+}
+
+// Structured initialization and runtime failure categories. The kind is stable
+// API; the numeric code carries the backend result (a VkResult for Vulkan) and
+// is zero for backend-independent failures.
+public enum ErrorKind {
+    None,
+    BackendUnavailable,
+    ExtensionUnavailable,
+    AdapterUnavailable,
+    DeviceCreationFailed,
+    OutOfMemory,
+    InvalidArgument,
+    InvalidState,
+    Unsupported,
+    Timeout,
+    DeviceLost,
+    ShaderLoadFailed,
+    PipelineCreationFailed,
+    SurfaceCreationFailed,
+    SwapchainOutOfDate,
+    ResourceBusy,
+    Unknown
+}
+
+public struct GraphicsError {
+    public ErrorKind kind;
+    public int32 code;
+}
+
+public GraphicsError function graphics_ok() {
+    return GraphicsError { kind: ErrorKind.None, code: 0 as int32 };
+}
+
+public GraphicsError function graphics_error(ErrorKind kind, int32 code) {
+    return GraphicsError { kind: kind, code: code };
+}
+
+public bool function graphics_failed(GraphicsError error) {
+    return error.kind != ErrorKind.None;
+}
+
+public string function error_kind_name(ErrorKind kind) {
+    switch (kind) {
+        case ErrorKind.None: { return "none"; }
+        case ErrorKind.BackendUnavailable: { return "backend-unavailable"; }
+        case ErrorKind.ExtensionUnavailable: { return "extension-unavailable"; }
+        case ErrorKind.AdapterUnavailable: { return "adapter-unavailable"; }
+        case ErrorKind.DeviceCreationFailed: { return "device-creation-failed"; }
+        case ErrorKind.OutOfMemory: { return "out-of-memory"; }
+        case ErrorKind.InvalidArgument: { return "invalid-argument"; }
+        case ErrorKind.InvalidState: { return "invalid-state"; }
+        case ErrorKind.Unsupported: { return "unsupported"; }
+        case ErrorKind.Timeout: { return "timeout"; }
+        case ErrorKind.DeviceLost: { return "device-lost"; }
+        case ErrorKind.ShaderLoadFailed: { return "shader-load-failed"; }
+        case ErrorKind.PipelineCreationFailed: { return "pipeline-creation-failed"; }
+        case ErrorKind.SurfaceCreationFailed: { return "surface-creation-failed"; }
+        case ErrorKind.SwapchainOutOfDate: { return "swapchain-out-of-date"; }
+        case ErrorKind.ResourceBusy: { return "resource-busy"; }
+        default: { return "unknown"; }
+    }
+}
+
+// Description of one compiled-in backend. Probing is explicit and side-effect
+// free; creating an Instance is what loads the driver.
+public struct BackendInfo {
+    public BackendKind kind;
+    public string name;
+    public bool compiled_in;
+    public int32 priority;
+}
+
+public DeviceCapabilities function empty_capabilities() {
+    return DeviceCapabilities {
+        api_major: 0 as int32,
+        api_minor: 0 as int32,
+        max_push_constant_size: 0 as int32,
+        max_image_dimension_2d: 0 as int32,
+        max_color_attachments: 0 as int32,
+        supports_compute: false,
+        supports_sampled_images: false,
+        supports_depth: false,
+        supports_swapchain: false,
+        supports_timeline_semaphores: false
+    };
+}
+
+public struct DeviceCapabilities {
+    public int32 api_major;
+    public int32 api_minor;
+    public int32 max_push_constant_size;
+    public int32 max_image_dimension_2d;
+    public int32 max_color_attachments;
+    public bool supports_compute;
+    public bool supports_sampled_images;
+    public bool supports_depth;
+    public bool supports_swapchain;
+    public bool supports_timeline_semaphores;
+}
+
+// A backend-independent snapshot of an adapter. DeviceInfo is the public
+// identity returned for an opened Device; AdapterInfo describes an enumerated
+// adapter before a device exists.
+public struct AdapterInfo {
+    public string name;
+    public uint32 vendor_id;
+    public uint32 device_id;
+    public int32 device_type;
+    public uint32 api_version;
+    public uint32 driver_version;
+    public uint32 memory_heap_count;
+    public uint64 memory_size;
+    public bool has_graphics;
+    public bool has_compute;
+    public bool has_transfer;
+}
+
+public struct DeviceInfo {
+    public string adapter_name;
+    public uint32 vendor_id;
+    public uint32 device_id;
+    public int32 device_type;
+    public int32 api_major;
+    public int32 api_minor;
+    public uint32 driver_version;
+    public DeviceCapabilities capabilities;
+}
+
+// ---------------------------------------------------------------------------
+// Naming conventions
+// ---------------------------------------------------------------------------
+// Types and enum variants use PascalCase. Functions, methods, fields, and local
+// bindings use snake_case. Handles own GPU state and release it through an
+// explicit destroy() or shutdown(); copies of a handle never own the same GPU
+// object. Resource-affecting functions return GraphicsError (or bool plus a
+// GraphicsError output for creation) and never throw across the C ABI.
+
+public BackendInfo function backend_info(BackendKind kind) {
+    if (kind == BackendKind.Vulkan) {
+        return BackendInfo {
+            kind: BackendKind.Vulkan,
+            name: "vulkan",
+            compiled_in: true,
+            priority: 100 as int32
+        };
+    }
+    if (kind == BackendKind.Null) {
+        return BackendInfo {
+            kind: BackendKind.Null,
+            name: "null",
+            compiled_in: true,
+            priority: 0 as int32
+        };
+    }
+    return BackendInfo {
+        kind: BackendKind.Auto,
+        name: "auto",
+        compiled_in: true,
+        priority: 200 as int32
+    };
+}
+
+public BackendKind function resolve_backend(BackendKind requested) {
+    if (requested == BackendKind.Auto) {
+        return BackendKind.Vulkan;
+    }
+    return requested;
+}

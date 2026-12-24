@@ -1,0 +1,14 @@
+module internal;
+
+// nirqoba_graphics.internal - implementation layer.
+//
+// Nothing in this module is part of the supported public API. It is public only
+// so sibling modules in the package can call it; consumers must import
+// nirqoba_graphics or its documented public submodules instead.
+//
+// The implementation layer owns all native backend objects. No static or
+// module-level initialization creates a driver, adapter, device, or resource.
+
+public int32 function internal_module_version() {
+    return 1 as int32;
+}

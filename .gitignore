@@ -1,0 +1,15 @@
+# Local development junctions to the Nirqoba SDK libraries (created by
+# scripts/setup-dev-deps.ps1). Installed SDKs provide real sibling directories.
+/lib/vulkan
+/lib/win32
+/lib/std
+
+# Build outputs, compiled shaders, and local validation artifacts
+/build/
+/artifacts/
+**/*.exe
+**/*.obj
+**/*.pdb
+**/*.ilk
+**/*.spv
+__pycache__/

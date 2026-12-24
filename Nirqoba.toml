@@ -1,0 +1,17 @@
+[package]
+name = "nirqoba_graphics"
+version = "0.1.0"
+authors = ["Muhammad Tahmid Ahnaf"]
+description = "Modular, Vulkan-first graphics library for Nirqoba"
+
+[lib]
+name = "nirqoba_graphics"
+path = "lib/nirqoba_graphics/graphics.nrqba"
+
+[dependencies]
+vulkan = { path = "lib/vulkan" }
+win32 = { path = "lib/win32" }
+image = { path = "lib/std/image" }
+
+[build]
+link_libs = ["vulkan-1", "user32", "kernel32", "gdi32", "winmm", "nirqoba_image"]
