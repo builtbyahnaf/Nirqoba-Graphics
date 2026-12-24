@@ -1,0 +1,820 @@
+import nirqoba_graphics as gfx;
+import nirqoba_graphics.render as ngr;
+import math3d;
+
+// Phase 6 integration test: a CPU render-graph plan for a three-pass frame
+// (scene with depth, 2D overlay, composite sampling the scene target) is
+// compiled, then executed on real Vulkan hardware in the compiled order. One
+// indexed mesh is reused by the scene and overlay pipelines, the scene
+// material and its pipeline are reused across frames with a parameter update
+// between submissions, and every pass is verified by color readback.
+
+bool function pixel_is(
+    borrow ptr uint8 data,
+    int index,
+    uint8 r,
+    uint8 g,
+    uint8 b,
+    uint8 a
+) {
+    let int o = index * 4;
+    if (data[o] != r) { return false; }
+    if (data[o + 1] != g) { return false; }
+    if (data[o + 2] != b) { return false; }
+    if (data[o + 3] != a) { return false; }
+    return true;
+}
+
+bool function byte_close(uint8 a, uint8 b, int tolerance) {
+    let int diff = (a as int) - (b as int);
+    if (diff < 0) {
+        return (0 - diff) <= tolerance;
+    }
+    return diff <= tolerance;
+}
+
+bool function pixel_close(
+    borrow ptr uint8 data,
+    int index,
+    uint8 r,
+    uint8 g,
+    uint8 b,
+    uint8 a,
+    int tolerance
+) {
+    let int o = index * 4;
+    if (!byte_close(data[o], r, tolerance)) { return false; }
+    if (!byte_close(data[o + 1], g, tolerance)) { return false; }
+    if (!byte_close(data[o + 2], b, tolerance)) { return false; }
+    if (!byte_close(data[o + 3], a, tolerance)) { return false; }
+    return true;
+}
+
+bool function all_pixels_are(
+    borrow ptr uint8 data,
+    int count,
+    uint8 r,
+    uint8 g,
+    uint8 b,
+    uint8 a
+) {
+    var int i = 0;
+    while (i < count) {
+        if (!pixel_is(data, i, r, g, b, a)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+bool function all_pixels_close(
+    borrow ptr uint8 data,
+    int count,
+    uint8 r,
+    uint8 g,
+    uint8 b,
+    uint8 a,
+    int tolerance
+) {
+    var int i = 0;
+    while (i < count) {
+        if (!pixel_close(data, i, r, g, b, a, tolerance)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+// The overlay pass draws the unit quad over the top-left clip quadrant
+// (x in [-1, 0], y in [0, 1]), which is the top-left quarter of the target.
+// Inside that quarter every pixel has the tinted color; the rest keeps the
+// black clear color.
+bool function overlay_quadrant_ok(
+    borrow ptr uint8 data,
+    int size,
+    uint8 r,
+    uint8 g,
+    uint8 b,
+    uint8 a,
+    int tolerance
+) {
+    let int half = size / 2;
+    var int row = 0;
+    while (row < size) {
+        var int col = 0;
+        while (col < size) {
+            let int index = row * size + col;
+            if (row < half && col < half) {
+                if (!pixel_close(data, index, r, g, b, a, tolerance)) {
+                    return false;
+                }
+            } else {
+                if (!pixel_is(
+                    data, index,
+                    0 as uint8, 0 as uint8, 0 as uint8, 255 as uint8
+                )) {
+                    return false;
+                }
+            }
+            col = col + 1;
+        }
+        row = row + 1;
+    }
+    return true;
+}
+
+bool function trans_is(
+    gfx.GraphTransition t,
+    int32 resource,
+    int32 pass,
+    gfx.GraphImageLayout from,
+    gfx.GraphImageLayout to
+) {
+    return t.resource == resource && t.pass == pass &&
+        t.from == from && t.to == to;
+}
+
+// Live handles and bytes are unchanged; the cumulative counters may have
+// grown and are compared separately.
+bool function same_live(gfx.ResourceStats a, gfx.ResourceStats b) {
+    return a.live_buffers == b.live_buffers &&
+        a.live_images == b.live_images &&
+        a.live_image_views == b.live_image_views &&
+        a.live_samplers == b.live_samplers &&
+        a.allocated_bytes == b.allocated_bytes &&
+        a.deferred_bytes == b.deferred_bytes;
+}
+
+bool function failed_with(gfx.GraphicsError error, gfx.ErrorKind kind) {
+    return gfx.graphics_failed(error) && error.kind == kind;
+}
+
+int function check(bool condition, int failures) {
+    print(condition);
+    if (!condition) { return failures + 1; }
+    return failures;
+}
+
+// Writes four vertices of eight floats each (position xyz, uv, normal xyz)
+// covering the world-space unit square [0, 1] x [0, 1] at z = 0 with normal
+// (0, 0, nz), wound for the index list [0, 1, 2, 0, 2, 3].
+void function fill_quad(borrow mut ptr float d, float nz) {
+    let float zero = 0.0 as float;
+    let float one = 1.0 as float;
+    d[0] = zero; d[1] = zero; d[2] = zero;
+    d[3] = zero; d[4] = zero;
+    d[5] = zero; d[6] = zero; d[7] = nz;
+    d[8] = one; d[9] = zero; d[10] = zero;
+    d[11] = one; d[12] = zero;
+    d[13] = zero; d[14] = zero; d[15] = nz;
+    d[16] = one; d[17] = one; d[18] = zero;
+    d[19] = one; d[20] = one;
+    d[21] = zero; d[22] = zero; d[23] = nz;
+    d[24] = zero; d[25] = one; d[26] = zero;
+    d[27] = zero; d[28] = one;
+    d[29] = zero; d[30] = zero; d[31] = nz;
+}
+
+// Pass "scene": a depth-tested target pass drawing the mesh with the scene
+// material through draw_scene_mesh(), submitted and waited on, then read back.
+gfx.GraphicsError function render_scene_pass(
+    borrow ptr gfx.Device device,
+    borrow mut ptr gfx.RenderTarget target,
+    borrow ptr gfx.Pipeline pipeline,
+    borrow ptr gfx.Mesh mesh,
+    borrow ptr gfx.Material material,
+    gfx.Camera camera,
+    math3d.Mat4 model,
+    borrow mut ptr uint8 dst,
+    uint64 dst_bytes
+) {
+    var gfx.CommandEncoder enc = device.create_command_encoder();
+    var gfx.RenderPassDesc rp = gfx.default_render_pass_desc();
+    rp.clear_r = 0.1 as float;
+    rp.clear_g = 0.2 as float;
+    rp.clear_b = 0.3 as float;
+    rp.clear_a = 1.0 as float;
+    rp.clear_depth_value = 1.0 as float;
+    var gfx.GraphicsError err = enc.begin_render_target_pass(target, rp);
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = gfx.draw_scene_mesh(&enc, pipeline, mesh, material, camera, model);
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = enc.end_render_pass();
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = enc.end();
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = enc.submit_and_wait();
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    enc.destroy();
+    return target.read_color(dst, dst_bytes);
+}
+
+// Pass "overlay": a color-only target pass drawing the same mesh with the
+// sprite pipeline, a 2D clip-space transform, and a tint, then read back.
+gfx.GraphicsError function render_overlay_pass(
+    borrow ptr gfx.Device device,
+    borrow mut ptr gfx.RenderTarget target,
+    borrow ptr gfx.Pipeline pipeline,
+    borrow ptr gfx.Mesh mesh,
+    borrow ptr gfx.Material material,
+    float x,
+    float y,
+    float width,
+    float height,
+    math3d.Vec4 tint,
+    borrow mut ptr uint8 dst,
+    uint64 dst_bytes
+) {
+    var gfx.CommandEncoder enc = device.create_command_encoder();
+    var gfx.RenderPassDesc rp = gfx.default_render_pass_desc();
+    rp.use_depth = false;
+    rp.clear_r = 0.0 as float;
+    rp.clear_g = 0.0 as float;
+    rp.clear_b = 0.0 as float;
+    rp.clear_a = 1.0 as float;
+    var gfx.GraphicsError err = enc.begin_render_target_pass(target, rp);
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = material.bind(&enc);
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = enc.bind_pipeline(pipeline);
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    var ptr float pc = memory.allocate<float>(80);
+    if (pc == nullptr) {
+        enc.destroy();
+        return gfx.graphics_error(gfx.ErrorKind.OutOfMemory, 0 as int32);
+    }
+    gfx.sprite_write_push_constants(
+        gfx.quad_2d_matrix(x, y, width, height), tint, pc
+    );
+    var ptr uint8 pc_bytes = pc as ptr uint8;
+    err = enc.push_constants(0 as uint32, 80 as uint32, pc_bytes);
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = mesh.draw(&enc);
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = enc.end_render_pass();
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = enc.end();
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = enc.submit_and_wait();
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    enc.destroy();
+    return target.read_color(dst, dst_bytes);
+}
+
+// Pass "composite": a color-only target pass drawing a full-screen textured
+// triangle whose single sampled image is bound through a caller bind group,
+// then read back.
+gfx.GraphicsError function render_composite_pass(
+    borrow ptr gfx.Device device,
+    borrow mut ptr gfx.RenderTarget target,
+    borrow ptr gfx.BindGroup group,
+    borrow ptr gfx.Pipeline pipeline,
+    borrow mut ptr uint8 dst,
+    uint64 dst_bytes
+) {
+    var gfx.CommandEncoder enc = device.create_command_encoder();
+    var gfx.RenderPassDesc rp = gfx.default_render_pass_desc();
+    rp.use_depth = false;
+    rp.clear_r = 0.0 as float;
+    rp.clear_g = 0.0 as float;
+    rp.clear_b = 0.0 as float;
+    rp.clear_a = 1.0 as float;
+    var gfx.GraphicsError err = enc.begin_render_target_pass(target, rp);
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = enc.bind_group(0 as uint32, group);
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = enc.bind_pipeline(pipeline);
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = enc.draw(3 as uint32, 1 as uint32, 0 as uint32, 0 as uint32);
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = enc.end_render_pass();
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = enc.end();
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = enc.submit_and_wait();
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    enc.destroy();
+    return target.read_color(dst, dst_bytes);
+}
+
+int function main() {
+    var int failures = 0;
+
+    var gfx.Instance instance = gfx.Instance.create();
+    var gfx.Adapter adapter = instance.request_adapter();
+    var gfx.Device device = adapter.request_device();
+    if (!device.is_valid()) {
+        print("device-invalid");
+        return 1;
+    }
+
+    let int target_size = 32;
+    let int target_pixels = 1024;
+    let uint64 target_bytes = 4096 as uint64;
+    let int tex_size = 16;
+    let uint8 albedo_r = 100 as uint8;
+    let uint8 albedo_g = 150 as uint8;
+    let uint8 albedo_b = 200 as uint8;
+    let uint8 full_a = 255 as uint8;
+    let uint8 zero_u8 = 0 as uint8;
+    let gfx.ImageFormat rgba = gfx.ImageFormat.Rgba8Unorm;
+    let gfx.GraphImageLayout undef = gfx.GraphImageLayout.Undefined;
+    let gfx.GraphImageLayout color_layout = gfx.GraphImageLayout.ColorAttachment;
+    let gfx.GraphImageLayout depth_layout = gfx.GraphImageLayout.DepthAttachment;
+    let gfx.GraphImageLayout shader_read = gfx.GraphImageLayout.ShaderRead;
+
+    let gfx.ResourceStats base = device.resource_stats();
+
+    // -----------------------------------------------------------------
+    // A. Compiled plan: three passes sharing one external texture input
+    // -----------------------------------------------------------------
+    // Resources: 0 scene color (with depth 1), 2 overlay color, 3 external
+    // 16x16 texture input, 4 composite color.
+    var gfx.RenderGraph plan = ngr.create_render_graph();
+    let int32 r_scene = plan.add_color_resource(
+        target_size as int32, target_size as int32, rgba
+    );
+    let int32 r_depth = plan.add_depth_resource(
+        target_size as int32, target_size as int32
+    );
+    let int32 r_overlay = plan.add_color_resource(
+        target_size as int32, target_size as int32, rgba
+    );
+    let int32 r_source = plan.add_resource(
+        ngr.graph_resource_desc(
+            gfx.GraphResourceKind.Texture,
+            tex_size as int32, tex_size as int32, rgba
+        )
+    );
+    let int32 r_comp = plan.add_color_resource(
+        target_size as int32, target_size as int32, rgba
+    );
+    failures = check(
+        r_scene == (0 as int32) && r_depth == (1 as int32) &&
+        r_overlay == (2 as int32) && r_source == (3 as int32) &&
+        r_comp == (4 as int32), failures
+    );
+
+    // Pass 0 "scene": color r_scene + depth r_depth, reads the texture input.
+    var gfx.GraphPassDesc d_scene = ngr.graph_pass_desc();
+    ngr.graph_pass_desc_set_color(&d_scene, r_scene);
+    gfx.graph_pass_desc_set_depth(&d_scene, r_depth);
+    ngr.graph_pass_desc_add_read(&d_scene, r_source);
+    let int32 g_scene = plan.add_pass(d_scene);
+
+    // Pass 1 "overlay": color r_overlay, reads the texture input, explicitly
+    // after the scene pass.
+    var gfx.GraphPassDesc d_overlay = ngr.graph_pass_desc();
+    ngr.graph_pass_desc_set_color(&d_overlay, r_overlay);
+    ngr.graph_pass_desc_add_read(&d_overlay, r_source);
+    gfx.graph_pass_desc_add_dependency(&d_overlay, g_scene);
+    let int32 g_overlay = plan.add_pass(d_overlay);
+
+    // Pass 2 "composite": color r_comp, reads the scene color written by the
+    // scene pass.
+    var gfx.GraphPassDesc d_comp = ngr.graph_pass_desc();
+    ngr.graph_pass_desc_set_color(&d_comp, r_comp);
+    ngr.graph_pass_desc_add_read(&d_comp, r_scene);
+    let int32 g_comp = plan.add_pass(d_comp);
+
+    failures = check(
+        g_scene == (0 as int32) && g_overlay == (1 as int32) &&
+        g_comp == (2 as int32), failures
+    );
+    failures = check(plan.resource_count() == (5 as int32), failures);
+    failures = check(plan.pass_count() == (3 as int32), failures);
+    failures = check(!plan.is_compiled(), failures);
+
+    failures = check(!gfx.graphics_failed(plan.compile()), failures);
+    failures = check(plan.is_compiled(), failures);
+    failures = check(plan.last_error().kind == gfx.ErrorKind.None, failures);
+
+    // Execution order is the pass declaration order: 0, 1, 2.
+    failures = check(
+        plan.execution_order(0 as int32) == g_scene &&
+        plan.execution_order(1 as int32) == g_overlay &&
+        plan.execution_order(2 as int32) == g_comp, failures
+    );
+    failures = check(plan.execution_order(3 as int32) == ((0 - 1) as int32), failures);
+
+    // The scene pass has no dependencies; the overlay pass depends on the
+    // scene pass explicitly; the composite pass depends on the scene pass
+    // through the read-after-write edge on the scene color.
+    failures = check(plan.pass_dependency_count(g_scene) == (0 as int32), failures);
+    failures = check(
+        plan.pass_dependency_count(g_overlay) == (1 as int32) &&
+        plan.pass_dependency(g_overlay, 0 as int32) == g_scene, failures
+    );
+    failures = check(
+        plan.pass_dependency_count(g_comp) == (1 as int32) &&
+        plan.pass_dependency(g_comp, 0 as int32) == g_scene, failures
+    );
+
+    // Five transitions: scene color and depth become attachments in pass 0,
+    // the overlay color becomes an attachment in pass 1, and the scene color
+    // moves from attachment to shader-read for pass 2, whose color becomes an
+    // attachment. Texture inputs are already shader-readable and need none.
+    failures = check(plan.transition_count() == (5 as int32), failures);
+    if (plan.transition_count() == (5 as int32)) {
+        failures = check(
+            trans_is(plan.transition(0 as int32), r_scene, g_scene, undef, color_layout),
+            failures
+        );
+        failures = check(
+            trans_is(plan.transition(1 as int32), r_depth, g_scene, undef, depth_layout),
+            failures
+        );
+        failures = check(
+            trans_is(plan.transition(2 as int32), r_overlay, g_overlay, undef, color_layout),
+            failures
+        );
+        failures = check(
+            trans_is(plan.transition(3 as int32), r_scene, g_comp, color_layout, shader_read),
+            failures
+        );
+        failures = check(
+            trans_is(plan.transition(4 as int32), r_comp, g_comp, undef, color_layout),
+            failures
+        );
+    }
+    failures = check(plan.last_error().kind == gfx.ErrorKind.None, failures);
+
+    // -----------------------------------------------------------------
+    // B. Resources for the planned passes
+    // -----------------------------------------------------------------
+    let gfx.SamplerDesc nearest = gfx.sampler_desc(
+        gfx.Filter.Nearest, gfx.Filter.Nearest,
+        gfx.AddressMode.ClampToEdge, gfx.AddressMode.ClampToEdge,
+        gfx.AddressMode.ClampToEdge,
+        false, 1.0 as float
+    );
+    var gfx.RenderTarget target_a = device.create_render_target_with_sampler(
+        gfx.render_target_desc(target_size as int32, target_size as int32, rgba, true),
+        nearest
+    );
+    var gfx.RenderTarget target_b = device.create_render_target_with_sampler(
+        gfx.render_target_desc(target_size as int32, target_size as int32, rgba, false),
+        nearest
+    );
+    var gfx.RenderTarget target_c = device.create_render_target_with_sampler(
+        gfx.render_target_desc(target_size as int32, target_size as int32, rgba, false),
+        nearest
+    );
+    failures = check(
+        target_a.is_valid() && target_b.is_valid() && target_c.is_valid(), failures
+    );
+    failures = check(
+        target_a.has_depth() && !target_b.has_depth() && !target_c.has_depth(), failures
+    );
+    failures = check(target_a.color_format() == rgba, failures);
+
+    var gfx.Shader vs_mesh = device.create_shader("tests/shaders/mesh.vert.spv");
+    var gfx.Shader fs_material = device.create_shader("tests/shaders/material.frag.spv");
+    var gfx.Shader vs_sprite = device.create_shader("tests/shaders/sprite.vert.spv");
+    var gfx.Shader fs_sprite = device.create_shader("tests/shaders/sprite.frag.spv");
+    var gfx.Shader vs_screen = device.create_shader("tests/shaders/fullscreen_uv.vert.spv");
+    var gfx.Shader fs_sample = device.create_shader("tests/shaders/texture.frag.spv");
+    failures = check(
+        vs_mesh.is_valid() && fs_material.is_valid() &&
+        vs_sprite.is_valid() && fs_sprite.is_valid() &&
+        vs_screen.is_valid() && fs_sample.is_valid(), failures
+    );
+
+    // Shared geometry: one indexed unit quad (position, uv, normal; stride 32)
+    // used by both the scene and overlay pipelines.
+    var ptr float quad_front = memory.allocate<float>(128);
+    if (quad_front == nullptr) { print("out-of-memory"); return 1; }
+    fill_quad(quad_front, 1.0 as float);
+    var ptr uint16 idx16 = memory.allocate<uint16>(12);
+    if (idx16 == nullptr) { print("out-of-memory"); return 1; }
+    idx16[0] = 0 as uint16; idx16[1] = 1 as uint16; idx16[2] = 2 as uint16;
+    idx16[3] = 0 as uint16; idx16[4] = 2 as uint16; idx16[5] = 3 as uint16;
+    var ptr uint8 quad_bytes = quad_front as ptr uint8;
+    var ptr uint8 idx_bytes = idx16 as ptr uint8;
+    var gfx.Mesh shared_mesh = gfx.Mesh.create_indexed(
+        &device, quad_bytes, 4 as uint32, 32 as uint32, idx_bytes, 6 as uint32,
+        gfx.IndexType.Uint16, gfx.PrimitiveTopology.TriangleList
+    );
+    failures = check(shared_mesh.is_valid(), failures);
+    failures = check(shared_mesh.is_indexed(), failures);
+    failures = check(shared_mesh.vertex_stride() == (32 as uint32), failures);
+
+    // Shared texture input: a solid 16x16 albedo image that both materials
+    // copy at creation.
+    var ptr uint8 tex_px = memory.allocate<uint8>(1024);
+    if (tex_px == nullptr) { print("out-of-memory"); return 1; }
+    var int ti = 0;
+    while (ti < 256) {
+        tex_px[ti * 4 + 0] = albedo_r;
+        tex_px[ti * 4 + 1] = albedo_g;
+        tex_px[ti * 4 + 2] = albedo_b;
+        tex_px[ti * 4 + 3] = full_a;
+        ti = ti + 1;
+    }
+    let gfx.MaterialParams mp_white = gfx.default_material_params();
+    var gfx.Material mat_scene = gfx.Material.create_textured(
+        &device, mp_white, tex_px, 1024 as uint64,
+        tex_size as int32, tex_size as int32, nearest
+    );
+    var gfx.Material mat_overlay = gfx.Material.create_textured(
+        &device, mp_white, tex_px, 1024 as uint64,
+        tex_size as int32, tex_size as int32, nearest
+    );
+    failures = check(mat_scene.is_valid() && mat_overlay.is_valid(), failures);
+
+    // Scene pipeline: position/uv/normal layout, depth test and write.
+    var gfx.PipelineDesc scene_desc = gfx.default_pipeline_desc();
+    gfx.pipeline_desc_apply_vertex_layout(
+        &scene_desc, gfx.vertex_layout_position_uv_normal()
+    );
+    scene_desc.depth_test = true;
+    scene_desc.depth_write = true;
+    scene_desc.color_format = rgba;
+    var gfx.Pipeline p_scene = mat_scene.create_pipeline(
+        &device, &vs_mesh, &fs_material, scene_desc
+    );
+    failures = check(p_scene.is_valid(), failures);
+    failures = check(p_scene.last_error().kind == gfx.ErrorKind.None, failures);
+
+    // Overlay pipeline: the same 32-byte vertex stride with position and uv
+    // only, so the shared mesh binds to it without reformatting.
+    var gfx.VertexLayoutDesc sprite_layout = gfx.default_vertex_layout_desc();
+    sprite_layout.stride = 32 as uint32;
+    gfx.vertex_layout_add_attribute(
+        &sprite_layout, 0 as uint32, gfx.VertexFormat.Float32x3, 0 as uint32
+    );
+    gfx.vertex_layout_add_attribute(
+        &sprite_layout, 1 as uint32, gfx.VertexFormat.Float32x2, 12 as uint32
+    );
+    failures = check(gfx.vertex_layout_is_valid(sprite_layout), failures);
+    var gfx.PipelineDesc sprite_desc = gfx.default_pipeline_desc();
+    gfx.pipeline_desc_apply_vertex_layout(&sprite_desc, sprite_layout);
+    sprite_desc.color_format = rgba;
+    var gfx.Pipeline p_overlay = mat_overlay.create_pipeline(
+        &device, &vs_sprite, &fs_sprite, sprite_desc
+    );
+    failures = check(p_overlay.is_valid(), failures);
+    failures = check(p_overlay.last_error().kind == gfx.ErrorKind.None, failures);
+
+    // Composite pipeline: an independent single-sampler layout and a
+    // full-screen textured triangle.
+    var gfx.BindGroupLayoutDesc bgl_desc = gfx.empty_bind_group_layout_desc();
+    gfx.bind_group_layout_add_binding(
+        &bgl_desc, 0 as uint32, gfx.DescriptorKind.CombinedImageSampler,
+        gfx.ShaderStage.Fragment
+    );
+    var gfx.BindGroupLayout bgl_sample = device.create_bind_group_layout(bgl_desc);
+    var gfx.PipelineLayout pl_sample = device.create_pipeline_layout_1(
+        &bgl_sample, 0 as uint32
+    );
+    var gfx.Pipeline p_comp = device.create_graphics_pipeline(
+        &pl_sample, &vs_screen, &fs_sample, gfx.default_pipeline_desc()
+    );
+    var gfx.BindGroup comp_group = device.create_bind_group(
+        &pl_sample, 0 as uint32
+    );
+    failures = check(
+        bgl_sample.is_valid() && pl_sample.is_valid() &&
+        p_comp.is_valid() && comp_group.is_valid(), failures
+    );
+
+    var ptr uint8 dst_a = memory.allocate<uint8>(target_bytes as int);
+    var ptr uint8 dst_b = memory.allocate<uint8>(target_bytes as int);
+    var ptr uint8 dst_c = memory.allocate<uint8>(target_bytes as int);
+    if (dst_a == nullptr || dst_b == nullptr || dst_c == nullptr) {
+        print("out-of-memory");
+        return 1;
+    }
+
+    let gfx.Camera cam = gfx.camera_orthographic_look_at(
+        math3d.vec3_new(0.5 as float, 0.5 as float, 1.0 as float),
+        math3d.vec3_new(0.5 as float, 0.5 as float, 0.0 as float),
+        math3d.vec3_new(0.0 as float, 1.0 as float, 0.0 as float),
+        1.0 as float, 1.0 as float, 0.1 as float, 10.0 as float
+    );
+    let math3d.Mat4 ident = math3d.mat4_identity();
+    let math3d.Vec4 tint = math3d.Vec4 {
+        x: 0.5 as float, y: 1.0 as float, z: 0.5 as float, w: 1.0 as float
+    };
+
+    // -----------------------------------------------------------------
+    // C. First frame: execute the compiled order on the GPU
+    // -----------------------------------------------------------------
+    // Expected outputs: the scene quad (albedo x white base color x full
+    // Lambert shade) fills target A; the overlay quad (albedo x tint) fills
+    // the top-left quarter of target B; the composite copies target A into
+    // target C through the sampled-color bind group.
+    var int oi = 0;
+    while (oi < (plan.pass_count() as int)) {
+        let int32 pass = plan.execution_order(oi as int32);
+        if (pass == g_scene) {
+            failures = check(
+                !gfx.graphics_failed(
+                    render_scene_pass(
+                        &device, &target_a, &p_scene, &shared_mesh, &mat_scene,
+                        cam, ident, dst_a, target_bytes
+                    )
+                ), failures
+            );
+            failures = check(
+                all_pixels_are(
+                    dst_a, target_pixels, albedo_r, albedo_g, albedo_b, full_a
+                ), failures
+            );
+            failures = check(target_a.last_error().kind == gfx.ErrorKind.None, failures);
+        } else if (pass == g_overlay) {
+            failures = check(
+                !gfx.graphics_failed(
+                    render_overlay_pass(
+                        &device, &target_b, &p_overlay, &shared_mesh, &mat_overlay,
+                        (0 - 1) as float, (0 - 1) as float, 1.0 as float, 1.0 as float,
+                        tint, dst_b, target_bytes
+                    )
+                ), failures
+            );
+            failures = check(
+                overlay_quadrant_ok(
+                    dst_b, target_size, 50 as uint8, 150 as uint8, 100 as uint8,
+                    full_a, 1
+                ), failures
+            );
+            failures = check(target_b.last_error().kind == gfx.ErrorKind.None, failures);
+        } else if (pass == g_comp) {
+            // read_color() above left target A shader-readable.
+            failures = check(
+                !gfx.graphics_failed(target_a.bind_color_texture(&comp_group, 0 as uint32)),
+                failures
+            );
+            failures = check(
+                !gfx.graphics_failed(
+                    render_composite_pass(
+                        &device, &target_c, &comp_group, &p_comp, dst_c, target_bytes
+                    )
+                ), failures
+            );
+            failures = check(
+                all_pixels_are(
+                    dst_c, target_pixels, albedo_r, albedo_g, albedo_b, full_a
+                ), failures
+            );
+            failures = check(target_c.last_error().kind == gfx.ErrorKind.None, failures);
+        } else {
+            failures = check(false, failures);
+        }
+        oi = oi + 1;
+    }
+
+    // -----------------------------------------------------------------
+    // D. Mid-sequence material update with the same pipeline and mesh
+    // -----------------------------------------------------------------
+    // Update the scene material's base color to blue between submissions. The
+    // earlier target B overlay and the previous composite in target C stay
+    // untouched until they are rendered again.
+    var gfx.MaterialParams mp_blue = gfx.default_material_params();
+    mp_blue.base_color = math3d.Vec4 {
+        x: 0.0 as float, y: 0.0 as float, z: 1.0 as float, w: 1.0 as float
+    };
+    failures = check(
+        !gfx.graphics_failed(mat_scene.set_params(mp_blue)), failures
+    );
+    failures = check(mat_scene.last_error().kind == gfx.ErrorKind.None, failures);
+    failures = check(
+        mat_scene.params().base_color.z == (1.0 as float) &&
+        mat_scene.params().base_color.x == (0.0 as float), failures
+    );
+    // The other material is unaffected by the update.
+    failures = check(
+        mat_overlay.params().base_color.x == (1.0 as float) &&
+        mat_overlay.params().base_color.z == (1.0 as float), failures
+    );
+
+    // Second scene pass into target A with the same pipeline and mesh: the
+    // albedo (100, 150, 200) is multiplied by the blue base color, so red and
+    // green become zero and the blue channel keeps the albedo's 200.
+    var gfx.GraphicsError e_scene2 = render_scene_pass(
+        &device, &target_a, &p_scene, &shared_mesh, &mat_scene,
+        cam, ident, dst_a, target_bytes
+    );
+    failures = check(!gfx.graphics_failed(e_scene2), failures);
+    failures = check(
+        all_pixels_are(dst_a, target_pixels, zero_u8, zero_u8, albedo_b, full_a),
+        failures
+    );
+    failures = check(target_a.last_error().kind == gfx.ErrorKind.None, failures);
+
+    // Composite again into target C reusing the bound group and pipeline; the
+    // fresh scene color now reads back blue.
+    failures = check(
+        !gfx.graphics_failed(target_a.bind_color_texture(&comp_group, 0 as uint32)),
+        failures
+    );
+    var gfx.GraphicsError e_comp2 = render_composite_pass(
+        &device, &target_c, &comp_group, &p_comp, dst_c, target_bytes
+    );
+    failures = check(!gfx.graphics_failed(e_comp2), failures);
+    failures = check(
+        all_pixels_are(dst_c, target_pixels, zero_u8, zero_u8, albedo_b, full_a),
+        failures
+    );
+
+    // Target B was not rendered again and still holds the overlay from the
+    // first execution of the plan.
+    var gfx.GraphicsError e_rb = target_b.read_color(dst_b, target_bytes);
+    failures = check(!gfx.graphics_failed(e_rb), failures);
+    failures = check(
+        overlay_quadrant_ok(
+            dst_b, target_size, 50 as uint8, 150 as uint8, 100 as uint8, full_a, 1
+        ), failures
+    );
+
+    // A third scene render restores the white material with the same pipeline
+    // and mesh, proving the pipeline is not tied to one parameter set.
+    failures = check(!gfx.graphics_failed(mat_scene.set_params(mp_white)), failures);
+    failures = check(
+        !gfx.graphics_failed(
+            render_scene_pass(
+                &device, &target_a, &p_scene, &shared_mesh, &mat_scene,
+                cam, ident, dst_a, target_bytes
+            )
+        ), failures
+    );
+    failures = check(
+        all_pixels_close(
+            dst_a, target_pixels, albedo_r, albedo_g, albedo_b, full_a, 1
+        ), failures
+    );
+
+    // -----------------------------------------------------------------
+    // E. Live resource accounting and teardown
+    // -----------------------------------------------------------------
+    // Live handles: 4 buffers (mesh vertex + index, two material uniform
+    // buffers), 6 images and views (3 target colors, 1 target depth, 2
+    // material albedos), and 5 samplers (3 targets, 2 materials).
+    let gfx.ResourceStats before_teardown = device.resource_stats();
+    failures = check(before_teardown.live_buffers == (4 as int64), failures);
+    failures = check(before_teardown.live_images == (6 as int64), failures);
+    failures = check(before_teardown.live_image_views == (6 as int64), failures);
+    failures = check(before_teardown.live_samplers == (5 as int64), failures);
+
+    p_scene.destroy();
+    p_overlay.destroy();
+    p_comp.destroy();
+    failures = check(
+        !p_scene.is_valid() && !p_overlay.is_valid() && !p_comp.is_valid(), failures
+    );
+    failures = check(same_live(before_teardown, device.resource_stats()), failures);
+
+    comp_group.destroy();
+    pl_sample.destroy();
+    bgl_sample.destroy();
+    failures = check(same_live(before_teardown, device.resource_stats()), failures);
+
+    vs_mesh.destroy();
+    fs_material.destroy();
+    vs_sprite.destroy();
+    fs_sprite.destroy();
+    vs_screen.destroy();
+    fs_sample.destroy();
+    failures = check(same_live(before_teardown, device.resource_stats()), failures);
+
+    mat_scene.destroy();
+    mat_overlay.destroy();
+    failures = check(!mat_scene.is_valid() && !mat_overlay.is_valid(), failures);
+    let gfx.ResourceStats after_materials = device.resource_stats();
+    failures = check(after_materials.live_buffers == (2 as int64), failures);
+    failures = check(after_materials.live_images == (4 as int64), failures);
+    failures = check(after_materials.live_samplers == (3 as int64), failures);
+
+    shared_mesh.destroy();
+    failures = check(!shared_mesh.is_valid(), failures);
+    let gfx.ResourceStats after_mesh = device.resource_stats();
+    failures = check(after_mesh.live_buffers == (0 as int64), failures);
+    failures = check(after_mesh.live_images == (4 as int64), failures);
+
+    target_a.destroy();
+    target_b.destroy();
+    target_c.destroy();
+    failures = check(
+        !target_a.is_valid() && !target_b.is_valid() && !target_c.is_valid(), failures
+    );
+    plan.destroy();
+    failures = check(!plan.is_valid(), failures);
+
+    let gfx.ResourceStats final_stats = device.resource_stats();
+    failures = check(same_live(base, final_stats), failures);
+    failures = check(
+        final_stats.live_buffers == (0 as int64) &&
+        final_stats.live_images == (0 as int64) &&
+        final_stats.live_image_views == (0 as int64) &&
+        final_stats.live_samplers == (0 as int64) &&
+        final_stats.allocated_bytes == (0 as uint64) &&
+        final_stats.deferred_bytes == (0 as uint64), failures
+    );
+    failures = check(
+        final_stats.allocation_count > base.allocation_count, failures
+    );
+    failures = check(
+        final_stats.total_allocated_bytes > base.total_allocated_bytes, failures
+    );
+
+    print(failures == 0);
+    return failures;
+}

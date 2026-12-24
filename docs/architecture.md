@@ -290,6 +290,102 @@ from `win32.vulkan`.
   library treats a null pipeline as `PipelineCreationFailed` (with diagnostic
   code 0).
 
+## Cameras, render targets, render graph, meshes, and materials (Phase 6)
+
+- Camera, quaternion, and transform math live in the root module and build on
+  the shared `lib/std/math3d` (`Vec3`, `Vec4`, column-major `Mat4`, and the
+  Vulkan projection helpers). `Quat` uses axis-angle construction, composition,
+  conjugation, normalization, vector rotation, and conversion to a rotation
+  matrix (`quat_to_mat4`). `Transform` is a TRS value; `transform_mul`
+  composes parent and child transforms, `transform_point` applies translation,
+  rotation, and scale, and `transform_direction` applies rotation and scale
+  only. `mat4_ortho_vk` maps depth into Vulkan's `[0, 1]` range with Y down.
+  `Camera` stores eye, target, up, vertical field of view, aspect, and near/far
+  planes, or orthographic height; `camera_view`, `camera_projection`, and
+  `camera_view_projection` produce matrices, and `camera_is_valid` rejects
+  degenerate configurations (coincident eye/target, collinear up, zero
+  extent/aspect, non-positive near plane, far not past near).
+- `RenderTarget` embeds its state and owns a color image and view, a sampler,
+  and (optionally) a depth image and view. `render_target_desc(width, height,
+  color_format, with_depth)` and `default_render_target_desc()` build
+  descriptors; `create_render_target` / `create_render_target_with_sampler`
+  validate extent, format, and sampler before allocating, and roll back on
+  failure. `upload_color` and `read_color`/`read_depth` transfer through
+  staging buffers and validate byte counts. `read_color` leaves the color image
+  in shader-read layout so the target can be sampled or rendered into again;
+  `bind_color_texture(group, binding)` refreshes the target's view into an
+  existing combined-image-sampler binding. `begin_render_target_pass` requires
+  `RenderPassDesc.use_depth == target.has_depth()` and reports
+  `InvalidArgument` on a mismatch. Targets are accounted in `ResourceStats`
+  only through their images.
+- `RenderGraph` is a CPU-only planner with fixed limits (32 resources, 32
+  passes, 8 reads and 8 explicit forward dependencies per pass, 320 planned
+  transitions, 1024 dependency edges). Resources are declared as Color, Depth,
+  or Texture; passes name one color attachment, optional depth attachment,
+  sampled reads, and explicit dependencies. `compile()` derives
+  write-after-write, write-after-read, and read-after-write edges against the
+  latest earlier writer or reader, treats Texture resources as external inputs
+  that start in ShaderRead, collapses duplicate reads/dependencies, rejects
+  read-before-write hazards and cycles with `InvalidState`, and orders ready
+  passes deterministically by lowest pass index. `execution_order`,
+  `pass_dependency_count`/`pass_dependency`, and
+  `transition_count`/`transition` expose the result; every read is planned
+  before the pass's color attachment and depth attachment, and a transition is
+  only emitted when the tracked layout actually changes. The planner records
+  no GPU commands and has no automatic barriers or transient resource aliasing:
+  the application still records passes and barriers through `CommandEncoder`.
+- `VertexLayoutDesc` helpers (`default_vertex_layout_desc`,
+  `vertex_format_size`, `vertex_layout_add_attribute`,
+  `vertex_layout_is_valid`, and the `vertex_layout_position` /
+  `_position_color` / `_position_uv` / `_position_uv_normal` presets) describe
+  interleaved binding-0 vertex streams;
+  `pipeline_desc_apply_vertex_layout` copies a layout into a `PipelineDesc`.
+- `Mesh` owns host-visible vertex and (optionally) index buffers.
+  `Mesh.create` and `Mesh.create_indexed` validate counts, stride, topology,
+  index type, and index range before allocating, compute 64-bit byte sizes,
+  and roll back on failure. `bind`, `draw`, and `draw_instanced` record into an
+  encoder; `create_quad_mesh` builds the shared indexed position+UV quad
+  (20-byte stride, 6 `Uint16` indices) used by the scene helpers.
+- `Material` bundles a 32-byte uniform buffer, an RGBA8 albedo texture with a
+  sampler, a bind group layout (binding 0 combined image sampler for the
+  fragment stage, binding 1 uniform buffer for the fragment stage), a
+  128-byte push-constant pipeline layout, and a bind group at set 0. Each
+  material owns a fresh layout serial, so a pipeline created from it only
+  accepts that material's bind group. `Material.create` uploads a white
+  default albedo; `create_textured` validates that `byte_count == width *
+  height * 4`; `set_params` rewrites the uniform values and `set_albedo`
+  replaces the image contents. `bind` validates the encoder and material and
+  binds the material's set 0 group; callers using a custom pipeline record
+  their own push constants after binding.
+- Packing helpers bridge the public layer and the built-in shaders:
+  `material_params_write` (eight floats: base color RGBA, roughness, metallic,
+  emissive, padding), `mat4_write`, `vec4_write`, `scene_mvp`,
+  `scene_write_push_constants` (MVP followed by the model matrix, 128 bytes),
+  `scene_write_camera_model`, `quad_2d_matrix` (2D clip-space scale and
+  translation), and `sprite_write_push_constants` (transform, tint, 80 bytes).
+- Built-in material shader math: the material uniform contributes base color,
+  roughness, metallic, and emissive; lighting is a fixed light at +Z with an
+  ambient term of 0.25 plus 0.75 Lambert on the interpolated normal, plus
+  additive emissive, so `rgb = albedo.rgb * base_color.rgb * (0.25 + 0.75 *
+  max(dot(n, (0, 0, 1)), 0)) + albedo.rgb * base_color.rgb * emissive` and
+  `alpha = albedo.a * base_color.a`. Roughness and metallic are stored for
+  custom shaders only. The built-in pipeline has no blending; the sprite
+  shaders output albedo multiplied by tint with the same no-blend rule.
+  `draw_scene_mesh` binds the material's set 0, binds the pipeline, binds the
+  mesh at vertex binding 0, pushes the 128-byte scene block (MVP then model)
+  built from the camera and model matrices, and draws one instance. The
+  built-in material fragment shader reads base color, roughness, metallic,
+  and emissive from the material's uniform buffer and the albedo from its
+  texture.
+- `tests/scene_render.nrqba` connects the pieces on real hardware: a compiled
+  five-resource, three-pass plan (`scene` writing color+depth, `overlay`
+  writing a second color target with an explicit dependency, `composite`
+  reading the first color target) is executed in the planner's order on three
+  render targets, sharing one indexed mesh between the material pipeline and
+  a sprite pipeline, then re-rendered with updated material parameters and
+  composited again. Pixel and depth readbacks, resource statistics, and
+  planner accessors are all asserted.
+
 ## Error and naming conventions
 
 - Functions that can fail return `GraphicsError` or write one through an output

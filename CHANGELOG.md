@@ -277,6 +277,13 @@ uses its own release version, independent of the Nirqoba compiler version.
   shader-stage checks, offscreen scene rendering with lit, textured,
   emissive, indexed, instanced, and sprite draws, cross-material binding
   rejection, destroyed-handle behavior, and resource statistics.
+- Phase 6 render graph and scene validation: `tests/scene_render.nrqba`
+  runs 80 checks covering the compiled three-pass plan (rendered in planner
+  order across three render targets with the planned layout transitions), a
+  shared indexed mesh drawn by both a depth-tested material pipeline and a
+  sprite pipeline, material parameter updates through an existing pipeline
+  and bind group, a fullscreen composite sampling one target into another,
+  pixel readbacks, planner accessors, and teardown resource statistics.
 
 ### Fixed
 

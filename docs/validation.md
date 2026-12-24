@@ -32,6 +32,18 @@ shutdown. Window pixels were additionally checked manually with a Win32
 `PrintWindow` capture of the running example; swapchain images themselves are
 color-attachment-only and cannot be read back through the public API.
 
+Phase 6 validation adds CPU-side camera, quaternion, transform, and
+orthographic projection math; offscreen render targets with color and
+optional depth images, color and depth readback, sampling a target into
+another target, and depth-tested target passes; a deterministic CPU-only
+render graph planner (dependency derivation, ordering, transition planning,
+limits, error paths); vertex-layout helpers and packing; mesh and material
+abstractions with validation, rollback, and resource statistics; and an
+end-to-end scene integration that compiles a multi-pass graph, executes the
+passes in the compiled order on real Vulkan hardware, shares one mesh across
+a material pipeline and a sprite pipeline, and composites one target into
+another.
+
 Shader test assets are committed SPIR-V binaries under `tests/shaders/`
 assembled by the committed Python helper `tools/make_spirv.py`; no `glslc` or
 `spirv-val` is required or available on the validation machine.
@@ -227,6 +239,46 @@ Phase 5 (`rendering_lifecycle.nrqba`):
   window was captured manually to confirm a shaded, textured, depth-tested
   cube with the expected clear color.
 
+Phase 6 (`math_camera.nrqba`, `render_target.nrqba`,
+`render_graph.nrqba`, `mesh_material.nrqba`, `scene_render.nrqba`):
+
+- `math_camera` (49 checks, CPU-only, no GPU or window): quaternion identity,
+  axis-angle rotation, composition matching matrix composition, conjugation,
+  and normalization; transform TRS composition, point and direction
+  transforms, and parent/child composition; `mat4_ortho_vk` Y-down NDC with
+  depth in `[0, 1]`; perspective and orthographic cameras via
+  `camera_view`/`camera_projection`/`camera_view_projection`;
+  `camera_is_valid` rejecting degenerate configurations; and the
+  `nirqoba_graphics.math` re-exports.
+- `render_target` (157 checks): descriptor defaults and helpers, validation
+  and rollback on invalid extent, formats, and sampler, creation with and
+  without depth, clear, color and depth readback, depth-tested
+  target draws, sampling a target's color into another target through a
+  custom bind group, `bind_color_texture` validation, destroyed and
+  dead-device handle behavior, and teardown with resource statistics restored.
+- `render_graph` (339 checks, CPU-only): descriptor helpers and defaults,
+  resource and pass declaration validation, fixed capacity limits, WAW, WAR,
+  and RAW dependency derivation, read-before-write hazards and cycles,
+  explicit forward dependencies and collapsing of duplicates, Texture
+  resources as external inputs, depth and color transition ordering, layout
+  round-trips and absence of same-layout transitions, deterministic ordering,
+  invalidation after edits, and recompilation.
+- `mesh_material` (199 checks): vertex layout helpers and presets, pipeline
+  layout application, parameter and matrix packing, mesh and material
+  validation, rollback, and destruction, material parameter and albedo
+  updates between draws, pipeline creation with shader-stage checks, offscreen
+  scene rendering with lit, textured, emissive, indexed, instanced, and
+  sprite draws, draw-through-material restrictions, cross-material binding
+  rejection, destroyed-handle behavior, and resource statistics.
+- `scene_render` (80 checks): a compiled five-resource, three-pass plan is
+  executed on hardware in the planner's order across three render targets with
+  the planned transition sequence; one indexed mesh is shared by a
+  depth-tested material pipeline and a sprite pipeline; material parameter
+  changes are applied through the existing pipeline and bind group; the first
+  target is composited into a third via a fullscreen texture pipeline; pixel
+  readbacks, planner accessors, dead-plan behavior, and resource statistics
+  are asserted.
+
 Hardware note (validated Intel Iris Xe, UMA): all buffer kinds selected memory
 type index `1`, which is both `DEVICE_LOCAL` and `HOST_VISIBLE` (and coherent).
 Mapping and host access therefore use the direct path on this adapter, and the
@@ -253,9 +305,21 @@ other GPU, operating system, or Vulkan driver has been tested.
   bind group layout, 3 descriptor sets per pipeline layout, and 8 render
   passes per command encoder. No dynamic rendering, storage images, or
   compute pipelines are exposed yet.
-- There is no mesh, material, camera, render-graph, or 2D drawing layer yet;
-  those are Phase 6 work. Phase 5 render passes target either an offscreen
-  `Image` or an acquired swapchain frame.
+- The render graph is a planner only: it computes execution order,
+  dependencies, and an image-layout transition plan, but inserts no barriers
+  and allocates no transient or aliased resources. Applications record passes
+  and barriers themselves through `CommandEncoder`. Its fixed limits are 32
+  resources, 32 passes, 8 reads, and 8 explicit dependencies per pass, 320
+  planned transitions, and 1024 edges.
+- The built-in material shader uses a single fixed light at +Z with an ambient
+  term of 0.25 plus 0.75 Lambert, additive emissive, and no blending.
+  Roughness and metallic are passed to custom shaders only. Each material owns
+  its own layout and texture, so pipelines are created per material and there
+  is no batching or instanced material path.
+- 2D drawing consists of the shared quad mesh and clip-space transform/tint
+  push constants; there is no sprite batch, atlas, or text renderer, and no
+  alpha blending. Compute pipelines, device feature selection, mipmaps, and
+  post-processing are not implemented yet.
 - Buffer and image memory is one allocation per resource (no sub-allocation).
 - Deferred tracking holds at most 64 parked resources and 16 pending
   transfers; when the deferred table is full the device flushes before parking.

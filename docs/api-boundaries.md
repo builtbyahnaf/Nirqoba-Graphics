@@ -161,12 +161,23 @@ backend-independent descriptors and enums:
   `texture.depth_image_desc(width, height)` builds a Depth32Float image
   descriptor, and `Device.create_depth_image(width, height)` creates a depth
   `Image` directly.
-- `nirqoba_graphics.render` (module version 3) additionally re-exports `Frame`,
-  `Swapchain`, `SwapchainDesc`, `PresentMode`, and `default_swapchain_desc`.
+- `nirqoba_graphics.render` (module version 5) re-exports `GraphicsError`,
+  `ErrorKind`, `DeviceCapabilities`, `IndexType`, `RenderPassDesc`,
+  `RenderTarget`, `RenderTargetDesc`, `CommandEncoder`, `Frame`, `Swapchain`,
+  `SwapchainDesc`, `PresentMode`, `RenderGraph`, `GraphResourceKind`,
+  `GraphImageLayout`, `GraphResourceDesc`, `GraphPassDesc`, and
+  `GraphTransition`, plus wrappers `default_render_pass_desc`,
+  `default_render_target_desc`, `render_target_desc`,
+  `default_swapchain_desc`, `create_render_graph`, `graph_resource_desc`,
+  `graph_pass_desc`, `graph_pass_desc_set_color`, and
+  `graph_pass_desc_add_read`. Depth-attachment and explicit-dependency
+  helpers (`graph_pass_desc_set_depth`, `graph_pass_desc_add_dependency`) are
+  available on the root module only.
   `nirqoba_graphics.surface` (module version 3) re-exports `Surface`,
   `Swapchain`, `SwapchainDesc`, `PresentMode`, `Frame`, and
   `default_swapchain_desc`. `nirqoba_graphics.texture` (module version 3)
-  additionally re-exports `Texture` and `depth_image_desc`.
+  exports the image, view, sampler, and `Texture` types plus `image_desc`,
+  `default_sampler_desc`, and `depth_image_desc`.
 
 Boundary contracts:
 
@@ -186,6 +197,108 @@ Boundary contracts:
   of presented swapchain images.
 - No `VkSwapchainKHR`, `VkImage`, `VkSemaphore`, or `VkFence` appears in these
   public signatures.
+
+## Camera, render target, render graph, and scene handles
+
+- Camera and transform math (root module, re-exported by
+  `nirqoba_graphics.math`): `Quat` (`quat_identity`, `quat_from_axis_angle`,
+  `quat_conjugate`, `quat_normalize`, `quat_mul`, `quat_rotate_vec3`,
+  `quat_to_mat4`), `Transform` (`transform_identity`,
+  `transform_from_position`, `transform_from_rotation`, `transform_from_trs`,
+  `transform_to_matrix`, `transform_point`, `transform_direction`,
+  `transform_mul`), `mat4_ortho_vk`, and `Camera` (`camera_perspective`,
+  `camera_perspective_look_at`,
+  `camera_orthographic_look_at(eye, target, up, view_height, aspect, near_z,
+  far_z)`, `camera_view`, `camera_projection`, `camera_view_projection`,
+  `camera_is_valid`). `nirqoba_graphics.math` (module version 2) also
+  re-exports `Vec3`, `Vec4`, and `Mat4` from `math3d` and wraps the matrix
+  helpers.
+- Render targets: `RenderTargetDesc { width, height, color_format, has_depth,
+  depth_format }`, `default_render_target_desc()`,
+  `render_target_desc(width, height, color_format, with_depth)`,
+  `Device.create_render_target(desc)` and
+  `Device.create_render_target_with_sampler(desc, sampler)`, plus
+  `RenderTarget` methods `is_valid`, `last_error`, `width`, `height`,
+  `color_format`, `depth_format`, `has_depth`, `upload_color`, `read_color`,
+  `read_depth`, `bind_color_texture(group, binding)`, and `destroy`. A target
+  created with depth owns two images, two views, and one sampler; without
+  depth it owns one image, one view, and one sampler.
+- Render graph (CPU-only; no device parameter): `RenderGraph.create()`,
+  `is_valid`, `last_error`, `resource_count`, `pass_count`, `is_compiled`,
+  `resource_desc(index)`, `add_resource`, `add_color_resource`,
+  `add_depth_resource`, `add_texture_resource`, `add_pass`, `compile`,
+  `execution_order(index)`, `pass_dependency_count(pass)`,
+  `pass_dependency(pass, index)`, `transition_count`, `transition(index)`,
+  `destroy`. Descriptor types `GraphResourceDesc`, `GraphPassDesc`, and
+  `GraphTransition` and helpers `graph_resource_desc`, `graph_pass_desc`,
+  `graph_pass_desc_set_color`, `graph_pass_desc_set_depth`,
+  `graph_pass_desc_add_read`, `graph_pass_desc_add_dependency` are on the
+  root module; the `render` submodule exposes the subset listed above.
+- Vertex layouts and scene helpers (root module; layout helpers also in
+  `nirqoba_graphics.mesh`): `VertexLayoutDesc`, `default_vertex_layout_desc`,
+  `vertex_format_size`, `vertex_layout_add_attribute`,
+  `vertex_layout_is_valid`, the four layout presets,
+  `pipeline_desc_apply_vertex_layout`, `MaterialParams`,
+  `default_material_params`, `material_params_write`, `mat4_write`,
+  `vec4_write`, `scene_mvp`, `scene_write_push_constants`,
+  `scene_write_camera_model`, `quad_2d_matrix`,
+  `sprite_write_push_constants`, `create_quad_mesh`, and `draw_scene_mesh`.
+- `Mesh` (`nirqoba_graphics.mesh`, module version 2): `Mesh.create`,
+  `Mesh.create_indexed`, `is_valid`, `last_error`, `vertex_count`,
+  `index_count`, `vertex_stride`, `topology`, `index_type`, `is_indexed`,
+  `bind`, `draw`, `draw_instanced`, `destroy`, and scope `Drop`. Wrappers
+  `create_mesh`, `create_indexed_mesh`, and `create_quad_mesh` mirror the
+  constructors.
+- `Material` (`nirqoba_graphics.material`, module version 2):
+  `Material.create`, `Material.create_textured`, `is_valid`, `last_error`,
+  `params`, `set_params`, `set_albedo`, `bind`, `create_pipeline`, `destroy`,
+  and scope `Drop`. Wrappers `create_material` and `create_textured_material`
+  mirror the constructors.
+- `nirqoba_graphics.render` (module version 5) re-exports `RenderTarget`,
+  `RenderGraph`, and related types; `Mesh` and `Material` are exported by
+  their own submodules and the root module.
+
+Boundary contracts:
+
+- All handles check liveness, destruction, and device ownership; calling a
+  method after `destroy()` or after its owning device is destroyed reports
+  `InvalidState` (or returns an invalid/placeholder value for accessors), and
+  `destroy()` is idempotent. Dependent handles must be destroyed before their
+  device; `Device.destroy` waits for idle first.
+- `RenderTarget` creation validates positive extent, color/depth format
+  compatibility, and sampler settings before allocating GPU resources and
+  rolls back partial allocations on failure. `upload_color` requires exactly
+  `width * height * 4` bytes; `read_color`/`read_depth` validate buffer sizes,
+  and `read_depth` reports `InvalidState` if the target lacks a depth image.
+  `read_color` leaves the color
+  image shader-readable. `bind_color_texture` requires a live
+  combined-image-sampler binding at the given index and rejects depth-format
+  views.
+- `begin_render_target_pass` requires `RenderPassDesc.use_depth` to match
+  `RenderTarget.has_depth()`; a mismatch is `InvalidArgument`.
+- `RenderGraph` is a pure planner: it allocates no GPU resources, records no
+  commands, inserts no barriers, and never aliases transient resources. Its
+  limits are 32 resources, 32 passes, 8 reads and 8 explicit dependencies per
+  pass, 320 transitions, and 1024 edges; some explicit counts are capped at
+  compile time. `execution_order` returns `-1` and `resource_desc` returns a
+  placeholder past the valid range. `add_*` and `add_pass` return `-1` on
+  rejection and leave the graph unchanged; a successful call clears the
+  stored error. Changing the graph after `compile()` invalidates the compiled
+  plan.
+- `Mesh.create`/`create_indexed` validate counts, stride, topology, and index
+  type before allocating; `bind`/`draw`/`draw_instanced` validate the encoder
+  and that vertex (and index) buffers were bound. Empty meshes are rejected.
+- `Material.create_textured` requires `byte_count == width * height * 4`;
+  `set_albedo` and `set_params` validate before uploading. `Material.bind`
+  binds the material's set 0 bind group (combined image sampler and parameter
+  uniform buffer); push constants are recorded by the caller or by
+  `draw_scene_mesh`. Each material owns
+  its pipeline layout, so binding a different material's group with a pipeline
+  created from this material reports `InvalidArgument`. Roughness and metallic
+  are stored for custom shaders; the built-in shader does not use them and
+  performs no alpha blending.
+- No `Vk*` type appears in any of these public signatures. Vulkan-specific
+  concepts remain confined to `nirqoba_graphics.vulkan`.
 
 ## Compatibility rules
 
