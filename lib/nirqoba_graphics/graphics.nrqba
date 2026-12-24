@@ -318,6 +318,11 @@ public enum PrimitiveTopology {
     PointList
 }
 
+public enum IndexType {
+    Uint16,
+    Uint32
+}
+
 public enum CullMode {
     None,
     Front,
@@ -567,6 +572,46 @@ internal.GfxPipelineDescIn function pipeline_desc_in_from_public(PipelineDesc de
         };
         i = i + 1;
     }
+    return input;
+}
+
+// Description of one render pass recorded into a CommandEncoder. Clear values
+// are applied when the corresponding clear flag is set; otherwise the existing
+// attachment contents are loaded.
+public struct RenderPassDesc {
+    public float clear_r;
+    public float clear_g;
+    public float clear_b;
+    public float clear_a;
+    public float clear_depth_value;
+    public bool clear_color;
+    public bool clear_depth_enabled;
+    public bool use_depth;
+}
+
+public RenderPassDesc function default_render_pass_desc() {
+    return RenderPassDesc {
+        clear_r: 0.0 as float,
+        clear_g: 0.0 as float,
+        clear_b: 0.0 as float,
+        clear_a: 1.0 as float,
+        clear_depth_value: 1.0 as float,
+        clear_color: true,
+        clear_depth_enabled: true,
+        use_depth: true
+    };
+}
+
+internal.GfxRenderPassIn function render_pass_in_from_public(RenderPassDesc desc) {
+    var internal.GfxRenderPassIn input = internal.empty_render_pass_in();
+    input.clear_r = desc.clear_r;
+    input.clear_g = desc.clear_g;
+    input.clear_b = desc.clear_b;
+    input.clear_a = desc.clear_a;
+    input.clear_depth_value = desc.clear_depth_value;
+    input.clear_color = desc.clear_color;
+    input.clear_depth_enabled = desc.clear_depth_enabled;
+    input.use_depth = desc.use_depth;
     return input;
 }
 
@@ -1392,6 +1437,21 @@ public class Device {
             }
         }
         return Pipeline { state: pipeline_state };
+    }
+
+    public function create_command_encoder() -> CommandEncoder {
+        var ptr internal.GfxCommandEncoderState encoder_state =
+            memory.allocate<internal.GfxCommandEncoderState>(
+                sizeof(internal.GfxCommandEncoderState)
+            );
+        if (encoder_state != nullptr) {
+            if (self.state != nullptr) {
+                internal.command_encoder_init(encoder_state, &*self.state);
+            } else {
+                internal.command_encoder_init_invalid(encoder_state);
+            }
+        }
+        return CommandEncoder { state: encoder_state };
     }
 
     public function deferred_resource_count() -> int32 {
@@ -2222,3 +2282,288 @@ impl Drop for Pipeline {
         }
     }
 }
+
+// Records one primary command buffer of render passes and draw commands.
+// Resources handed to binding calls and every bound handle must stay alive
+// until destroy() or wait() has completed the submission. Submit() waits at
+// destroy() when the encoder is dropped before wait() is called.
+public class CommandEncoder {
+    private owned ptr internal.GfxCommandEncoderState state;
+
+    public function is_valid() -> bool {
+        return self.state != nullptr && internal.command_encoder_is_valid(&*self.state);
+    }
+
+    public function last_error() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        return error_from_internal(
+            internal.command_encoder_error_kind(&*self.state),
+            internal.command_encoder_error_code(&*self.state)
+        );
+    }
+
+    public function is_recording() -> bool {
+        return self.state != nullptr && internal.command_encoder_recording(&*self.state);
+    }
+
+    public function is_submitted() -> bool {
+        return self.state != nullptr && internal.command_encoder_submitted(&*self.state);
+    }
+
+    public function is_complete() -> bool {
+        return self.state != nullptr && internal.command_encoder_complete(&*self.state);
+    }
+
+    public function begin_render_pass(
+        borrow ptr ImageView color,
+        RenderPassDesc desc
+    ) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        var internal.GfxRenderPassIn input = render_pass_in_from_public(desc);
+        if ((*color).state == nullptr) {
+            let int32 kind = internal.command_encoder_fail_invalid_state(&*self.state);
+            return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+        }
+        let ptr internal.GfxImageViewState color_state = &*(*color).state;
+        internal.command_encoder_begin_render_pass(
+            &*self.state, &*color_state, &input
+        );
+        return error_from_internal(
+            internal.command_encoder_error_kind(&*self.state),
+            internal.command_encoder_error_code(&*self.state)
+        );
+    }
+
+    public function begin_render_pass_with_depth(
+        borrow ptr ImageView color,
+        borrow ptr ImageView depth,
+        RenderPassDesc desc
+    ) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        var internal.GfxRenderPassIn input = render_pass_in_from_public(desc);
+        if ((*color).state == nullptr || (*depth).state == nullptr) {
+            let int32 kind = internal.command_encoder_fail_invalid_state(&*self.state);
+            return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+        }
+        let ptr internal.GfxImageViewState color_state = &*(*color).state;
+        let ptr internal.GfxImageViewState depth_state = &*(*depth).state;
+        internal.command_encoder_begin_render_pass_with_depth(
+            &*self.state, &*color_state, &*depth_state, &input
+        );
+        return error_from_internal(
+            internal.command_encoder_error_kind(&*self.state),
+            internal.command_encoder_error_code(&*self.state)
+        );
+    }
+
+    public function end_render_pass() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.command_encoder_end_render_pass(&*self.state);
+        return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+    }
+
+    public function bind_pipeline(borrow ptr Pipeline pipeline) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        if ((*pipeline).state == nullptr) {
+            let int32 kind = internal.command_encoder_fail_invalid_state(&*self.state);
+            return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+        }
+        var ptr internal.GfxPipelineState pipeline_state = &*(*pipeline).state;
+        let int32 kind = internal.command_encoder_bind_pipeline(
+            &*self.state, &*pipeline_state
+        );
+        return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+    }
+
+    public function bind_group(uint32 set_index, borrow ptr BindGroup group) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        if ((*group).state == nullptr) {
+            let int32 kind = internal.command_encoder_fail_invalid_state(&*self.state);
+            return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+        }
+        var ptr internal.GfxBindGroupState group_state = &*(*group).state;
+        let int32 kind = internal.command_encoder_bind_group(
+            &*self.state, set_index, &*group_state
+        );
+        return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+    }
+
+    public function bind_vertex_buffer(
+        uint32 binding,
+        borrow ptr Buffer buffer,
+        uint64 offset
+    ) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        if ((*buffer).state == nullptr) {
+            let int32 kind = internal.command_encoder_fail_invalid_state(&*self.state);
+            return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+        }
+        var ptr internal.GfxBufferState buffer_state = &*(*buffer).state;
+        let int32 kind = internal.command_encoder_bind_vertex_buffer(
+            &*self.state, binding, &*buffer_state, offset
+        );
+        return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+    }
+
+    public function bind_index_buffer(
+        borrow ptr Buffer buffer,
+        uint64 offset,
+        IndexType index_type
+    ) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        if ((*buffer).state == nullptr) {
+            let int32 kind = internal.command_encoder_fail_invalid_state(&*self.state);
+            return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+        }
+        var ptr internal.GfxBufferState buffer_state = &*(*buffer).state;
+        let int32 kind = internal.command_encoder_bind_index_buffer(
+            &*self.state, &*buffer_state, offset, index_type as int32
+        );
+        return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+    }
+
+    public function set_viewport(
+        float x,
+        float y,
+        float width,
+        float height,
+        float min_depth,
+        float max_depth
+    ) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.command_encoder_set_viewport(
+            &*self.state, x, y, width, height, min_depth, max_depth
+        );
+        return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+    }
+
+    public function set_scissor(
+        int32 x,
+        int32 y,
+        int32 width,
+        int32 height
+    ) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.command_encoder_set_scissor(
+            &*self.state, x, y, width, height
+        );
+        return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+    }
+
+    public function push_constants(
+        uint32 offset,
+        uint32 size,
+        borrow ptr uint8 data
+    ) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.command_encoder_push_constants(
+            &*self.state, offset, size, data
+        );
+        return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+    }
+
+    public function draw(
+        uint32 vertex_count,
+        uint32 instance_count,
+        uint32 first_vertex,
+        uint32 first_instance
+    ) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.command_encoder_draw(
+            &*self.state, vertex_count, instance_count, first_vertex, first_instance
+        );
+        return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+    }
+
+    public function draw_indexed(
+        uint32 index_count,
+        uint32 instance_count,
+        uint32 first_index,
+        int32 vertex_offset,
+        uint32 first_instance
+    ) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.command_encoder_draw_indexed(
+            &*self.state,
+            index_count,
+            instance_count,
+            first_index,
+            vertex_offset,
+            first_instance
+        );
+        return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+    }
+
+    public function end() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.command_encoder_end(&*self.state);
+        return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+    }
+
+    public function submit() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.command_encoder_submit(&*self.state);
+        return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+    }
+
+    public function wait() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.command_encoder_wait(&*self.state);
+        return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+    }
+
+    public function submit_and_wait() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.command_encoder_submit_and_wait(&*self.state);
+        return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+    }
+
+    public function destroy() -> void {
+        if (self.state != nullptr) {
+            internal.command_encoder_destroy(&*self.state);
+        }
+    }
+}
+
+impl Drop for CommandEncoder {
+    void function drop() {
+        if (self.state != nullptr) {
+            self.destroy();
+        }
+    }
+}
+

@@ -309,6 +309,7 @@ public struct GfxImageState {
 
 public struct GfxImageViewState {
     public ptr void device_owner;
+    public ptr void image_owner;
     public vt.VkDevice device;
     public vk.VulkanDevice dispatch;
     public vk_ext.GfxVkDeviceExt ext;
@@ -452,7 +453,11 @@ vk_ext.GfxVkDeviceExt function empty_device_ext() {
         pfn_update_descriptor_sets: nullptr,
         pfn_create_pipeline_cache: nullptr,
         pfn_destroy_pipeline_cache: nullptr,
-        pfn_get_pipeline_cache_data: nullptr
+        pfn_get_pipeline_cache_data: nullptr,
+        pfn_cmd_bind_vertex_buffers: nullptr,
+        pfn_cmd_bind_index_buffer: nullptr,
+        pfn_cmd_bind_descriptor_sets: nullptr,
+        pfn_cmd_draw_indexed: nullptr
     };
 }
 
@@ -498,7 +503,11 @@ bool function device_ext_complete(borrow ptr vk_ext.GfxVkDeviceExt ext) {
         (*ext).pfn_update_descriptor_sets != nullptr &&
         (*ext).pfn_create_pipeline_cache != nullptr &&
         (*ext).pfn_destroy_pipeline_cache != nullptr &&
-        (*ext).pfn_get_pipeline_cache_data != nullptr;
+        (*ext).pfn_get_pipeline_cache_data != nullptr &&
+        (*ext).pfn_cmd_bind_vertex_buffers != nullptr &&
+        (*ext).pfn_cmd_bind_index_buffer != nullptr &&
+        (*ext).pfn_cmd_bind_descriptor_sets != nullptr &&
+        (*ext).pfn_cmd_draw_indexed != nullptr;
 }
 
 string_owned function record_name(borrow ptr GfxAdapterRecord record) {
@@ -1552,6 +1561,17 @@ public void function device_destroy(borrow mut ptr GfxDeviceState state) {
     (*state).transfer_queue = nullptr;
 }
 
+bool function handle_device_live(ptr void owner, vt.VkDevice device) {
+    if (owner == nullptr || device == nullptr) {
+        return false;
+    }
+    var ptr GfxDeviceState dev = owner as ptr GfxDeviceState;
+    if (!device_is_valid(dev)) {
+        return false;
+    }
+    return (*dev).device == device;
+}
+
 public bool function device_is_valid(borrow ptr GfxDeviceState state) {
     return (*state).alive && !(*state).destroyed && (*state).device != nullptr;
 }
@@ -2574,6 +2594,7 @@ public void function image_view_init_from_image(
     borrow mut ptr GfxImageState image
 ) {
     (*view).device_owner = nullptr;
+    (*view).image_owner = nullptr;
     (*view).device = nullptr;
     (*view).dispatch = empty_device_dispatch();
     (*view).ext = empty_device_ext();
@@ -2636,6 +2657,7 @@ public void function image_view_init_from_image(
         return;
     }
     (*view).device_owner = (*image).device_owner;
+    (*view).image_owner = (&*image) as ptr void;
     (*view).device = (*image).device;
     (*view).dispatch = (*image).dispatch;
     (*view).ext = (*image).ext;
@@ -2651,6 +2673,7 @@ public void function image_view_init_from_image(
 
 public void function image_view_init_invalid(borrow mut ptr GfxImageViewState view) {
     (*view).device_owner = nullptr;
+    (*view).image_owner = nullptr;
     (*view).device = nullptr;
     (*view).dispatch = empty_device_dispatch();
     (*view).ext = empty_device_ext();
@@ -2674,6 +2697,7 @@ public void function image_view_destroy(borrow mut ptr GfxImageViewState view) {
     let ptr void owner = (*view).device_owner;
     (*view).view = nullptr;
     (*view).device_owner = nullptr;
+    (*view).image_owner = nullptr;
     image_view_retire_owner(owner, native);
 }
 
@@ -3946,7 +3970,9 @@ public void function buffer_destroy(borrow mut ptr GfxBufferState state) {
     let vt.VkDeviceMemory memory = (*state).memory;
     let uint64 bytes = (*state).allocation_size;
     let ptr void owner = (*state).device_owner;
-    if ((*state).is_mapped && memory != nullptr && (*state).ext.pfn_unmap_memory != nullptr) {
+    if ((*state).is_mapped && memory != nullptr &&
+        (*state).ext.pfn_unmap_memory != nullptr &&
+        handle_device_live(owner, (*state).device)) {
         let vk_ext.GfxPfnUnmapMemory fn_unmap = (*state).ext.pfn_unmap_memory;
         fn_unmap((*state).device, memory);
     }
@@ -4675,7 +4701,8 @@ public void function shader_destroy(borrow mut ptr GfxShaderState state) {
     }
     (*state).destroyed = true;
     (*state).alive = false;
-    if ((*state).shader_module != nullptr && (*state).device != nullptr) {
+    if ((*state).shader_module != nullptr &&
+        handle_device_live((*state).device_owner, (*state).device)) {
         let vk.PFN_vkDestroyShaderModule fn_destroy = (*state).dispatch.pfn_destroy_shader_module;
         if (fn_destroy != nullptr) {
             fn_destroy((*state).device, (*state).shader_module, nullptr);
@@ -5029,7 +5056,8 @@ public void function bind_group_layout_destroy(borrow mut ptr GfxBindGroupLayout
     }
     (*state).destroyed = true;
     (*state).alive = false;
-    if ((*state).layout != nullptr && (*state).device != nullptr) {
+    if ((*state).layout != nullptr &&
+        handle_device_live((*state).device_owner, (*state).device)) {
         let vk_ext.GfxPfnDestroyDescriptorSetLayout fn_destroy =
             (*state).ext.pfn_destroy_descriptor_set_layout;
         if (fn_destroy != nullptr) {
@@ -5395,7 +5423,7 @@ public void function pipeline_layout_destroy(borrow mut ptr GfxPipelineLayoutSta
     }
     (*state).destroyed = true;
     (*state).alive = false;
-    if ((*state).device != nullptr) {
+    if (handle_device_live((*state).device_owner, (*state).device)) {
         if ((*state).layout != nullptr &&
             (*state).dispatch.pfn_destroy_pipeline_layout != nullptr) {
             let vk.PFN_vkDestroyPipelineLayout fn_destroy =
@@ -5572,7 +5600,7 @@ public void function bind_group_destroy(borrow mut ptr GfxBindGroupState state) 
     (*state).alive = false;
     if ((*state).descriptor_set != nullptr &&
         (*state).descriptor_pool != nullptr &&
-        (*state).device != nullptr &&
+        handle_device_live((*state).device_owner, (*state).device) &&
         (*state).ext.pfn_free_descriptor_sets != nullptr) {
         var vt.VkDescriptorSet local_set = (*state).descriptor_set;
         let vk_ext.GfxPfnFreeDescriptorSets fn_free =
@@ -6271,7 +6299,8 @@ public void function pipeline_cache_destroy(borrow mut ptr GfxPipelineCacheState
     }
     (*state).destroyed = true;
     (*state).alive = false;
-    if ((*state).cache != nullptr && (*state).device != nullptr) {
+    if ((*state).cache != nullptr &&
+        handle_device_live((*state).device_owner, (*state).device)) {
         let vk_ext.GfxPfnDestroyPipelineCache fn_destroy =
             (*state).ext.pfn_destroy_pipeline_cache;
         if (fn_destroy != nullptr) {
@@ -6369,6 +6398,11 @@ public struct GfxPipelineState {
     public vk.VulkanDevice dispatch;
     public vk_ext.GfxVkDeviceExt ext;
     public vt.VkPipeline pipeline;
+    public vt.VkPipelineLayout vk_layout;
+    public uint32 push_constant_size;
+    public int32 set_count;
+    public uint64[3] set_serials;
+    public uint32 vertex_binding_mask;
     public int32 color_format;
     public bool uses_depth;
     public int32 topology;
@@ -6385,6 +6419,13 @@ void function pipeline_reset(borrow mut ptr GfxPipelineState state) {
     (*state).dispatch = empty_device_dispatch();
     (*state).ext = empty_device_ext();
     (*state).pipeline = nullptr;
+    (*state).vk_layout = nullptr;
+    (*state).push_constant_size = 0 as uint32;
+    (*state).set_count = 0 as int32;
+    (*state).set_serials[0] = 0 as uint64;
+    (*state).set_serials[1] = 0 as uint64;
+    (*state).set_serials[2] = 0 as uint64;
+    (*state).vertex_binding_mask = 0 as uint32;
     (*state).color_format = GFX_IMAGE_FORMAT_RGBA8_UNORM;
     (*state).uses_depth = false;
     (*state).topology = GFX_TOPOLOGY_TRIANGLE_LIST;
@@ -6802,6 +6843,26 @@ void function pipeline_build(
     (*state).dispatch = (*device).dispatch;
     (*state).ext = (*device).ext;
     (*state).pipeline = created_pipeline;
+    (*state).vk_layout = (*layout).layout;
+    (*state).push_constant_size = (*layout).push_constant_size;
+    (*state).set_count = (*layout).set_count;
+    var int si = 0;
+    while (si < 3) {
+        if (si < ((*layout).set_count as int)) {
+            (*state).set_serials[si] = (*layout).sets[si].serial;
+        } else {
+            (*state).set_serials[si] = 0 as uint64;
+        }
+        si = si + 1;
+    }
+    var uint32 binding_mask = 0 as uint32;
+    var int bi = 0;
+    while (bi < binding_count) {
+        binding_mask = binding_mask |
+            ((1 as uint32) << (*desc).vertex_bindings[bi].binding);
+        bi = bi + 1;
+    }
+    (*state).vertex_binding_mask = binding_mask;
     (*state).color_format = (*desc).color_format;
     (*state).uses_depth = (*desc).depth_test;
     (*state).topology = (*desc).topology;
@@ -6881,7 +6942,8 @@ public void function pipeline_destroy(borrow mut ptr GfxPipelineState state) {
     }
     (*state).destroyed = true;
     (*state).alive = false;
-    if ((*state).pipeline != nullptr && (*state).device != nullptr) {
+    if ((*state).pipeline != nullptr &&
+        handle_device_live((*state).device_owner, (*state).device)) {
         let vk.PFN_vkDestroyPipeline fn_destroy =
             (*state).dispatch.pfn_destroy_pipeline;
         if (fn_destroy != nullptr) {
@@ -6889,6 +6951,13 @@ public void function pipeline_destroy(borrow mut ptr GfxPipelineState state) {
         }
     }
     (*state).pipeline = nullptr;
+    (*state).vk_layout = nullptr;
+    (*state).push_constant_size = 0 as uint32;
+    (*state).set_count = 0 as int32;
+    (*state).set_serials[0] = 0 as uint64;
+    (*state).set_serials[1] = 0 as uint64;
+    (*state).set_serials[2] = 0 as uint64;
+    (*state).vertex_binding_mask = 0 as uint32;
 }
 
 public bool function pipeline_is_valid(borrow ptr GfxPipelineState state) {
@@ -6917,4 +6986,1398 @@ public int32 function pipeline_topology(borrow ptr GfxPipelineState state) {
 
 public bool function pipeline_from_cache(borrow ptr GfxPipelineState state) {
     return (*state).from_cache;
+}
+// ---------------------------------------------------------------------------
+// Command encoders and draw commands
+// ---------------------------------------------------------------------------
+
+
+// Command encoder state. Each encoder owns one one-time primary command
+// buffer, an optional submission fence, and up to eight sequential
+// render-pass/framebuffer pairs that live until the encoder is destroyed.
+public struct GfxEncoderRenderPassEntry {
+    public vt.VkRenderPass render_pass;
+    public vt.VkFramebuffer framebuffer;
+    public ptr void color_image_owner;
+    public ptr void depth_image_owner;
+    public int32 color_format;
+    public bool uses_depth;
+    public int32 width;
+    public int32 height;
+}
+
+public struct GfxEncoderSetBinding {
+    public ptr void owner;
+    public vt.VkDescriptorSet set;
+    public uint64 serial;
+    public bool bound;
+}
+
+public struct GfxEncoderVertexBinding {
+    public ptr void owner;
+    public vt.VkBuffer buffer;
+    public uint64 offset;
+    public uint64 size;
+    public bool bound;
+}
+
+public struct GfxEncoderPassCreated {
+    public vt.VkRenderPass render_pass;
+    public vt.VkFramebuffer framebuffer;
+    public int32 error_kind;
+    public int32 error_code;
+}
+
+public struct GfxCommandEncoderState {
+    public ptr void device_owner;
+    public vt.VkDevice device;
+    public vk.VulkanDevice dispatch;
+    public vk_ext.GfxVkDeviceExt ext;
+    public vt.VkCommandBuffer cmd;
+    public vt.VkFence fence;
+    public bool alive;
+    public bool destroyed;
+    public bool recording;
+    public bool ended;
+    public bool submitted;
+    public bool completed;
+    public bool submit_failed;
+    public bool in_render_pass;
+    public int32 pass_count;
+    public int32 active_pass;
+    public int32 active_color_format;
+    public bool active_uses_depth;
+    public int32 active_width;
+    public int32 active_height;
+    public GfxEncoderRenderPassEntry[8] passes;
+    public GfxEncoderSetBinding[3] sets;
+    public GfxEncoderVertexBinding[16] vertex_buffers;
+    public ptr void index_owner;
+    public vt.VkBuffer index_buffer;
+    public uint64 index_offset;
+    public uint64 index_size;
+    public int32 index_type;
+    public bool index_bound;
+    public ptr void pipeline_owner;
+    public vt.VkPipeline pipeline;
+    public vt.VkPipelineLayout pipeline_layout;
+    public uint32 pipeline_push_constant_size;
+    public int32 pipeline_set_count;
+    public uint64[3] pipeline_set_serials;
+    public uint32 pipeline_vertex_mask;
+    public int32 error_kind;
+    public int32 error_code;
+}
+
+public const int32 GFX_MAX_ENCODER_RENDER_PASSES = 8;
+public const int32 GFX_MAX_ENCODER_SETS = 3;
+public const int32 GFX_MAX_ENCODER_VERTEX_BINDINGS = 16;
+
+// Backend-independent render-pass description used by command encoders. The
+// public RenderPassDesc mirrors this structure field for field.
+public struct GfxRenderPassIn {
+    public float clear_r;
+    public float clear_g;
+    public float clear_b;
+    public float clear_a;
+    public float clear_depth_value;
+    public bool clear_color;
+    public bool clear_depth_enabled;
+    public bool use_depth;
+}
+
+public GfxRenderPassIn function empty_render_pass_in() {
+    return GfxRenderPassIn {
+        clear_r: 0.0 as float,
+        clear_g: 0.0 as float,
+        clear_b: 0.0 as float,
+        clear_a: 1.0 as float,
+        clear_depth_value: 1.0 as float,
+        clear_color: true,
+        clear_depth_enabled: true,
+        use_depth: true
+    };
+}
+
+GfxEncoderRenderPassEntry function empty_encoder_pass_entry() {
+    return GfxEncoderRenderPassEntry {
+        render_pass: nullptr,
+        framebuffer: nullptr,
+        color_image_owner: nullptr,
+        depth_image_owner: nullptr,
+        color_format: GFX_IMAGE_FORMAT_RGBA8_UNORM,
+        uses_depth: false,
+        width: 0 as int32,
+        height: 0 as int32
+    };
+}
+
+GfxEncoderSetBinding function empty_encoder_set_binding() {
+    return GfxEncoderSetBinding {
+        owner: nullptr,
+        set: nullptr,
+        serial: 0 as uint64,
+        bound: false
+    };
+}
+
+GfxEncoderVertexBinding function empty_encoder_vertex_binding() {
+    return GfxEncoderVertexBinding {
+        owner: nullptr,
+        buffer: nullptr,
+        offset: 0 as uint64,
+        size: 0 as uint64,
+        bound: false
+    };
+}
+
+GfxEncoderPassCreated function empty_encoder_pass_created() {
+    return GfxEncoderPassCreated {
+        render_pass: nullptr,
+        framebuffer: nullptr,
+        error_kind: GFX_ERR_NONE,
+        error_code: 0 as int32
+    };
+}
+
+// Creates a render pass and framebuffer for one attachment layout and load-op
+// combination. Render-pass compatibility depends only on formats, sample
+// counts, and attachment references, so every created pass is compatible with
+// pipelines built through `render_pass_create_for_layout`.
+GfxEncoderPassCreated function encoder_create_pass(
+    borrow mut ptr GfxDeviceState dev,
+    int32 color_format,
+    vt.VkImageView color_view,
+    vt.VkImageView depth_view,
+    bool with_depth,
+    bool clear_color,
+    bool clear_depth,
+    int32 color_initial_layout,
+    int32 depth_initial_layout,
+    int32 width,
+    int32 height
+) {
+    var GfxEncoderPassCreated out = empty_encoder_pass_created();
+    let int32 vk_color = image_format_vk(color_format);
+    if (vk_color < (0 as int32) || image_format_is_depth(color_format)) {
+        out.error_kind = GFX_ERR_INVALID_ARGUMENT;
+        return out;
+    }
+    if ((*dev).dispatch.pfn_create_render_pass == nullptr ||
+        (*dev).dispatch.pfn_create_framebuffer == nullptr) {
+        out.error_kind = GFX_ERR_UNSUPPORTED;
+        return out;
+    }
+    var int32 color_load = vt.VK_ATTACHMENT_LOAD_OP_LOAD;
+    if (clear_color) {
+        color_load = vt.VK_ATTACHMENT_LOAD_OP_CLEAR;
+    }
+    var int32 depth_load = vt.VK_ATTACHMENT_LOAD_OP_LOAD;
+    if (clear_depth) {
+        depth_load = vt.VK_ATTACHMENT_LOAD_OP_CLEAR;
+    }
+    var vt.VkAttachmentDescription[2] atts = [
+        vt.VkAttachmentDescription {
+            flags: 0 as uint32,
+            format: vk_color,
+            samples: vt.VK_SAMPLE_COUNT_1_BIT,
+            loadOp: color_load,
+            storeOp: vt.VK_ATTACHMENT_STORE_OP_STORE,
+            stencilLoadOp: vt.VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            stencilStoreOp: vt.VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            initialLayout: color_initial_layout,
+            finalLayout: vt.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+        },
+        vt.VkAttachmentDescription {
+            flags: 0 as uint32,
+            format: vt.VK_FORMAT_D32_SFLOAT,
+            samples: vt.VK_SAMPLE_COUNT_1_BIT,
+            loadOp: depth_load,
+            storeOp: vt.VK_ATTACHMENT_STORE_OP_STORE,
+            stencilLoadOp: vt.VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            stencilStoreOp: vt.VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            initialLayout: depth_initial_layout,
+            finalLayout: vt.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+        }
+    ];
+    var vt.VkAttachmentReference color_ref = vt.VkAttachmentReference {
+        attachment: 0 as uint32,
+        layout: vt.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+    };
+    var vt.VkAttachmentReference depth_ref = vt.VkAttachmentReference {
+        attachment: 1 as uint32,
+        layout: vt.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+    };
+    @Nullable var ptr vt.VkAttachmentReference depth_ref_ptr = nullptr;
+    var uint32 attachment_count = 1 as uint32;
+    if (with_depth) {
+        depth_ref_ptr = &depth_ref;
+        attachment_count = 2 as uint32;
+    }
+    var vt.VkSubpassDescription subpass = vt.VkSubpassDescription {
+        flags: 0 as uint32,
+        pipelineBindPoint: vt.VK_PIPELINE_BIND_POINT_GRAPHICS,
+        inputAttachmentCount: 0 as uint32,
+        pInputAttachments: nullptr,
+        colorAttachmentCount: 1 as uint32,
+        pColorAttachments: &color_ref,
+        pResolveAttachments: nullptr,
+        pDepthStencilAttachment: depth_ref_ptr,
+        preserveAttachmentCount: 0 as uint32,
+        pPreserveAttachments: nullptr
+    };
+    var uint32 stage_mask = vt.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    var uint32 access_mask = vt.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    if (with_depth) {
+        stage_mask = stage_mask | vt.VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+            vt.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        access_mask = access_mask | vt.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    }
+    var vt.VkSubpassDependency dep = vt.VkSubpassDependency {
+        srcSubpass: vt.VK_SUBPASS_EXTERNAL,
+        dstSubpass: 0 as uint32,
+        srcStageMask: stage_mask,
+        dstStageMask: stage_mask,
+        srcAccessMask: 0 as uint32,
+        dstAccessMask: access_mask,
+        dependencyFlags: 0 as uint32
+    };
+    var vt.VkRenderPassCreateInfo rp_info = vt.VkRenderPassCreateInfo {
+        sType: vt.VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+        pNext: nullptr,
+        flags: 0 as uint32,
+        attachmentCount: attachment_count,
+        pAttachments: &atts[0],
+        subpassCount: 1 as uint32,
+        pSubpasses: &subpass,
+        dependencyCount: 1 as uint32,
+        pDependencies: &dep
+    };
+    @Nullable var vt.VkRenderPass rp = nullptr;
+    let vk.PFN_vkCreateRenderPass fn_rp = (*dev).dispatch.pfn_create_render_pass;
+    let int32 rp_result = fn_rp((*dev).device, &rp_info, nullptr, &rp) as int32;
+    if (rp_result != vt.VK_SUCCESS || rp == nullptr) {
+        out.error_kind = map_creation_error(rp_result);
+        return out;
+    }
+    var vt.VkImageView[2] fb_views = [color_view, depth_view];
+    var vt.VkFramebufferCreateInfo fb_info = vt.VkFramebufferCreateInfo {
+        sType: vt.VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
+        pNext: nullptr,
+        flags: 0 as uint32,
+        renderPass: rp,
+        attachmentCount: attachment_count,
+        pAttachments: &fb_views[0],
+        width: width as uint32,
+        height: height as uint32,
+        layers: 1 as uint32
+    };
+    @Nullable var vt.VkFramebuffer fb = nullptr;
+    let vk.PFN_vkCreateFramebuffer fn_fb = (*dev).dispatch.pfn_create_framebuffer;
+    let int32 fb_result = fn_fb((*dev).device, &fb_info, nullptr, &fb) as int32;
+    if (fb_result != vt.VK_SUCCESS || fb == nullptr) {
+        let vk.PFN_vkDestroyRenderPass fn_destroy_rp = (*dev).dispatch.pfn_destroy_render_pass;
+        fn_destroy_rp((*dev).device, rp, nullptr);
+        out.error_kind = map_creation_error(fb_result);
+        return out;
+    }
+    out.render_pass = rp;
+    out.framebuffer = fb;
+    out.error_kind = GFX_ERR_NONE;
+    out.error_code = 0 as int32;
+    return out;
+}
+
+void function command_encoder_reset(borrow mut ptr GfxCommandEncoderState state) {
+    (*state).device_owner = nullptr;
+    (*state).device = nullptr;
+    (*state).dispatch = empty_device_dispatch();
+    (*state).ext = empty_device_ext();
+    (*state).cmd = nullptr;
+    (*state).fence = nullptr;
+    (*state).alive = false;
+    (*state).destroyed = false;
+    (*state).recording = false;
+    (*state).ended = false;
+    (*state).submitted = false;
+    (*state).completed = false;
+    (*state).submit_failed = false;
+    (*state).in_render_pass = false;
+    (*state).pass_count = 0 as int32;
+    (*state).active_pass = (0 - 1) as int32;
+    (*state).active_color_format = GFX_IMAGE_FORMAT_RGBA8_UNORM;
+    (*state).active_uses_depth = false;
+    (*state).active_width = 0 as int32;
+    (*state).active_height = 0 as int32;
+    (*state).pipeline_owner = nullptr;
+    (*state).pipeline = nullptr;
+    (*state).pipeline_layout = nullptr;
+    (*state).pipeline_push_constant_size = 0 as uint32;
+    (*state).pipeline_set_count = 0 as int32;
+    (*state).pipeline_set_serials[0] = 0 as uint64;
+    (*state).pipeline_set_serials[1] = 0 as uint64;
+    (*state).pipeline_set_serials[2] = 0 as uint64;
+    (*state).pipeline_vertex_mask = 0 as uint32;
+    (*state).index_owner = nullptr;
+    (*state).index_buffer = nullptr;
+    (*state).index_offset = 0 as uint64;
+    (*state).index_size = 0 as uint64;
+    (*state).index_type = GFX_VK_INDEX_TYPE_UINT16;
+    (*state).index_bound = false;
+    let GfxEncoderRenderPassEntry empty_pass = empty_encoder_pass_entry();
+    var int pi = 0;
+    while (pi < (GFX_MAX_ENCODER_RENDER_PASSES as int)) {
+        (*state).passes[pi] = empty_pass;
+        pi = pi + 1;
+    }
+    let GfxEncoderSetBinding empty_set = empty_encoder_set_binding();
+    var int si = 0;
+    while (si < (GFX_MAX_ENCODER_SETS as int)) {
+        (*state).sets[si] = empty_set;
+        si = si + 1;
+    }
+    let GfxEncoderVertexBinding empty_vertex = empty_encoder_vertex_binding();
+    var int vi = 0;
+    while (vi < (GFX_MAX_ENCODER_VERTEX_BINDINGS as int)) {
+        (*state).vertex_buffers[vi] = empty_vertex;
+        vi = vi + 1;
+    }
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+void function command_encoder_clear_error(borrow mut ptr GfxCommandEncoderState state) {
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+int32 function command_encoder_fail(
+    borrow mut ptr GfxCommandEncoderState state,
+    int32 kind,
+    int32 code
+) {
+    (*state).error_kind = kind;
+    (*state).error_code = code;
+    return kind;
+}
+
+public int32 function command_encoder_fail_invalid_state(
+    borrow mut ptr GfxCommandEncoderState state
+) {
+    return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+}
+
+// Clears per-pass bindings. Render-pass entries are retained for teardown.
+void function encoder_reset_tracking(borrow mut ptr GfxCommandEncoderState state) {
+    let GfxEncoderSetBinding empty_set = empty_encoder_set_binding();
+    var int si = 0;
+    while (si < (GFX_MAX_ENCODER_SETS as int)) {
+        (*state).sets[si] = empty_set;
+        si = si + 1;
+    }
+    let GfxEncoderVertexBinding empty_vertex = empty_encoder_vertex_binding();
+    var int vi = 0;
+    while (vi < (GFX_MAX_ENCODER_VERTEX_BINDINGS as int)) {
+        (*state).vertex_buffers[vi] = empty_vertex;
+        vi = vi + 1;
+    }
+    (*state).index_owner = nullptr;
+    (*state).index_buffer = nullptr;
+    (*state).index_offset = 0 as uint64;
+    (*state).index_size = 0 as uint64;
+    (*state).index_type = GFX_VK_INDEX_TYPE_UINT16;
+    (*state).index_bound = false;
+    (*state).pipeline_owner = nullptr;
+    (*state).pipeline = nullptr;
+    (*state).pipeline_layout = nullptr;
+    (*state).pipeline_push_constant_size = 0 as uint32;
+    (*state).pipeline_set_count = 0 as int32;
+    (*state).pipeline_set_serials[0] = 0 as uint64;
+    (*state).pipeline_set_serials[1] = 0 as uint64;
+    (*state).pipeline_set_serials[2] = 0 as uint64;
+    (*state).pipeline_vertex_mask = 0 as uint32;
+}
+
+// Attachment layouts are updated only after the submission fence has been
+// verified.
+void function encoder_apply_image_layouts(borrow mut ptr GfxCommandEncoderState state) {
+    var int i = 0;
+    while (i < ((*state).pass_count as int)) {
+        let GfxEncoderRenderPassEntry entry = (*state).passes[i];
+        if (entry.color_image_owner != nullptr) {
+            var ptr GfxImageState color_img = entry.color_image_owner as ptr GfxImageState;
+            if (image_is_valid(color_img) && (*color_img).device == (*state).device) {
+                (*color_img).layout = vt.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            }
+        }
+        if (entry.uses_depth && entry.depth_image_owner != nullptr) {
+            var ptr GfxImageState depth_img = entry.depth_image_owner as ptr GfxImageState;
+            if (image_is_valid(depth_img) && (*depth_img).device == (*state).device) {
+                (*depth_img).layout = vt.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            }
+        }
+        i = i + 1;
+    }
+}
+
+void function encoder_destroy_pass_objects(borrow mut ptr GfxCommandEncoderState state) {
+    var int i = 0;
+    while (i < ((*state).pass_count as int)) {
+        let vt.VkFramebuffer fb = (*state).passes[i].framebuffer;
+        let vt.VkRenderPass rp = (*state).passes[i].render_pass;
+        if (fb != nullptr && (*state).dispatch.pfn_destroy_framebuffer != nullptr) {
+            (*state).dispatch.pfn_destroy_framebuffer((*state).device, fb, nullptr);
+        }
+        if (rp != nullptr && (*state).dispatch.pfn_destroy_render_pass != nullptr) {
+            (*state).dispatch.pfn_destroy_render_pass((*state).device, rp, nullptr);
+        }
+        (*state).passes[i] = empty_encoder_pass_entry();
+        i = i + 1;
+    }
+}
+
+public void function command_encoder_init_invalid(
+    borrow mut ptr GfxCommandEncoderState state
+) {
+    command_encoder_reset(state);
+    (*state).destroyed = true;
+    (*state).error_kind = GFX_ERR_INVALID_STATE;
+    (*state).error_code = 0 as int32;
+}
+
+public void function command_encoder_init(
+    borrow mut ptr GfxCommandEncoderState state,
+    borrow mut ptr GfxDeviceState device
+) {
+    command_encoder_reset(state);
+    if (!device_is_valid(device)) {
+        command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    if ((*device).dispatch.pfn_begin_command_buffer == nullptr ||
+        (*device).dispatch.pfn_end_command_buffer == nullptr ||
+        (*device).ext.pfn_free_command_buffers == nullptr ||
+        (*device).ext.pfn_allocate_command_buffers == nullptr) {
+        command_encoder_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+        return;
+    }
+    @Nullable var vt.VkCommandBuffer cmd = nullptr;
+    let int32 alloc_err = raw_alloc_command(device, &cmd);
+    if (alloc_err != GFX_ERR_NONE || cmd == nullptr) {
+        var int32 kind = alloc_err;
+        if (kind == GFX_ERR_UNKNOWN) { kind = GFX_ERR_OUT_OF_MEMORY; }
+        command_encoder_fail(state, kind, 0 as int32);
+        return;
+    }
+    (*state).device_owner = (&*device) as ptr void;
+    (*state).device = (*device).device;
+    (*state).dispatch = (*device).dispatch;
+    (*state).ext = (*device).ext;
+    (*state).cmd = cmd;
+    (*state).alive = true;
+    (*state).destroyed = false;
+    (*state).recording = true;
+    (*state).ended = false;
+    (*state).submitted = false;
+    (*state).completed = false;
+    (*state).submit_failed = false;
+    (*state).in_render_pass = false;
+    (*state).pass_count = 0 as int32;
+    (*state).active_pass = (0 - 1) as int32;
+    command_encoder_clear_error(state);
+}
+
+bool function command_encoder_is_valid(borrow ptr GfxCommandEncoderState state) {
+    if (!(*state).alive || (*state).destroyed || (*state).device_owner == nullptr ||
+        (*state).device == nullptr) {
+        return false;
+    }
+    var ptr GfxDeviceState dev = (*state).device_owner as ptr GfxDeviceState;
+    if (!device_is_valid(dev)) {
+        return false;
+    }
+    return (*dev).device == (*state).device;
+}
+
+int32 function command_encoder_check_live(borrow mut ptr GfxCommandEncoderState state) {
+    if ((*state).alive && !(*state).destroyed && (*state).device_owner != nullptr &&
+        (*state).device != nullptr) {
+        var ptr GfxDeviceState dev = (*state).device_owner as ptr GfxDeviceState;
+        if (!device_is_valid(dev)) {
+            return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        }
+        if ((*dev).device != (*state).device) {
+            return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        }
+        return GFX_ERR_NONE;
+    }
+    return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+}
+
+int32 function command_encoder_check_recording(borrow mut ptr GfxCommandEncoderState state) {
+    let int32 live_err = command_encoder_check_live(state);
+    if (live_err != GFX_ERR_NONE) {
+        return live_err;
+    }
+    if (!(*state).recording || (*state).ended || (*state).completed ||
+        (*state).submit_failed || (*state).cmd == nullptr) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    return GFX_ERR_NONE;
+}
+
+int32 function command_encoder_check_in_pass(borrow mut ptr GfxCommandEncoderState state) {
+    let int32 rec_err = command_encoder_check_recording(state);
+    if (rec_err != GFX_ERR_NONE) {
+        return rec_err;
+    }
+    if (!(*state).in_render_pass) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    return GFX_ERR_NONE;
+}
+
+// Resolved depth-attachment information passed by value so the no-depth entry
+// point never has to hand a second aliased view pointer to the same call.
+public struct GfxEncoderDepthInput {
+    public vt.VkImageView native_view;
+    public ptr void owner;
+    public bool present;
+}
+
+void function encoder_begin_pass(
+    borrow mut ptr GfxCommandEncoderState state,
+    borrow ptr GfxImageViewState color_view,
+    GfxEncoderDepthInput depth,
+    borrow ptr GfxRenderPassIn desc,
+    bool with_depth
+) {
+    let int32 rec_err = command_encoder_check_recording(state);
+    if (rec_err != GFX_ERR_NONE) {
+        return;
+    }
+    if ((*state).in_render_pass) {
+        command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    if ((*state).pass_count >= GFX_MAX_ENCODER_RENDER_PASSES) {
+        command_encoder_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+        return;
+    }
+    if (color_view == nullptr || !image_view_is_valid(color_view)) {
+        command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    if ((*color_view).device != (*state).device ||
+        (*color_view).device_owner != (*state).device_owner) {
+        command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    if ((*desc).use_depth != with_depth) {
+        command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    if (image_format_is_depth((*color_view).format) ||
+        image_format_vk((*color_view).format) < (0 as int32) ||
+        (*color_view).width <= (0 as int32) ||
+        (*color_view).height <= (0 as int32)) {
+        command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    var ptr GfxImageState color_img = (*color_view).image_owner as ptr GfxImageState;
+    if (color_img == nullptr || !image_is_valid(color_img)) {
+        command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    if ((*color_img).device != (*state).device ||
+        (*color_img).device_owner != (*state).device_owner) {
+        command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    var int32 color_initial = (*color_img).layout;
+    var int32 depth_initial = vt.VK_IMAGE_LAYOUT_UNDEFINED;
+    let ptr void color_owner = (&*color_img) as ptr void;
+    var ptr void depth_owner = color_owner;
+    var vt.VkImageView depth_native = (*color_view).view;
+    if (with_depth) {
+        if (!depth.present || depth.owner == nullptr) {
+            command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+            return;
+        }
+        let ptr GfxImageState d_img = depth.owner as ptr GfxImageState;
+        if (!image_is_valid(d_img)) {
+            command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+            return;
+        }
+        if ((*d_img).device != (*state).device ||
+            (*d_img).device_owner != (*state).device_owner) {
+            command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+            return;
+        }
+        if ((*d_img).format != GFX_IMAGE_FORMAT_DEPTH32_FLOAT ||
+            (*d_img).width != (*color_view).width ||
+            (*d_img).height != (*color_view).height) {
+            command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+            return;
+        }
+        depth_owner = (&*d_img) as ptr void;
+        depth_initial = (*d_img).layout;
+        depth_native = depth.native_view;
+    }
+    var bool color_seen = false;
+    var bool depth_seen = false;
+    var int scan = 0;
+    while (scan < ((*state).pass_count as int)) {
+        let GfxEncoderRenderPassEntry entry = (*state).passes[scan];
+        if (entry.color_image_owner == color_owner) {
+            color_seen = true;
+        }
+        if (with_depth && entry.uses_depth && entry.depth_image_owner == depth_owner) {
+            depth_seen = true;
+        }
+        scan = scan + 1;
+    }
+    if (color_seen) {
+        color_initial = vt.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    }
+    if (depth_seen) {
+        depth_initial = vt.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    }
+    let ptr void owner = (*state).device_owner;
+    var ptr GfxDeviceState dev = owner as ptr GfxDeviceState;
+    let GfxEncoderPassCreated created = encoder_create_pass(
+        dev,
+        (*color_view).format,
+        (*color_view).view,
+        depth_native,
+        with_depth,
+        (*desc).clear_color,
+        (*desc).clear_depth_enabled,
+        color_initial,
+        depth_initial,
+        (*color_view).width,
+        (*color_view).height
+    );
+    if (created.error_kind != GFX_ERR_NONE) {
+        command_encoder_fail(state, created.error_kind, created.error_code);
+        return;
+    }
+    let int idx = (*state).pass_count as int;
+    (*state).passes[idx] = GfxEncoderRenderPassEntry {
+        render_pass: created.render_pass,
+        framebuffer: created.framebuffer,
+        color_image_owner: color_owner,
+        depth_image_owner: depth_owner,
+        color_format: (*color_view).format,
+        uses_depth: with_depth,
+        width: (*color_view).width,
+        height: (*color_view).height
+    };
+    (*state).active_pass = (*state).pass_count;
+    (*state).pass_count = (*state).pass_count + (1 as int32);
+    (*state).in_render_pass = true;
+    (*state).active_color_format = (*color_view).format;
+    (*state).active_uses_depth = with_depth;
+    (*state).active_width = (*color_view).width;
+    (*state).active_height = (*color_view).height;
+    encoder_reset_tracking(state);
+
+    var vt.VkClearValue[2] clears = [
+        vt.VkClearValue {
+            r: (*desc).clear_r,
+            g: (*desc).clear_g,
+            b: (*desc).clear_b,
+            a: (*desc).clear_a
+        },
+        vt.VkClearValue {
+            r: (*desc).clear_depth_value,
+            g: 0.0 as float,
+            b: 0.0 as float,
+            a: 0.0 as float
+        }
+    ];
+    var uint32 clear_count = 1 as uint32;
+    if (with_depth) {
+        clear_count = 2 as uint32;
+    }
+    var vt.VkRect2D area = vt.VkRect2D {
+        offset: vt.VkOffset2D { x: 0 as int32, y: 0 as int32 },
+        extent: vt.VkExtent2D {
+            width: (*state).active_width as uint32,
+            height: (*state).active_height as uint32
+        }
+    };
+    var vt.VkRenderPassBeginInfo begin_info = vt.VkRenderPassBeginInfo {
+        sType: vt.VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+        pNext: nullptr,
+        renderPass: created.render_pass,
+        framebuffer: created.framebuffer,
+        renderArea: area,
+        clearValueCount: clear_count,
+        pClearValues: &clears[0]
+    };
+    let vk.PFN_vkCmdBeginRenderPass fn_begin_pass = (*state).dispatch.pfn_cmd_begin_render_pass;
+    fn_begin_pass((*state).cmd, &begin_info, vt.VK_SUBPASS_CONTENTS_INLINE);
+    var vt.VkViewport vp = vt.VkViewport {
+        x: 0.0 as float,
+        y: 0.0 as float,
+        width: (*state).active_width as float,
+        height: (*state).active_height as float,
+        minDepth: 0.0 as float,
+        maxDepth: 1.0 as float
+    };
+    let vk.PFN_vkCmdSetViewport fn_vp = (*state).dispatch.pfn_cmd_set_viewport;
+    fn_vp((*state).cmd, 0 as uint32, 1 as uint32, &vp);
+    var vt.VkRect2D sc = vt.VkRect2D {
+        offset: vt.VkOffset2D { x: 0 as int32, y: 0 as int32 },
+        extent: vt.VkExtent2D {
+            width: (*state).active_width as uint32,
+            height: (*state).active_height as uint32
+        }
+    };
+    let vk.PFN_vkCmdSetScissor fn_sc = (*state).dispatch.pfn_cmd_set_scissor;
+    fn_sc((*state).cmd, 0 as uint32, 1 as uint32, &sc);
+    command_encoder_clear_error(state);
+}
+
+public void function command_encoder_begin_render_pass(
+    borrow mut ptr GfxCommandEncoderState state,
+    borrow ptr GfxImageViewState color_view,
+    borrow ptr GfxRenderPassIn desc
+) {
+    let GfxEncoderDepthInput depth = GfxEncoderDepthInput {
+        native_view: nullptr,
+        owner: nullptr,
+        present: false
+    };
+    encoder_begin_pass(state, color_view, depth, desc, false);
+}
+
+public void function command_encoder_begin_render_pass_with_depth(
+    borrow mut ptr GfxCommandEncoderState state,
+    borrow ptr GfxImageViewState color_view,
+    borrow ptr GfxImageViewState depth_view,
+    borrow ptr GfxRenderPassIn desc
+) {
+    var GfxEncoderDepthInput depth = GfxEncoderDepthInput {
+        native_view: nullptr,
+        owner: nullptr,
+        present: false
+    };
+    if (image_view_is_valid(depth_view)) {
+        depth.native_view = (*depth_view).view;
+        depth.owner = (*depth_view).image_owner;
+        depth.present = true;
+    }
+    encoder_begin_pass(state, color_view, depth, desc, true);
+}
+
+public int32 function command_encoder_end_render_pass(
+    borrow mut ptr GfxCommandEncoderState state
+) {
+    let int32 err = command_encoder_check_in_pass(state);
+    if (err != GFX_ERR_NONE) {
+        return err;
+    }
+    let vk.PFN_vkCmdEndRenderPass fn_end_pass = (*state).dispatch.pfn_cmd_end_render_pass;
+    fn_end_pass((*state).cmd);
+    (*state).in_render_pass = false;
+    (*state).active_pass = (0 - 1) as int32;
+    (*state).active_color_format = GFX_IMAGE_FORMAT_RGBA8_UNORM;
+    (*state).active_uses_depth = false;
+    (*state).active_width = 0 as int32;
+    (*state).active_height = 0 as int32;
+    encoder_reset_tracking(state);
+    command_encoder_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+public int32 function command_encoder_bind_pipeline(
+    borrow mut ptr GfxCommandEncoderState state,
+    borrow mut ptr GfxPipelineState pipeline
+) {
+    let int32 err = command_encoder_check_in_pass(state);
+    if (err != GFX_ERR_NONE) {
+        return err;
+    }
+    if (pipeline == nullptr || !pipeline_is_valid(pipeline)) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*pipeline).device != (*state).device ||
+        (*pipeline).device_owner != (*state).device_owner) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if ((*pipeline).color_format != (*state).active_color_format ||
+        (*pipeline).uses_depth != (*state).active_uses_depth) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    var int si = 0;
+    while (si < ((*pipeline).set_count as int)) {
+        let GfxEncoderSetBinding binding = (*state).sets[si];
+        if (!binding.bound || binding.owner == nullptr || binding.set == nullptr) {
+            return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        }
+        var ptr GfxBindGroupState group = binding.owner as ptr GfxBindGroupState;
+        if (!bind_group_is_valid(group)) {
+            return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        }
+        if ((*group).device != (*state).device ||
+            (*group).device_owner != (*state).device_owner) {
+            return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        }
+        if (binding.serial != (*pipeline).set_serials[si]) {
+            return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        }
+        si = si + 1;
+    }
+    let vk.PFN_vkCmdBindPipeline fn_bind = (*state).dispatch.pfn_cmd_bind_pipeline;
+    fn_bind((*state).cmd, vt.VK_PIPELINE_BIND_POINT_GRAPHICS, (*pipeline).pipeline);
+    (*state).pipeline_owner = (&*pipeline) as ptr void;
+    (*state).pipeline = (*pipeline).pipeline;
+    (*state).pipeline_layout = (*pipeline).vk_layout;
+    (*state).pipeline_push_constant_size = (*pipeline).push_constant_size;
+    (*state).pipeline_set_count = (*pipeline).set_count;
+    (*state).pipeline_set_serials[0] = (*pipeline).set_serials[0];
+    (*state).pipeline_set_serials[1] = (*pipeline).set_serials[1];
+    (*state).pipeline_set_serials[2] = (*pipeline).set_serials[2];
+    (*state).pipeline_vertex_mask = (*pipeline).vertex_binding_mask;
+    var int ri = 0;
+    while (ri < ((*state).pipeline_set_count as int)) {
+        var vt.VkDescriptorSet one = (*state).sets[ri].set;
+        let vk_ext.GfxPfnCmdBindDescriptorSets fn_sets =
+            (*state).ext.pfn_cmd_bind_descriptor_sets;
+        fn_sets(
+            (*state).cmd,
+            vt.VK_PIPELINE_BIND_POINT_GRAPHICS,
+            (*state).pipeline_layout,
+            ri as uint32,
+            1 as uint32,
+            &one,
+            0 as uint32,
+            nullptr
+        );
+        ri = ri + 1;
+    }
+    command_encoder_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+public int32 function command_encoder_bind_group(
+    borrow mut ptr GfxCommandEncoderState state,
+    uint32 set_index,
+    borrow mut ptr GfxBindGroupState group
+) {
+    let int32 err = command_encoder_check_in_pass(state);
+    if (err != GFX_ERR_NONE) {
+        return err;
+    }
+    if (group == nullptr || !bind_group_is_valid(group)) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*group).device != (*state).device ||
+        (*group).device_owner != (*state).device_owner) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if (set_index >= (GFX_MAX_ENCODER_SETS as uint32)) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if ((*group).set_index != set_index) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if ((*state).pipeline_owner != nullptr) {
+        if (set_index >= ((*state).pipeline_set_count as uint32)) {
+            return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        }
+        let int pidx = set_index as int;
+        if ((*group).serial != (*state).pipeline_set_serials[pidx]) {
+            return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        }
+    }
+    let int idx = set_index as int;
+    (*state).sets[idx] = GfxEncoderSetBinding {
+        owner: (&*group) as ptr void,
+        set: (*group).descriptor_set,
+        serial: (*group).serial,
+        bound: true
+    };
+    if ((*state).pipeline_owner != nullptr) {
+        var vt.VkDescriptorSet one = (*group).descriptor_set;
+        let vk_ext.GfxPfnCmdBindDescriptorSets fn_sets =
+            (*state).ext.pfn_cmd_bind_descriptor_sets;
+        fn_sets(
+            (*state).cmd,
+            vt.VK_PIPELINE_BIND_POINT_GRAPHICS,
+            (*state).pipeline_layout,
+            set_index,
+            1 as uint32,
+            &one,
+            0 as uint32,
+            nullptr
+        );
+    }
+    command_encoder_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+public int32 function command_encoder_bind_vertex_buffer(
+    borrow mut ptr GfxCommandEncoderState state,
+    uint32 binding,
+    borrow mut ptr GfxBufferState buffer,
+    uint64 offset
+) {
+    let int32 err = command_encoder_check_in_pass(state);
+    if (err != GFX_ERR_NONE) {
+        return err;
+    }
+    if (buffer == nullptr || !buffer_is_valid(buffer)) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*buffer).device != (*state).device ||
+        (*buffer).device_owner != (*state).device_owner) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if ((*buffer).kind != GFX_BUFFER_KIND_VERTEX) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if (binding >= (GFX_MAX_ENCODER_VERTEX_BINDINGS as uint32)) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if (offset >= (*buffer).size) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    var vt.VkBuffer one = (*buffer).buffer;
+    var uint64 one_offset = offset;
+    let vk_ext.GfxPfnCmdBindVertexBuffers fn_bind =
+        (*state).ext.pfn_cmd_bind_vertex_buffers;
+    fn_bind((*state).cmd, binding, 1 as uint32, &one, &one_offset);
+    let int idx = binding as int;
+    (*state).vertex_buffers[idx] = GfxEncoderVertexBinding {
+        owner: (&*buffer) as ptr void,
+        buffer: (*buffer).buffer,
+        offset: offset,
+        size: (*buffer).size,
+        bound: true
+    };
+    command_encoder_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+public int32 function command_encoder_bind_index_buffer(
+    borrow mut ptr GfxCommandEncoderState state,
+    borrow mut ptr GfxBufferState buffer,
+    uint64 offset,
+    int32 index_type
+) {
+    let int32 err = command_encoder_check_in_pass(state);
+    if (err != GFX_ERR_NONE) {
+        return err;
+    }
+    if (buffer == nullptr || !buffer_is_valid(buffer)) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*buffer).device != (*state).device ||
+        (*buffer).device_owner != (*state).device_owner) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if ((*buffer).kind != GFX_BUFFER_KIND_INDEX) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if (index_type != GFX_VK_INDEX_TYPE_UINT16 &&
+        index_type != GFX_VK_INDEX_TYPE_UINT32) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    var uint64 stride = 2 as uint64;
+    if (index_type == GFX_VK_INDEX_TYPE_UINT32) {
+        stride = 4 as uint64;
+    }
+    if (offset >= (*buffer).size || (offset % stride) != (0 as uint64)) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    let vk_ext.GfxPfnCmdBindIndexBuffer fn_bind = (*state).ext.pfn_cmd_bind_index_buffer;
+    fn_bind((*state).cmd, (*buffer).buffer, offset, index_type);
+    (*state).index_owner = (&*buffer) as ptr void;
+    (*state).index_buffer = (*buffer).buffer;
+    (*state).index_offset = offset;
+    (*state).index_size = (*buffer).size - offset;
+    (*state).index_type = index_type;
+    (*state).index_bound = true;
+    command_encoder_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+public int32 function command_encoder_set_viewport(
+    borrow mut ptr GfxCommandEncoderState state,
+    float x,
+    float y,
+    float width,
+    float height,
+    float min_depth,
+    float max_depth
+) {
+    let int32 err = command_encoder_check_in_pass(state);
+    if (err != GFX_ERR_NONE) {
+        return err;
+    }
+    if (!(width > (0.0 as float)) || !(height > (0.0 as float))) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if (min_depth < (0.0 as float) || min_depth > (1.0 as float) ||
+        max_depth < (0.0 as float) || max_depth > (1.0 as float)) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if (min_depth > max_depth) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    var vt.VkViewport vp = vt.VkViewport {
+        x: x,
+        y: y,
+        width: width,
+        height: height,
+        minDepth: min_depth,
+        maxDepth: max_depth
+    };
+    let vk.PFN_vkCmdSetViewport fn_vp = (*state).dispatch.pfn_cmd_set_viewport;
+    fn_vp((*state).cmd, 0 as uint32, 1 as uint32, &vp);
+    command_encoder_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+public int32 function command_encoder_set_scissor(
+    borrow mut ptr GfxCommandEncoderState state,
+    int32 x,
+    int32 y,
+    int32 width,
+    int32 height
+) {
+    let int32 err = command_encoder_check_in_pass(state);
+    if (err != GFX_ERR_NONE) {
+        return err;
+    }
+    if (x < (0 as int32) || y < (0 as int32) ||
+        width <= (0 as int32) || height <= (0 as int32)) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if (width > (*state).active_width || height > (*state).active_height ||
+        x > (*state).active_width - width || y > (*state).active_height - height) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    var vt.VkRect2D sc = vt.VkRect2D {
+        offset: vt.VkOffset2D { x: x, y: y },
+        extent: vt.VkExtent2D { width: width as uint32, height: height as uint32 }
+    };
+    let vk.PFN_vkCmdSetScissor fn_sc = (*state).dispatch.pfn_cmd_set_scissor;
+    fn_sc((*state).cmd, 0 as uint32, 1 as uint32, &sc);
+    command_encoder_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+public int32 function command_encoder_push_constants(
+    borrow mut ptr GfxCommandEncoderState state,
+    uint32 offset,
+    uint32 size,
+    borrow ptr uint8 data
+) {
+    let int32 err = command_encoder_check_in_pass(state);
+    if (err != GFX_ERR_NONE) {
+        return err;
+    }
+    if ((*state).pipeline_owner == nullptr || (*state).pipeline == nullptr) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if (data == nullptr || size == (0 as uint32) ||
+        (size % (4 as uint32)) != (0 as uint32) ||
+        (offset % (4 as uint32)) != (0 as uint32)) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if (offset > (*state).pipeline_push_constant_size ||
+        size > (*state).pipeline_push_constant_size - offset) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    var ptr void data_ptr = data as ptr void;
+    let vk.PFN_vkCmdPushConstants fn_push = (*state).dispatch.pfn_cmd_push_constants;
+    fn_push(
+        (*state).cmd,
+        (*state).pipeline_layout,
+        vt.VK_SHADER_STAGE_VERTEX_BIT | vt.VK_SHADER_STAGE_FRAGMENT_BIT,
+        offset,
+        size,
+        data_ptr
+    );
+    command_encoder_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+// Validates the state required by any draw: an active render pass, a live
+// pipeline compatible with that pass, every required bind group complete and
+// live, and every required vertex binding present and live.
+int32 function command_encoder_prepare_draw(borrow mut ptr GfxCommandEncoderState state) {
+    let int32 err = command_encoder_check_in_pass(state);
+    if (err != GFX_ERR_NONE) {
+        return err;
+    }
+    if ((*state).pipeline_owner == nullptr || (*state).pipeline == nullptr) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    var ptr GfxPipelineState pipeline = (*state).pipeline_owner as ptr GfxPipelineState;
+    if (!pipeline_is_valid(pipeline)) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*pipeline).color_format != (*state).active_color_format ||
+        (*pipeline).uses_depth != (*state).active_uses_depth) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    var int si = 0;
+    while (si < ((*state).pipeline_set_count as int)) {
+        let GfxEncoderSetBinding binding = (*state).sets[si];
+        if (!binding.bound || binding.owner == nullptr || binding.set == nullptr) {
+            return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        }
+        var ptr GfxBindGroupState group = binding.owner as ptr GfxBindGroupState;
+        if (!bind_group_is_valid(group) || !bind_group_is_complete(group)) {
+            return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        }
+        si = si + 1;
+    }
+    var int vi = 0;
+    while (vi < (GFX_MAX_ENCODER_VERTEX_BINDINGS as int)) {
+        let uint32 bit = (1 as uint32) << (vi as uint32);
+        if (((*state).pipeline_vertex_mask & bit) != (0 as uint32)) {
+            let GfxEncoderVertexBinding vb = (*state).vertex_buffers[vi];
+            if (!vb.bound || vb.owner == nullptr || vb.buffer == nullptr) {
+                return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+            }
+            var ptr GfxBufferState buf = vb.owner as ptr GfxBufferState;
+            if (!buffer_is_valid(buf)) {
+                return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+            }
+            if ((*buf).kind != GFX_BUFFER_KIND_VERTEX || vb.offset >= vb.size) {
+                return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+            }
+        }
+        vi = vi + 1;
+    }
+    return GFX_ERR_NONE;
+}
+
+public int32 function command_encoder_draw(
+    borrow mut ptr GfxCommandEncoderState state,
+    uint32 vertex_count,
+    uint32 instance_count,
+    uint32 first_vertex,
+    uint32 first_instance
+) {
+    let int32 err = command_encoder_prepare_draw(state);
+    if (err != GFX_ERR_NONE) {
+        return err;
+    }
+    let vk.PFN_vkCmdDraw fn_draw = (*state).dispatch.pfn_cmd_draw;
+    fn_draw(
+        (*state).cmd,
+        vertex_count,
+        instance_count,
+        first_vertex,
+        first_instance
+    );
+    command_encoder_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+public int32 function command_encoder_draw_indexed(
+    borrow mut ptr GfxCommandEncoderState state,
+    uint32 index_count,
+    uint32 instance_count,
+    uint32 first_index,
+    int32 vertex_offset,
+    uint32 first_instance
+) {
+    let int32 err = command_encoder_prepare_draw(state);
+    if (err != GFX_ERR_NONE) {
+        return err;
+    }
+    if (!(*state).index_bound || (*state).index_owner == nullptr ||
+        (*state).index_buffer == nullptr) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    var ptr GfxBufferState idx_buf = (*state).index_owner as ptr GfxBufferState;
+    if (!buffer_is_valid(idx_buf)) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*idx_buf).kind != GFX_BUFFER_KIND_INDEX) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    var uint64 stride = 2 as uint64;
+    if ((*state).index_type == GFX_VK_INDEX_TYPE_UINT32) {
+        stride = 4 as uint64;
+    }
+    let uint64 first = first_index as uint64;
+    let uint64 count = index_count as uint64;
+    let uint64 needed = (first + count) * stride;
+    if (needed > (*state).index_size) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    let vk_ext.GfxPfnCmdDrawIndexed fn_draw = (*state).ext.pfn_cmd_draw_indexed;
+    fn_draw(
+        (*state).cmd,
+        index_count,
+        instance_count,
+        first_index,
+        vertex_offset,
+        first_instance
+    );
+    command_encoder_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+public int32 function command_encoder_end(borrow mut ptr GfxCommandEncoderState state) {
+    let int32 err = command_encoder_check_recording(state);
+    if (err != GFX_ERR_NONE) {
+        return err;
+    }
+    if ((*state).in_render_pass) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    let vk_ext.GfxPfnEndCommandBuffer fn_end = (*state).ext.pfn_end_command_buffer;
+    let int32 end_result = fn_end((*state).cmd);
+    (*state).recording = false;
+    if (end_result != vt.VK_SUCCESS) {
+        let int32 mapped = map_creation_error(end_result);
+        if (mapped == GFX_ERR_UNKNOWN) {
+            return command_encoder_fail(state, GFX_ERR_DEVICE_LOST, 0 as int32);
+        }
+        return command_encoder_fail(state, mapped, 0 as int32);
+    }
+    (*state).ended = true;
+    command_encoder_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+public int32 function command_encoder_submit(borrow mut ptr GfxCommandEncoderState state) {
+    let int32 live_err = command_encoder_check_live(state);
+    if (live_err != GFX_ERR_NONE) {
+        return live_err;
+    }
+    if (!(*state).ended || (*state).submitted || (*state).completed ||
+        (*state).submit_failed || (*state).cmd == nullptr) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    var ptr GfxDeviceState dev = (*state).device_owner as ptr GfxDeviceState;
+    @Nullable var vt.VkFence fence = nullptr;
+    let int32 fence_err = raw_create_fence(dev, &fence);
+    if (fence_err != GFX_ERR_NONE || fence == nullptr) {
+        return command_encoder_fail(state, fence_err, 0 as int32);
+    }
+    let int32 submit_err = raw_submit_command(dev, (*state).cmd, fence);
+    if (submit_err != GFX_ERR_NONE) {
+        raw_destroy_fence(dev, fence);
+        (*state).submit_failed = true;
+        return command_encoder_fail(state, submit_err, 0 as int32);
+    }
+    (*state).fence = fence;
+    (*state).submitted = true;
+    command_encoder_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+public int32 function command_encoder_wait(borrow mut ptr GfxCommandEncoderState state) {
+    let int32 live_err = command_encoder_check_live(state);
+    if (live_err != GFX_ERR_NONE) {
+        return live_err;
+    }
+    if (!(*state).submitted || (*state).completed || (*state).fence == nullptr ||
+        (*state).cmd == nullptr) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    var ptr GfxDeviceState dev = (*state).device_owner as ptr GfxDeviceState;
+    let int32 wait_err = raw_wait_fence(dev, (*state).fence, 0xFFFFFFFFFFFFFFFF as uint64);
+    if (wait_err != GFX_ERR_NONE) {
+        return command_encoder_fail(state, wait_err, 0 as int32);
+    }
+    raw_destroy_fence(dev, (*state).fence);
+    raw_free_command(dev, (*state).cmd);
+    (*state).fence = nullptr;
+    (*state).cmd = nullptr;
+    (*state).completed = true;
+    (*state).ended = true;
+    (*state).recording = false;
+    (*state).in_render_pass = false;
+    (*state).active_pass = (0 - 1) as int32;
+    encoder_apply_image_layouts(state);
+    encoder_reset_tracking(state);
+    command_encoder_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+public int32 function command_encoder_submit_and_wait(
+    borrow mut ptr GfxCommandEncoderState state
+) {
+    let int32 submit_err = command_encoder_submit(state);
+    if (submit_err != GFX_ERR_NONE) {
+        return submit_err;
+    }
+    return command_encoder_wait(state);
+}
+
+public void function command_encoder_destroy(borrow mut ptr GfxCommandEncoderState state) {
+    if ((*state).destroyed) {
+        return;
+    }
+    if ((*state).device_owner != nullptr && (*state).device != nullptr) {
+        var ptr GfxDeviceState dev = (*state).device_owner as ptr GfxDeviceState;
+        if (device_is_valid(dev) && (*dev).device == (*state).device) {
+            if ((*state).submitted && !(*state).completed && (*state).fence != nullptr &&
+                (*state).cmd != nullptr) {
+                let int32 wait_err = raw_wait_fence(
+                    dev, (*state).fence, 0xFFFFFFFFFFFFFFFF as uint64
+                );
+                if (wait_err == GFX_ERR_NONE) {
+                    raw_destroy_fence(dev, (*state).fence);
+                    raw_free_command(dev, (*state).cmd);
+                    (*state).fence = nullptr;
+                    (*state).cmd = nullptr;
+                    (*state).completed = true;
+                    encoder_apply_image_layouts(state);
+                }
+            } else if (!(*state).submitted) {
+                if ((*state).fence != nullptr) {
+                    raw_destroy_fence(dev, (*state).fence);
+                    (*state).fence = nullptr;
+                }
+                if ((*state).cmd != nullptr) {
+                    raw_free_command(dev, (*state).cmd);
+                    (*state).cmd = nullptr;
+                }
+            }
+            if ((*state).completed || !(*state).submitted) {
+                encoder_destroy_pass_objects(state);
+            }
+        }
+    }
+    (*state).destroyed = true;
+    (*state).alive = false;
+    (*state).recording = false;
+    (*state).ended = true;
+    (*state).in_render_pass = false;
+    (*state).active_pass = (0 - 1) as int32;
+    encoder_reset_tracking(state);
+    command_encoder_clear_error(state);
+}
+
+public bool function command_encoder_recording(borrow ptr GfxCommandEncoderState state) {
+    return (*state).recording;
+}
+
+public bool function command_encoder_submitted(borrow ptr GfxCommandEncoderState state) {
+    return (*state).submitted;
+}
+
+public bool function command_encoder_complete(borrow ptr GfxCommandEncoderState state) {
+    return (*state).completed;
+}
+
+public int32 function command_encoder_error_kind(borrow ptr GfxCommandEncoderState state) {
+    return (*state).error_kind;
+}
+
+public int32 function command_encoder_error_code(borrow ptr GfxCommandEncoderState state) {
+    return (*state).error_code;
 }
