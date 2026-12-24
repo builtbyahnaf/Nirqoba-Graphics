@@ -1379,6 +1379,64 @@ public void function device_init(
         return;
     }
 
+    var vk_ext.GfxVkDeviceExt device_ext = vk_ext.GfxVkDeviceExt.load(raw_device);
+    if (!device_ext_complete(&device_ext)) {
+        device_dispatch.wait_idle();
+        device_dispatch.destroy();
+        (*state).error_kind = GFX_ERR_BACKEND_UNAVAILABLE;
+        (*state).error_code = vk_ext.GFX_VK_ERROR_EXTENSION_NOT_PRESENT;
+        return;
+    }
+
+    var ptr uint8 mp_raw = memory.allocate<uint8>(
+        sizeof(vk_ext.GfxVkPhysicalDeviceMemoryProperties)
+    );
+    if (mp_raw == nullptr) {
+        device_dispatch.wait_idle();
+        device_dispatch.destroy();
+        (*state).error_kind = GFX_ERR_OUT_OF_MEMORY;
+        return;
+    }
+    zero_region(mp_raw, sizeof(vk_ext.GfxVkPhysicalDeviceMemoryProperties));
+    let vk_ext.GfxPfnGetPhysicalDeviceMemoryProperties fn_get_mem =
+        (*state).owner.ext.pfn_get_physical_device_memory_properties;
+    fn_get_mem(physical, mp_raw as ptr vk_ext.GfxVkPhysicalDeviceMemoryProperties);
+    var ptr vk_ext.GfxVkPhysicalDeviceMemoryProperties mp =
+        mp_raw as ptr vk_ext.GfxVkPhysicalDeviceMemoryProperties;
+    let vk_ext.GfxVkPhysicalDeviceMemoryProperties mem_props = mp[0];
+    memory.deallocate(mp_raw);
+
+    @Nullable var vt.VkCommandPool pool = nullptr;
+    var ptr vk_ext.GfxVkCommandPoolCreateInfo pool_info =
+        memory.allocate<vk_ext.GfxVkCommandPoolCreateInfo>(
+            sizeof(vk_ext.GfxVkCommandPoolCreateInfo)
+        );
+    if (pool_info == nullptr) {
+        device_dispatch.wait_idle();
+        device_dispatch.destroy();
+        (*state).error_kind = GFX_ERR_OUT_OF_MEMORY;
+        return;
+    }
+    pool_info[0] = vk_ext.GfxVkCommandPoolCreateInfo {
+        sType: vk_ext.GFX_VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        pNext: nullptr,
+        flags: vk_ext.GFX_VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
+        queueFamilyIndex: graphics_family as uint32
+    };
+    let vk_ext.GfxPfnCreateCommandPool fn_pool = device_ext.pfn_create_command_pool;
+    let int32 pool_result = fn_pool(raw_device, pool_info, nullptr, &pool);
+    memory.deallocate(pool_info);
+    if (pool_result != vt.VK_SUCCESS || pool == nullptr) {
+        device_dispatch.wait_idle();
+        device_dispatch.destroy();
+        (*state).error_kind = map_creation_error(pool_result);
+        if ((*state).error_kind == GFX_ERR_UNKNOWN) {
+            (*state).error_kind = GFX_ERR_DEVICE_CREATION_FAILED;
+        }
+        (*state).error_code = pool_result;
+        return;
+    }
+
     let vt.VkQueue graphics_queue =
         device_dispatch.get_queue(graphics_family as uint32, 0 as uint32);
     let vt.VkQueue compute_queue =
@@ -1387,6 +1445,8 @@ public void function device_init(
         device_dispatch.get_queue(transfer_family as uint32, 0 as uint32);
     if (graphics_queue == nullptr || compute_queue == nullptr || transfer_queue == nullptr) {
         device_dispatch.wait_idle();
+        let vk_ext.GfxPfnDestroyCommandPool fn_destroy_pool = device_ext.pfn_destroy_command_pool;
+        fn_destroy_pool(raw_device, pool, nullptr);
         device_dispatch.destroy();
         (*state).error_kind = GFX_ERR_DEVICE_CREATION_FAILED;
         return;
@@ -1395,6 +1455,9 @@ public void function device_init(
     let uint32 api_version = record.api_version;
     (*state).device = raw_device;
     (*state).dispatch = device_dispatch;
+    (*state).ext = device_ext;
+    (*state).memory_properties = mem_props;
+    (*state).transfer_pool = pool;
     (*state).graphics_queue = graphics_queue;
     (*state).compute_queue = compute_queue;
     (*state).transfer_queue = transfer_queue;
@@ -1446,6 +1509,7 @@ public void function device_destroy(borrow mut ptr GfxDeviceState state) {
         if ((*state).dispatch.pfn_device_wait_idle != nullptr) {
             (*state).dispatch.wait_idle();
         }
+        cleanup_device_objects(state);
         if ((*state).dispatch.pfn_destroy_device != nullptr) {
             (*state).dispatch.destroy();
         }
@@ -3082,6 +3146,68 @@ public float function sampler_max_anisotropy(borrow ptr GfxSamplerState state) {
 }
 
 // ---------------------------------------------------------------------------
+// Device-level resource statistics and deferred processing
+// ---------------------------------------------------------------------------
+
+public struct GfxResourceStatsOut {
+    public int64 live_buffers;
+    public int64 live_images;
+    public int64 live_image_views;
+    public int64 live_samplers;
+    public int64 allocation_count;
+    public uint64 allocated_bytes;
+    public uint64 deferred_bytes;
+    public uint64 total_allocated_bytes;
+}
+
+public GfxResourceStatsOut function device_resource_stats(borrow ptr GfxDeviceState state) {
+    var GfxResourceStatsOut out = GfxResourceStatsOut {
+        live_buffers: 0 as int64,
+        live_images: 0 as int64,
+        live_image_views: 0 as int64,
+        live_samplers: 0 as int64,
+        allocation_count: 0 as int64,
+        allocated_bytes: 0 as uint64,
+        deferred_bytes: 0 as uint64,
+        total_allocated_bytes: 0 as uint64
+    };
+    if (!device_is_valid(state)) {
+        return out;
+    }
+    out.live_buffers = (*state).live_buffers;
+    out.live_images = (*state).live_images;
+    out.live_image_views = (*state).live_image_views;
+    out.live_samplers = (*state).live_samplers;
+    out.allocation_count = (*state).allocation_count;
+    out.allocated_bytes = (*state).allocated_bytes;
+    out.deferred_bytes = (*state).deferred_bytes;
+    out.total_allocated_bytes = (*state).total_allocated_bytes;
+    return out;
+}
+
+public int32 function device_deferred_resource_count(borrow ptr GfxDeviceState state) {
+    if (!device_is_valid(state)) {
+        return 0 as int32;
+    }
+    return (*state).deferred_count;
+}
+
+public int32 function device_pending_work_count(borrow ptr GfxDeviceState state) {
+    if (!device_is_valid(state)) {
+        return 0 as int32;
+    }
+    return (*state).pending_count;
+}
+
+public int32 function device_process_deferred(borrow mut ptr GfxDeviceState state) {
+    return device_process_deferred_impl(state);
+}
+
+public int32 function device_flush_deferred(borrow mut ptr GfxDeviceState state) {
+    return device_flush_deferred_impl(state);
+}
+
+// ---------------------------------------------------------------------------
 // Byte copy helpers
 // ---------------------------------------------------------------------------
 
@@ -3110,6 +3236,463 @@ void function read_bytes_at(
         dst[i as int] = src[(src_offset + i) as int];
         i = i + (1 as uint64);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Pending submissions and deferred destruction
+// ---------------------------------------------------------------------------
+
+void function pending_clear_entry(borrow mut ptr GfxDeviceState dev, int index) {
+    (*dev).pending[index].in_use = false;
+    (*dev).pending[index].fence = nullptr;
+    (*dev).pending[index].command_buffer = nullptr;
+    (*dev).pending[index].staging_buffer = nullptr;
+    (*dev).pending[index].staging_memory = nullptr;
+}
+
+void function pending_complete_entry(borrow mut ptr GfxDeviceState dev, int index) {
+    if (!(*dev).pending[index].in_use) {
+        return;
+    }
+    let vt.VkFence fence = (*dev).pending[index].fence;
+    let vt.VkCommandBuffer cmd = (*dev).pending[index].command_buffer;
+    let vt.VkBuffer sbuf = (*dev).pending[index].staging_buffer;
+    let vt.VkDeviceMemory smem = (*dev).pending[index].staging_memory;
+    raw_destroy_fence(dev, fence);
+    raw_free_command(dev, cmd);
+    raw_destroy_buffer(dev, sbuf, smem);
+    pending_clear_entry(dev, index);
+    (*dev).pending_count = (*dev).pending_count - (1 as int32);
+}
+
+int32 function device_reap_pending(borrow mut ptr GfxDeviceState dev, bool wait_all) {
+    var int pi = 0;
+    while (pi < (GFX_PENDING_MAX as int)) {
+        if ((*dev).pending[pi].in_use) {
+            let vt.VkFence fence = (*dev).pending[pi].fence;
+            var bool ready = false;
+            if (wait_all) {
+                let int32 wait_err = raw_wait_fence(dev, fence, 0xFFFFFFFFFFFFFFFF as uint64);
+                ready = true;
+                if (wait_err != GFX_ERR_NONE) {
+                    ready = true;
+                }
+            } else {
+                ready = raw_fence_signaled(dev, fence);
+            }
+            if (ready) {
+                pending_complete_entry(dev, pi);
+            }
+        }
+        pi = pi + 1;
+    }
+    return GFX_ERR_NONE;
+}
+
+void function clear_deferred_entry(borrow mut ptr GfxDeviceState dev, int index) {
+    (*dev).deferred[index].kind = 0 as int32;
+    (*dev).deferred[index].in_use = false;
+    (*dev).deferred[index].buffer = nullptr;
+    (*dev).deferred[index].image = nullptr;
+    (*dev).deferred[index].view = nullptr;
+    (*dev).deferred[index].sampler = nullptr;
+    (*dev).deferred[index].memory = nullptr;
+    (*dev).deferred[index].bytes = 0 as uint64;
+}
+
+void function release_deferred_entry(borrow mut ptr GfxDeviceState dev, int index) {
+    if (!(*dev).deferred[index].in_use) {
+        return;
+    }
+    let int32 kind = (*dev).deferred[index].kind;
+    if (kind == GFX_DEFERRED_VIEW) {
+        let vt.VkImageView view = (*dev).deferred[index].view;
+        if (view != nullptr) {
+            let vk_ext.GfxPfnDestroyImageView fn_destroy = (*dev).ext.pfn_destroy_image_view;
+            fn_destroy((*dev).device, view, nullptr);
+        }
+    } else if (kind == GFX_DEFERRED_IMAGE) {
+        raw_destroy_image(dev, (*dev).deferred[index].image, (*dev).deferred[index].memory);
+    } else if (kind == GFX_DEFERRED_BUFFER) {
+        raw_destroy_buffer(dev, (*dev).deferred[index].buffer, (*dev).deferred[index].memory);
+    } else if (kind == GFX_DEFERRED_SAMPLER) {
+        let vk_ext.GfxVkSampler sampler = (*dev).deferred[index].sampler;
+        if (sampler != nullptr) {
+            let vk_ext.GfxPfnDestroySampler fn_destroy = (*dev).ext.pfn_destroy_sampler;
+            fn_destroy((*dev).device, sampler, nullptr);
+        }
+    }
+    let uint64 bytes = (*dev).deferred[index].bytes;
+    if ((*dev).deferred_bytes >= bytes) {
+        (*dev).deferred_bytes = (*dev).deferred_bytes - bytes;
+    } else {
+        (*dev).deferred_bytes = 0 as uint64;
+    }
+    clear_deferred_entry(dev, index);
+    (*dev).deferred_count = (*dev).deferred_count - (1 as int32);
+}
+
+void function release_deferred_entries(borrow mut ptr GfxDeviceState dev) {
+    var int di = 0;
+    while (di < (GFX_DEFERRED_MAX as int)) {
+        if ((*dev).deferred[di].in_use) {
+            release_deferred_entry(dev, di);
+        }
+        di = di + 1;
+    }
+}
+
+int32 function device_process_deferred_impl(borrow mut ptr GfxDeviceState dev) {
+    if (!device_is_valid(dev)) {
+        return GFX_ERR_INVALID_STATE;
+    }
+    device_reap_pending(dev, false);
+    if ((*dev).pending_count == (0 as int32)) {
+        release_deferred_entries(dev);
+    }
+    return GFX_ERR_NONE;
+}
+
+int32 function device_flush_deferred_impl(borrow mut ptr GfxDeviceState dev) {
+    if (!device_is_valid(dev)) {
+        return GFX_ERR_INVALID_STATE;
+    }
+    device_reap_pending(dev, true);
+    release_deferred_entries(dev);
+    return GFX_ERR_NONE;
+}
+
+void function cleanup_device_objects(borrow mut ptr GfxDeviceState dev) {
+    if ((*dev).device == nullptr) {
+        return;
+    }
+    device_reap_pending(dev, true);
+    release_deferred_entries(dev);
+    if ((*dev).transfer_pool != nullptr) {
+        let vk_ext.GfxPfnDestroyCommandPool fn_destroy_pool =
+            (*dev).ext.pfn_destroy_command_pool;
+        fn_destroy_pool((*dev).device, (*dev).transfer_pool, nullptr);
+        (*dev).transfer_pool = nullptr;
+    }
+}
+
+int32 function find_free_deferred_slot(borrow mut ptr GfxDeviceState dev) {
+    var int di = 0;
+    while (di < (GFX_DEFERRED_MAX as int)) {
+        if (!(*dev).deferred[di].in_use) {
+            return di as int32;
+        }
+        di = di + 1;
+    }
+    return (0 - 1) as int32;
+}
+
+// Retires a buffer after its handle has been invalidated. When transfer work is
+// still in flight the native objects are parked until fences are verified.
+void function device_retire_buffer(
+    borrow mut ptr GfxDeviceState dev,
+    vt.VkBuffer buffer,
+    vt.VkDeviceMemory memory,
+    uint64 bytes
+) {
+    var bool deferred = false;
+    if ((*dev).pending_count > (0 as int32)) {
+        if ((*dev).deferred_count >= (GFX_DEFERRED_MAX as int32)) {
+            device_flush_deferred_impl(dev);
+        }
+        if ((*dev).pending_count > (0 as int32)) {
+            let int32 slot = find_free_deferred_slot(dev);
+            if (slot >= (0 as int32)) {
+                (*dev).deferred[slot].kind = GFX_DEFERRED_BUFFER;
+                (*dev).deferred[slot].in_use = true;
+                (*dev).deferred[slot].buffer = buffer;
+                (*dev).deferred[slot].image = nullptr;
+                (*dev).deferred[slot].view = nullptr;
+                (*dev).deferred[slot].sampler = nullptr;
+                (*dev).deferred[slot].memory = memory;
+                (*dev).deferred[slot].bytes = bytes;
+                (*dev).deferred_count = (*dev).deferred_count + (1 as int32);
+                (*dev).deferred_bytes = (*dev).deferred_bytes + bytes;
+                deferred = true;
+            }
+        }
+    }
+    if (!deferred) {
+        raw_destroy_buffer(dev, buffer, memory);
+    }
+}
+
+void function device_retire_image(
+    borrow mut ptr GfxDeviceState dev,
+    vt.VkImage image,
+    vt.VkDeviceMemory memory,
+    uint64 bytes
+) {
+    var bool deferred = false;
+    if ((*dev).pending_count > (0 as int32)) {
+        if ((*dev).deferred_count >= (GFX_DEFERRED_MAX as int32)) {
+            device_flush_deferred_impl(dev);
+        }
+        if ((*dev).pending_count > (0 as int32)) {
+            let int32 slot = find_free_deferred_slot(dev);
+            if (slot >= (0 as int32)) {
+                (*dev).deferred[slot].kind = GFX_DEFERRED_IMAGE;
+                (*dev).deferred[slot].in_use = true;
+                (*dev).deferred[slot].buffer = nullptr;
+                (*dev).deferred[slot].image = image;
+                (*dev).deferred[slot].view = nullptr;
+                (*dev).deferred[slot].sampler = nullptr;
+                (*dev).deferred[slot].memory = memory;
+                (*dev).deferred[slot].bytes = bytes;
+                (*dev).deferred_count = (*dev).deferred_count + (1 as int32);
+                (*dev).deferred_bytes = (*dev).deferred_bytes + bytes;
+                deferred = true;
+            }
+        }
+    }
+    if (!deferred) {
+        raw_destroy_image(dev, image, memory);
+    }
+}
+
+void function device_retire_view(
+    borrow mut ptr GfxDeviceState dev,
+    vt.VkImageView view
+) {
+    var bool deferred = false;
+    if ((*dev).pending_count > (0 as int32)) {
+        if ((*dev).deferred_count >= (GFX_DEFERRED_MAX as int32)) {
+            device_flush_deferred_impl(dev);
+        }
+        if ((*dev).pending_count > (0 as int32)) {
+            let int32 slot = find_free_deferred_slot(dev);
+            if (slot >= (0 as int32)) {
+                (*dev).deferred[slot].kind = GFX_DEFERRED_VIEW;
+                (*dev).deferred[slot].in_use = true;
+                (*dev).deferred[slot].buffer = nullptr;
+                (*dev).deferred[slot].image = nullptr;
+                (*dev).deferred[slot].view = view;
+                (*dev).deferred[slot].sampler = nullptr;
+                (*dev).deferred[slot].memory = nullptr;
+                (*dev).deferred[slot].bytes = 0 as uint64;
+                (*dev).deferred_count = (*dev).deferred_count + (1 as int32);
+                deferred = true;
+            }
+        }
+    }
+    if (!deferred && view != nullptr) {
+        let vk_ext.GfxPfnDestroyImageView fn_destroy = (*dev).ext.pfn_destroy_image_view;
+        fn_destroy((*dev).device, view, nullptr);
+    }
+}
+
+void function device_retire_sampler(
+    borrow mut ptr GfxDeviceState dev,
+    vk_ext.GfxVkSampler sampler
+) {
+    var bool deferred = false;
+    if ((*dev).pending_count > (0 as int32)) {
+        if ((*dev).deferred_count >= (GFX_DEFERRED_MAX as int32)) {
+            device_flush_deferred_impl(dev);
+        }
+        if ((*dev).pending_count > (0 as int32)) {
+            let int32 slot = find_free_deferred_slot(dev);
+            if (slot >= (0 as int32)) {
+                (*dev).deferred[slot].kind = GFX_DEFERRED_SAMPLER;
+                (*dev).deferred[slot].in_use = true;
+                (*dev).deferred[slot].buffer = nullptr;
+                (*dev).deferred[slot].image = nullptr;
+                (*dev).deferred[slot].view = nullptr;
+                (*dev).deferred[slot].sampler = sampler;
+                (*dev).deferred[slot].memory = nullptr;
+                (*dev).deferred[slot].bytes = 0 as uint64;
+                (*dev).deferred_count = (*dev).deferred_count + (1 as int32);
+                deferred = true;
+            }
+        }
+    }
+    if (!deferred && sampler != nullptr) {
+        let vk_ext.GfxPfnDestroySampler fn_destroy = (*dev).ext.pfn_destroy_sampler;
+        fn_destroy((*dev).device, sampler, nullptr);
+    }
+}
+
+void function device_note_view_created(ptr void owner) {
+    if (owner == nullptr) {
+        return;
+    }
+    var ptr GfxDeviceState dev = owner as ptr GfxDeviceState;
+    if (device_is_valid(dev)) {
+        (*dev).live_image_views = (*dev).live_image_views + (1 as int64);
+    }
+}
+
+void function buffer_retire_owner(
+    ptr void owner,
+    vt.VkBuffer buffer,
+    vt.VkDeviceMemory memory,
+    uint64 bytes
+) {
+    if (owner == nullptr) {
+        return;
+    }
+    var ptr GfxDeviceState dev = owner as ptr GfxDeviceState;
+    if (!device_is_valid(dev)) {
+        return;
+    }
+    if ((*dev).live_buffers > (0 as int64)) {
+        (*dev).live_buffers = (*dev).live_buffers - (1 as int64);
+    }
+    if ((*dev).allocated_bytes >= bytes) {
+        (*dev).allocated_bytes = (*dev).allocated_bytes - bytes;
+    } else {
+        (*dev).allocated_bytes = 0 as uint64;
+    }
+    device_retire_buffer(dev, buffer, memory, bytes);
+}
+
+void function image_retire_owner(
+    ptr void owner,
+    vt.VkImage image,
+    vt.VkDeviceMemory memory,
+    uint64 bytes
+) {
+    if (owner == nullptr) {
+        return;
+    }
+    var ptr GfxDeviceState dev = owner as ptr GfxDeviceState;
+    if (!device_is_valid(dev)) {
+        return;
+    }
+    if ((*dev).live_images > (0 as int64)) {
+        (*dev).live_images = (*dev).live_images - (1 as int64);
+    }
+    if ((*dev).allocated_bytes >= bytes) {
+        (*dev).allocated_bytes = (*dev).allocated_bytes - bytes;
+    } else {
+        (*dev).allocated_bytes = 0 as uint64;
+    }
+    device_retire_image(dev, image, memory, bytes);
+}
+
+void function image_view_retire_owner(ptr void owner, vt.VkImageView view) {
+    if (owner == nullptr) {
+        return;
+    }
+    var ptr GfxDeviceState dev = owner as ptr GfxDeviceState;
+    if (!device_is_valid(dev)) {
+        return;
+    }
+    if ((*dev).live_image_views > (0 as int64)) {
+        (*dev).live_image_views = (*dev).live_image_views - (1 as int64);
+    }
+    device_retire_view(dev, view);
+}
+
+void function sampler_retire_owner(ptr void owner, vk_ext.GfxVkSampler sampler) {
+    if (owner == nullptr) {
+        return;
+    }
+    var ptr GfxDeviceState dev = owner as ptr GfxDeviceState;
+    if (!device_is_valid(dev)) {
+        return;
+    }
+    if ((*dev).live_samplers > (0 as int64)) {
+        (*dev).live_samplers = (*dev).live_samplers - (1 as int64);
+    }
+    device_retire_sampler(dev, sampler);
+}
+// Records the end of a one-time command buffer and waits for its fence. Frees
+// the command buffer and fence before returning.
+int32 function raw_submit_and_wait(borrow mut ptr GfxDeviceState dev, vt.VkCommandBuffer cmd) {
+    let vk_ext.GfxPfnEndCommandBuffer fn_end = (*dev).ext.pfn_end_command_buffer;
+    let int32 end_result = fn_end(cmd);
+    if (end_result != vt.VK_SUCCESS) {
+        raw_free_command(dev, cmd);
+        let int32 err = map_creation_error(end_result);
+        if (err == GFX_ERR_UNKNOWN) { return GFX_ERR_DEVICE_LOST; }
+        return err;
+    }
+    @Nullable var vt.VkFence fence = nullptr;
+    let int32 fence_err = raw_create_fence(dev, &fence);
+    if (fence_err != GFX_ERR_NONE) {
+        raw_free_command(dev, cmd);
+        return fence_err;
+    }
+    let int32 submit_err = raw_submit_command(dev, cmd, fence);
+    if (submit_err != GFX_ERR_NONE) {
+        raw_destroy_fence(dev, fence);
+        raw_free_command(dev, cmd);
+        return submit_err;
+    }
+    let int32 wait_err = raw_wait_fence(dev, fence, 0xFFFFFFFFFFFFFFFF as uint64);
+    raw_destroy_fence(dev, fence);
+    raw_free_command(dev, cmd);
+    return wait_err;
+}
+
+// Ends a one-time command buffer and registers its fence and staging buffer
+// for deferred cleanup. The command buffer and staging allocation are consumed
+// whether this succeeds or fails.
+int32 function raw_submit_and_enqueue(
+    borrow mut ptr GfxDeviceState dev,
+    vt.VkCommandBuffer cmd,
+    vt.VkBuffer staging_buffer,
+    vt.VkDeviceMemory staging_memory
+) {
+    let vk_ext.GfxPfnEndCommandBuffer fn_end = (*dev).ext.pfn_end_command_buffer;
+    let int32 end_result = fn_end(cmd);
+    if (end_result != vt.VK_SUCCESS) {
+        raw_free_command(dev, cmd);
+        raw_destroy_buffer(dev, staging_buffer, staging_memory);
+        let int32 err = map_creation_error(end_result);
+        if (err == GFX_ERR_UNKNOWN) { return GFX_ERR_DEVICE_LOST; }
+        return err;
+    }
+    @Nullable var vt.VkFence fence = nullptr;
+    let int32 fence_err = raw_create_fence(dev, &fence);
+    if (fence_err != GFX_ERR_NONE) {
+        raw_free_command(dev, cmd);
+        raw_destroy_buffer(dev, staging_buffer, staging_memory);
+        return fence_err;
+    }
+    let int32 submit_err = raw_submit_command(dev, cmd, fence);
+    if (submit_err != GFX_ERR_NONE) {
+        raw_destroy_fence(dev, fence);
+        raw_free_command(dev, cmd);
+        raw_destroy_buffer(dev, staging_buffer, staging_memory);
+        return submit_err;
+    }
+
+    if ((*dev).pending_count >= (GFX_PENDING_MAX as int32)) {
+        device_reap_pending(dev, true);
+        if ((*dev).pending_count == (0 as int32)) {
+            release_deferred_entries(dev);
+        }
+    }
+    var int32 slot = (0 - 1) as int32;
+    var int pi = 0;
+    while (pi < (GFX_PENDING_MAX as int)) {
+        if (!(*dev).pending[pi].in_use && slot < (0 as int32)) {
+            slot = pi as int32;
+        }
+        pi = pi + 1;
+    }
+    if (slot < (0 as int32)) {
+        // No tracking slot available: complete this submission synchronously.
+        let int32 wait_err = raw_wait_fence(dev, fence, 0xFFFFFFFFFFFFFFFF as uint64);
+        raw_destroy_fence(dev, fence);
+        raw_free_command(dev, cmd);
+        raw_destroy_buffer(dev, staging_buffer, staging_memory);
+        return wait_err;
+    }
+    (*dev).pending[slot].in_use = true;
+    (*dev).pending[slot].fence = fence;
+    (*dev).pending[slot].command_buffer = cmd;
+    (*dev).pending[slot].staging_buffer = staging_buffer;
+    (*dev).pending[slot].staging_memory = staging_memory;
+    (*dev).pending_count = (*dev).pending_count + (1 as int32);
+    return GFX_ERR_NONE;
 }
 
 // ---------------------------------------------------------------------------

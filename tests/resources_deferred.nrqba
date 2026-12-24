@@ -1,0 +1,170 @@
+import nirqoba_graphics as gfx;
+
+// Deferred GPU resource destruction: retired resources stay accounted until
+// their completion fences are verified, then are released by process/flush or
+// device teardown.
+int function main() {
+    var int failures = 0;
+
+    var gfx.Instance instance = gfx.Instance.create();
+    var gfx.Adapter adapter = instance.request_adapter();
+    var gfx.Device device = adapter.request_device();
+    if (!device.is_valid()) {
+        print("device-invalid");
+        return 1;
+    }
+
+    var ptr uint8 src = memory.allocate<uint8>(256);
+    var int i = 0;
+    while (i < 256) {
+        src[i as int] = (i % 251) as uint8;
+        i = i + 1;
+    }
+
+    let gfx.ResourceStats base = device.resource_stats();
+    print(base.live_buffers == (0 as int64));
+    print(base.deferred_bytes == (0 as uint64));
+    print(device.deferred_resource_count() == (0 as int32));
+
+    // 1. An async upload of a device-local-requested buffer is fence-tracked.
+    // Destroying the buffer immediately invalidates the handle and parks the
+    // native objects until completion is verified.
+    let gfx.BufferDesc uniform_desc =
+        gfx.buffer_desc(256 as uint64, gfx.BufferKind.Uniform, false);
+    var gfx.Buffer b1 = device.create_buffer(uniform_desc);
+    if (!b1.is_valid()) { failures = failures + 1; }
+    print(b1.is_valid());
+    if (gfx.graphics_failed(b1.upload_async(src, 256 as uint64))) { failures = failures + 1; }
+    print(device.deferred_resource_count() == (0 as int32));
+    b1.destroy();
+    print(!b1.is_valid());
+    print(device.deferred_resource_count() == (1 as int32));
+    if (device.deferred_resource_count() != (1 as int32)) { failures = failures + 1; }
+    let gfx.ResourceStats parked = device.resource_stats();
+    print(parked.live_buffers == (0 as int64));
+    print(parked.allocated_bytes == (0 as uint64));
+    print(parked.deferred_bytes >= (256 as uint64));
+    print(parked.total_allocated_bytes >= (256 as uint64));
+    print(parked.allocation_count == (1 as int64));
+    if (parked.live_buffers != (0 as int64)) { failures = failures + 1; }
+    if (parked.allocated_bytes != (0 as uint64)) { failures = failures + 1; }
+    if (parked.deferred_bytes < (256 as uint64)) { failures = failures + 1; }
+
+    // After the device is idle the completion fence is signalled, so a
+    // non-blocking process pass reaps the pending work and releases resources.
+    if (gfx.graphics_failed(device.wait_idle())) { failures = failures + 1; }
+    if (gfx.graphics_failed(device.process_deferred())) { failures = failures + 1; }
+    print(device.deferred_resource_count() == (0 as int32));
+    if (device.deferred_resource_count() != (0 as int32)) { failures = failures + 1; }
+    let gfx.ResourceStats reaped = device.resource_stats();
+    print(reaped.deferred_bytes == (0 as uint64));
+    print(reaped.allocated_bytes == (0 as uint64));
+    print(reaped.live_buffers == (0 as int64));
+    print(reaped.allocation_count == (1 as int64));
+    if (reaped.deferred_bytes != (0 as uint64)) { failures = failures + 1; }
+    if (gfx.graphics_failed(device.process_deferred())) { failures = failures + 1; }
+
+    // 2. flush_deferred waits for completion and releases immediately.
+    let gfx.BufferDesc storage_desc =
+        gfx.buffer_desc(64 as uint64, gfx.BufferKind.Storage, false);
+    var gfx.Buffer b2 = device.create_buffer(storage_desc);
+    if (gfx.graphics_failed(b2.upload_async(src, 64 as uint64))) { failures = failures + 1; }
+    b2.destroy();
+    print(device.deferred_resource_count() == (1 as int32));
+    if (device.deferred_resource_count() != (1 as int32)) { failures = failures + 1; }
+    if (gfx.graphics_failed(device.process_deferred())) { failures = failures + 1; }
+    if (gfx.graphics_failed(device.flush_deferred())) { failures = failures + 1; }
+    print(device.deferred_resource_count() == (0 as int32));
+    if (device.deferred_resource_count() != (0 as int32)) { failures = failures + 1; }
+    let gfx.ResourceStats after_flush = device.resource_stats();
+    print(after_flush.deferred_bytes == (0 as uint64));
+    print(after_flush.allocated_bytes == (0 as uint64));
+    print(after_flush.live_buffers == (0 as int64));
+    print(after_flush.allocation_count == (2 as int64));
+
+    // 3. Several in-flight buffers park together; flush reaps all of them.
+    let gfx.BufferDesc v_desc =
+        gfx.buffer_desc(64 as uint64, gfx.BufferKind.Vertex, false);
+    let gfx.BufferDesc s128_desc =
+        gfx.buffer_desc(128 as uint64, gfx.BufferKind.Storage, false);
+    var gfx.Buffer m1 = device.create_buffer(v_desc);
+    var gfx.Buffer m2 = device.create_buffer(s128_desc);
+    var gfx.Buffer m3 = device.create_buffer(v_desc);
+    if (!m1.is_valid() || !m2.is_valid() || !m3.is_valid()) { failures = failures + 1; }
+    print(m1.is_valid() && m2.is_valid() && m3.is_valid());
+    if (gfx.graphics_failed(m1.upload_async(src, 64 as uint64))) { failures = failures + 1; }
+    if (gfx.graphics_failed(m2.upload_async(src, 128 as uint64))) { failures = failures + 1; }
+    if (gfx.graphics_failed(m3.upload_async(src, 64 as uint64))) { failures = failures + 1; }
+    m1.destroy();
+    m2.destroy();
+    m3.destroy();
+    print(device.deferred_resource_count() == (3 as int32));
+    if (device.deferred_resource_count() != (3 as int32)) { failures = failures + 1; }
+    let gfx.ResourceStats multi = device.resource_stats();
+    print(multi.live_buffers == (0 as int64));
+    print(multi.deferred_bytes >= (256 as uint64));
+    print(multi.allocation_count == (5 as int64));
+    if (gfx.graphics_failed(device.flush_deferred())) { failures = failures + 1; }
+    print(device.deferred_resource_count() == (0 as int32));
+    let gfx.ResourceStats multi_done = device.resource_stats();
+    print(multi_done.deferred_bytes == (0 as uint64));
+    print(multi_done.live_buffers == (0 as int64));
+    print(multi_done.allocated_bytes == (0 as uint64));
+    if (multi_done.deferred_bytes != (0 as uint64)) { failures = failures + 1; }
+
+    // 4. An explicitly host-visible async upload completes synchronously and
+    // never leaves deferred work behind.
+    let gfx.BufferDesc hv_desc =
+        gfx.buffer_desc(64 as uint64, gfx.BufferKind.Vertex, true);
+    var gfx.Buffer hv = device.create_buffer(hv_desc);
+    if (gfx.graphics_failed(hv.upload_async(src, 64 as uint64))) { failures = failures + 1; }
+    hv.destroy();
+    print(device.deferred_resource_count() == (0 as int32));
+    let gfx.ResourceStats after_hv = device.resource_stats();
+    print(after_hv.deferred_bytes == (0 as uint64));
+    print(after_hv.allocation_count == (6 as int64));
+    if (after_hv.deferred_bytes != (0 as uint64)) { failures = failures + 1; }
+
+    // 5. Scope Drop on a buffer with unfinished work parks it, and flush reaps.
+    {
+        var gfx.Buffer scoped = device.create_buffer(storage_desc);
+        if (gfx.graphics_failed(scoped.upload_async(src, 64 as uint64))) {
+            failures = failures + 1;
+        }
+    }
+    print(device.deferred_resource_count() == (1 as int32));
+    if (device.deferred_resource_count() != (1 as int32)) { failures = failures + 1; }
+    let gfx.ResourceStats scope_parked = device.resource_stats();
+    print(scope_parked.live_buffers == (0 as int64));
+    print(scope_parked.deferred_bytes >= (64 as uint64));
+    if (gfx.graphics_failed(device.flush_deferred())) { failures = failures + 1; }
+    print(device.deferred_resource_count() == (0 as int32));
+    let gfx.ResourceStats scope_done = device.resource_stats();
+    print(scope_done.deferred_bytes == (0 as uint64));
+    print(scope_done.allocation_count == (7 as int64));
+
+    // 6. Device teardown drains pending and deferred work.
+    var gfx.Buffer last = device.create_buffer(storage_desc);
+    if (gfx.graphics_failed(last.upload_async(src, 64 as uint64))) { failures = failures + 1; }
+    last.destroy();
+    print(device.deferred_resource_count() == (1 as int32));
+    if (device.deferred_resource_count() != (1 as int32)) { failures = failures + 1; }
+    device.destroy();
+    print(!device.is_valid());
+    print(device.deferred_resource_count() == (0 as int32));
+    print(gfx.error_kind_name(device.process_deferred().kind) == "invalid-state");
+    print(gfx.error_kind_name(device.flush_deferred().kind) == "invalid-state");
+    let gfx.ResourceStats gone = device.resource_stats();
+    print(gone.live_buffers == (0 as int64));
+    print(gone.live_images == (0 as int64));
+    print(gone.live_samplers == (0 as int64));
+    print(gone.deferred_bytes == (0 as uint64));
+    print(gone.allocated_bytes == (0 as uint64));
+
+    memory.deallocate(src);
+    adapter.destroy();
+    instance.destroy();
+
+    print(failures == 0);
+    return failures;
+}

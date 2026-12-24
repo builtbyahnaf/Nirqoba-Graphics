@@ -813,6 +813,50 @@ public class Device {
         return Sampler { state: sampler_state };
     }
 
+    public function deferred_resource_count() -> int32 {
+        if (self.state == nullptr) {
+            return 0 as int32;
+        }
+        return internal.device_deferred_resource_count(&*self.state);
+    }
+
+    public function process_deferred() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        return error_from_internal(
+            internal.device_process_deferred(&*self.state),
+            0 as int32
+        );
+    }
+
+    public function flush_deferred() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        return error_from_internal(
+            internal.device_flush_deferred(&*self.state),
+            0 as int32
+        );
+    }
+
+    public function resource_stats() -> ResourceStats {
+        if (self.state == nullptr || !internal.device_is_valid(&*self.state)) {
+            return empty_resource_stats();
+        }
+        let internal.GfxResourceStatsOut out = internal.device_resource_stats(&*self.state);
+        return ResourceStats {
+            live_buffers: out.live_buffers,
+            live_images: out.live_images,
+            live_image_views: out.live_image_views,
+            live_samplers: out.live_samplers,
+            allocation_count: out.allocation_count,
+            allocated_bytes: out.allocated_bytes,
+            deferred_bytes: out.deferred_bytes,
+            total_allocated_bytes: out.total_allocated_bytes
+        };
+    }
+
     public function wait_idle() -> GraphicsError {
         if (self.state == nullptr) {
             return invalid_state_error();
