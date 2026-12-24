@@ -7036,6 +7036,12 @@ public struct GfxCommandEncoderState {
     public vk_ext.GfxVkDeviceExt ext;
     public vt.VkCommandBuffer cmd;
     public vt.VkFence fence;
+    public bool fence_shared;
+    public ptr void frame_owner;
+    public ptr void frame_swapchain_owner;
+    public int32 frame_slot;
+    public int32 frame_image_index;
+    public uint64 frame_generation;
     public bool alive;
     public bool destroyed;
     public bool recording;
@@ -7296,6 +7302,12 @@ void function command_encoder_reset(borrow mut ptr GfxCommandEncoderState state)
     (*state).ext = empty_device_ext();
     (*state).cmd = nullptr;
     (*state).fence = nullptr;
+    (*state).fence_shared = false;
+    (*state).frame_owner = nullptr;
+    (*state).frame_swapchain_owner = nullptr;
+    (*state).frame_slot = (0 - 1) as int32;
+    (*state).frame_image_index = (0 - 1) as int32;
+    (*state).frame_generation = 0 as uint64;
     (*state).alive = false;
     (*state).destroyed = false;
     (*state).recording = false;
@@ -8261,6 +8273,9 @@ public int32 function command_encoder_submit(borrow mut ptr GfxCommandEncoderSta
         (*state).submit_failed || (*state).cmd == nullptr) {
         return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
     }
+    if ((*state).frame_owner != nullptr) {
+        return command_encoder_submit_frame(state);
+    }
     var ptr GfxDeviceState dev = (*state).device_owner as ptr GfxDeviceState;
     @Nullable var vt.VkFence fence = nullptr;
     let int32 fence_err = raw_create_fence(dev, &fence);
@@ -8293,10 +8308,18 @@ public int32 function command_encoder_wait(borrow mut ptr GfxCommandEncoderState
     if (wait_err != GFX_ERR_NONE) {
         return command_encoder_fail(state, wait_err, 0 as int32);
     }
-    raw_destroy_fence(dev, (*state).fence);
+    if (!(*state).fence_shared) {
+        raw_destroy_fence(dev, (*state).fence);
+    }
     raw_free_command(dev, (*state).cmd);
     (*state).fence = nullptr;
+    (*state).fence_shared = false;
     (*state).cmd = nullptr;
+    (*state).frame_owner = nullptr;
+    (*state).frame_swapchain_owner = nullptr;
+    (*state).frame_slot = (0 - 1) as int32;
+    (*state).frame_image_index = (0 - 1) as int32;
+    (*state).frame_generation = 0 as uint64;
     (*state).completed = true;
     (*state).ended = true;
     (*state).recording = false;
@@ -8331,7 +8354,10 @@ public void function command_encoder_destroy(borrow mut ptr GfxCommandEncoderSta
                     dev, (*state).fence, 0xFFFFFFFFFFFFFFFF as uint64
                 );
                 if (wait_err == GFX_ERR_NONE) {
-                    raw_destroy_fence(dev, (*state).fence);
+                    if (!(*state).fence_shared) {
+                        raw_destroy_fence(dev, (*state).fence);
+                    }
+                    (*state).fence_shared = false;
                     raw_free_command(dev, (*state).cmd);
                     (*state).fence = nullptr;
                     (*state).cmd = nullptr;
@@ -8359,6 +8385,12 @@ public void function command_encoder_destroy(borrow mut ptr GfxCommandEncoderSta
     (*state).ended = true;
     (*state).in_render_pass = false;
     (*state).active_pass = (0 - 1) as int32;
+    (*state).fence_shared = false;
+    (*state).frame_owner = nullptr;
+    (*state).frame_swapchain_owner = nullptr;
+    (*state).frame_slot = (0 - 1) as int32;
+    (*state).frame_image_index = (0 - 1) as int32;
+    (*state).frame_generation = 0 as uint64;
     encoder_reset_tracking(state);
     command_encoder_clear_error(state);
 }
@@ -8719,6 +8751,32 @@ int32 function swapchain_sync_images(borrow mut ptr GfxSwapchainState state) {
     return GFX_ERR_NONE;
 }
 
+void function swapchain_reset_pending_slots(borrow mut ptr GfxSwapchainState state) {
+    if ((*state).device_owner == nullptr) {
+        return;
+    }
+    var ptr GfxDeviceState dev = (*state).device_owner as ptr GfxDeviceState;
+    if (!handle_device_live((*state).device_owner, (*state).device)) {
+        return;
+    }
+    var int s = 0;
+    while (s < (GFX_MAX_FRAMES_IN_FLIGHT as int)) {
+        if ((*state).slots[s].fence_pending && (*state).slots[s].in_flight != nullptr) {
+            let vt.VkFence fence = (*state).slots[s].in_flight;
+            let int32 wait_err = raw_wait_fence(dev, fence, 0xFFFFFFFFFFFFFFFF as uint64);
+            if (wait_err == GFX_ERR_NONE) {
+                var vt.VkFence one = fence;
+                let vk.PFN_vkResetFences fn_reset = (*state).dispatch.pfn_reset_fences;
+                if (fn_reset != nullptr) {
+                    fn_reset((*state).device, 1 as uint32, &one);
+                }
+            }
+        }
+        (*state).slots[s].fence_pending = false;
+        s = s + 1;
+    }
+}
+
 int32 function swapchain_apply_native(borrow mut ptr GfxSwapchainState state) {
     (*state).generation = (*state).generation + (1 as uint64);
     (*state).frame_counter = 0 as uint64;
@@ -9045,3 +9103,536 @@ public int32 function swapchain_frames_in_flight(borrow ptr GfxSwapchainState st
     return (*state).frames_in_flight;
 }
 
+public int32 function swapchain_recreate(
+    borrow mut ptr GfxSwapchainState state,
+    int32 width,
+    int32 height
+) {
+    if ((*state).destroyed || !(*state).alive) {
+        return swapchain_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if (width < (0 as int32) || height < (0 as int32)) {
+        return swapchain_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if (!handle_device_live((*state).device_owner, (*state).device)) {
+        return swapchain_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    var ptr GfxSurfaceState surf = (*state).surface_owner as ptr GfxSurfaceState;
+    if (surf == nullptr || !surface_is_valid(surf) ||
+        (*surf).surface != (*state).surface) {
+        return swapchain_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    var vk.VulkanInstance inst = (*state).owner.dispatch;
+    var vk.VulkanDevice vkdev = (*state).dispatch;
+    (*state).requested_width = width;
+    (*state).requested_height = height;
+    let bool created = (*state).native.recreate(
+        &inst,
+        &vkdev,
+        (*state).physical_device,
+        (*state).surface,
+        width as uint32,
+        height as uint32
+    );
+    // The native recreate waits for the device to idle before retiring the
+    // previous swapchain, so pending slot fences are signaled and reusable.
+    swapchain_reset_pending_slots(state);
+    let int32 applied = swapchain_apply_native(state);
+    if (applied != GFX_ERR_NONE) {
+        return swapchain_fail(state, applied, 0 as int32);
+    }
+    if (!created && !(*state).minimized) {
+        return swapchain_fail(state, GFX_ERR_SWAPCHAIN_OUT_OF_DATE, 0 as int32);
+    }
+    swapchain_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+// ---------------------------------------------------------------------------
+// Frame acquisition and presentation
+// ---------------------------------------------------------------------------
+
+void function frame_reset_fields(borrow mut ptr GfxFrameState frame) {
+    (*frame).swapchain_owner = nullptr;
+    (*frame).slot = (0 - 1) as int32;
+    (*frame).image_index = (0 - 1) as int32;
+    (*frame).width = 0 as int32;
+    (*frame).height = 0 as int32;
+    (*frame).generation = 0 as uint64;
+    (*frame).acquired = false;
+    (*frame).submitted = false;
+    (*frame).presented = false;
+    (*frame).encoder_bound = false;
+    (*frame).alive = false;
+    (*frame).destroyed = false;
+    (*frame).error_kind = GFX_ERR_NONE;
+    (*frame).error_code = 0 as int32;
+}
+
+public void function frame_init_invalid(borrow mut ptr GfxFrameState frame) {
+    frame_reset_fields(frame);
+    (*frame).destroyed = true;
+    (*frame).error_kind = GFX_ERR_INVALID_STATE;
+}
+
+int32 function frame_fail(
+    borrow mut ptr GfxFrameState frame,
+    int32 kind,
+    int32 code
+) {
+    (*frame).alive = false;
+    (*frame).destroyed = true;
+    (*frame).acquired = false;
+    (*frame).submitted = false;
+    (*frame).presented = false;
+    (*frame).encoder_bound = false;
+    (*frame).error_kind = kind;
+    (*frame).error_code = code;
+    return kind;
+}
+
+int32 function frame_fail_after_acquire(
+    borrow mut ptr GfxFrameState frame,
+    int32 kind,
+    int32 code
+) {
+    (*frame).alive = true;
+    (*frame).destroyed = false;
+    (*frame).error_kind = kind;
+    (*frame).error_code = code;
+    return kind;
+}
+
+public int32 function swapchain_acquire_frame(
+    borrow mut ptr GfxSwapchainState swap,
+    borrow mut ptr GfxFrameState frame
+) {
+    frame_reset_fields(frame);
+    if (!(*swap).alive || (*swap).destroyed) {
+        return frame_fail(frame, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if (!handle_device_live((*swap).device_owner, (*swap).device)) {
+        return frame_fail(frame, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*swap).minimized) {
+        return frame_fail(frame, GFX_ERR_SWAPCHAIN_OUT_OF_DATE, 0 as int32);
+    }
+    if ((*swap).out_of_date || !swapchain_usable(swap)) {
+        return frame_fail(frame, GFX_ERR_SWAPCHAIN_OUT_OF_DATE, 0 as int32);
+    }
+    if ((*swap).frames_in_flight < (1 as int32) ||
+        (*swap).frames_in_flight > GFX_MAX_FRAMES_IN_FLIGHT) {
+        return frame_fail(frame, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    var ptr GfxDeviceState dev = (*swap).device_owner as ptr GfxDeviceState;
+    let int32 slot = ((*swap).frame_counter % ((*swap).frames_in_flight as uint64)) as int32;
+    if (slot < (0 as int32) || slot >= GFX_MAX_FRAMES_IN_FLIGHT) {
+        return frame_fail(frame, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*swap).slots[slot].image_available == nullptr ||
+        (*swap).slots[slot].in_flight == nullptr) {
+        return frame_fail(frame, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*swap).slots[slot].fence_pending) {
+        let int32 wait_err = raw_wait_fence(
+            dev, (*swap).slots[slot].in_flight, 0xFFFFFFFFFFFFFFFF as uint64
+        );
+        if (wait_err != GFX_ERR_NONE) {
+            return frame_fail(frame, wait_err, 0 as int32);
+        }
+        var vt.VkFence one = (*swap).slots[slot].in_flight;
+        let vk.PFN_vkResetFences fn_reset = (*swap).dispatch.pfn_reset_fences;
+        let vt.VkResult reset_result = fn_reset((*swap).device, 1 as uint32, &one);
+        if (reset_result != vt.VK_SUCCESS) {
+            return frame_fail(frame, GFX_ERR_DEVICE_LOST, reset_result);
+        }
+        (*swap).slots[slot].fence_pending = false;
+    }
+    var vt.VkSemaphore avail_sem = (*swap).slots[slot].image_available;
+    var uint32 image_index = 0 as uint32;
+    let vk.PFN_vkAcquireNextImageKHR fn_acquire = (*swap).dispatch.pfn_acquire_next_image;
+    let vt.VkResult acquired = fn_acquire(
+        (*swap).device,
+        (*swap).native_handle,
+        0xFFFFFFFFFFFFFFFF as uint64,
+        avail_sem,
+        nullptr,
+        &image_index
+    );
+    if (acquired != vt.VK_SUCCESS && acquired != vt.VK_SUBOPTIMAL_KHR) {
+        if (acquired == vt.VK_ERROR_OUT_OF_DATE_KHR) {
+            (*swap).out_of_date = true;
+            return frame_fail(frame, GFX_ERR_SWAPCHAIN_OUT_OF_DATE, acquired);
+        }
+        if (acquired == vk_ext.GFX_VK_ERROR_SURFACE_LOST_KHR) {
+            (*swap).out_of_date = true;
+            return frame_fail(frame, GFX_ERR_SWAPCHAIN_OUT_OF_DATE, acquired);
+        }
+        let int32 err = map_creation_error(acquired);
+        if (err == GFX_ERR_UNKNOWN) { return frame_fail(frame, GFX_ERR_UNKNOWN, acquired); }
+        return frame_fail(frame, err, acquired);
+    }
+    if ((image_index as int32) >= (*swap).image_count) {
+        return frame_fail(frame, GFX_ERR_DEVICE_LOST, acquired);
+    }
+    if (acquired == vt.VK_SUBOPTIMAL_KHR) {
+        (*swap).out_of_date = true;
+    }
+    let int32 idx = image_index as int32;
+    var ptr GfxImageState img_block = (*swap).images_raw as ptr GfxImageState;
+    if (img_block != nullptr) {
+        img_block[idx].layout = vt.VK_IMAGE_LAYOUT_UNDEFINED;
+    }
+    (*swap).frame_counter = (*swap).frame_counter + (1 as uint64);
+    (*frame).swapchain_owner = (swap as ptr void);
+    (*frame).slot = slot;
+    (*frame).image_index = idx;
+    (*frame).width = (*swap).width;
+    (*frame).height = (*swap).height;
+    (*frame).generation = (*swap).generation;
+    (*frame).acquired = true;
+    (*frame).submitted = false;
+    (*frame).presented = false;
+    (*frame).encoder_bound = false;
+    (*frame).alive = true;
+    (*frame).destroyed = false;
+    (*frame).error_kind = GFX_ERR_NONE;
+    (*frame).error_code = 0 as int32;
+    return GFX_ERR_NONE;
+}
+
+int32 function raw_submit_frame_command(
+    borrow mut ptr GfxDeviceState dev,
+    vt.VkCommandBuffer cmd,
+    borrow mut ptr GfxSwapchainState swap,
+    int32 slot,
+    int32 image_index,
+    vt.VkFence fence
+) {
+    var ptr vk_ext.GfxVkSubmitInfo info =
+        memory.allocate<vk_ext.GfxVkSubmitInfo>(sizeof(vk_ext.GfxVkSubmitInfo));
+    if (info == nullptr) {
+        return GFX_ERR_OUT_OF_MEMORY;
+    }
+    var vt.VkCommandBuffer one = cmd;
+    var vt.VkSemaphore wait_sem = (*swap).slots[slot].image_available;
+    var vt.VkSemaphore signal_sem = (*swap).render_finished[image_index];
+    var uint32 wait_stage = vt.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    info[0] = vk_ext.GfxVkSubmitInfo {
+        sType: vk_ext.GFX_VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        pNext: nullptr,
+        waitSemaphoreCount: 1 as uint32,
+        pWaitSemaphores: &wait_sem,
+        pWaitDstStageMask: &wait_stage,
+        commandBufferCount: 1 as uint32,
+        pCommandBuffers: &one,
+        signalSemaphoreCount: 1 as uint32,
+        pSignalSemaphores: &signal_sem
+    };
+    let vk_ext.GfxPfnQueueSubmit fn_submit = (*dev).ext.pfn_queue_submit;
+    let int32 submit_result = fn_submit((*dev).graphics_queue, 1 as uint32, info, fence);
+    memory.deallocate(info);
+    if (submit_result != vt.VK_SUCCESS) {
+        let int32 err = map_creation_error(submit_result);
+        if (err == GFX_ERR_UNKNOWN) { return GFX_ERR_DEVICE_LOST; }
+        return err;
+    }
+    return GFX_ERR_NONE;
+}
+
+int32 function frame_present_impl(borrow mut ptr GfxFrameState frame) {
+    if (!(*frame).alive || (*frame).destroyed || !(*frame).acquired) {
+        return frame_fail_after_acquire(frame, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*frame).presented) {
+        return frame_fail_after_acquire(frame, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    var ptr GfxSwapchainState swap = (*frame).swapchain_owner as ptr GfxSwapchainState;
+    if (swap == nullptr || !(*swap).alive || (*swap).destroyed ||
+        (*swap).generation != (*frame).generation) {
+        return frame_fail_after_acquire(frame, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if (!handle_device_live((*swap).device_owner, (*swap).device)) {
+        return frame_fail_after_acquire(frame, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    var ptr GfxDeviceState dev = (*swap).device_owner as ptr GfxDeviceState;
+    let int32 slot = (*frame).slot;
+    let int32 image_index = (*frame).image_index;
+    if (slot < (0 as int32) || slot >= (*swap).frames_in_flight ||
+        image_index < (0 as int32) || image_index >= (*swap).image_count ||
+        (*swap).slots[slot].in_flight == nullptr ||
+        (*swap).render_finished[image_index] == nullptr ||
+        (*swap).native_handle == nullptr) {
+        return frame_fail_after_acquire(frame, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if (!(*frame).submitted) {
+        // Consume the acquire semaphore with an empty submission so the frame
+        // slot stays synchronized and presentation can wait on render_finished.
+        @Nullable var vt.VkCommandBuffer empty_cmd = nullptr;
+        let int32 alloc_err = raw_alloc_command(dev, &empty_cmd);
+        if (alloc_err != GFX_ERR_NONE || empty_cmd == nullptr) {
+            var int32 kind = alloc_err;
+            if (kind == GFX_ERR_NONE || kind == GFX_ERR_UNKNOWN) {
+                kind = GFX_ERR_OUT_OF_MEMORY;
+            }
+            return frame_fail_after_acquire(frame, kind, 0 as int32);
+        }
+        let vk_ext.GfxPfnEndCommandBuffer fn_end = (*dev).ext.pfn_end_command_buffer;
+        let int32 end_result = fn_end(empty_cmd);
+        if (end_result != vt.VK_SUCCESS) {
+            raw_free_command(dev, empty_cmd);
+            return frame_fail_after_acquire(frame, GFX_ERR_DEVICE_LOST, end_result);
+        }
+        let int32 submit_err = raw_submit_frame_command(
+            dev, empty_cmd, swap, slot, image_index, (*swap).slots[slot].in_flight
+        );
+        if (submit_err != GFX_ERR_NONE) {
+            raw_free_command(dev, empty_cmd);
+            return frame_fail_after_acquire(frame, submit_err, 0 as int32);
+        }
+        (*swap).slots[slot].fence_pending = true;
+        let int32 wait_err = raw_wait_fence(
+            dev, (*swap).slots[slot].in_flight, 0xFFFFFFFFFFFFFFFF as uint64
+        );
+        raw_free_command(dev, empty_cmd);
+        if (wait_err != GFX_ERR_NONE) {
+            return frame_fail_after_acquire(frame, wait_err, 0 as int32);
+        }
+    }
+    var vt.VkSemaphore wait_sem = (*swap).render_finished[image_index];
+    var vt.VkSwapchainKHR sc_handle = (*swap).native_handle;
+    var uint32 image_index_u32 = image_index as uint32;
+    var vt.VkPresentInfoKHR pinfo = vt.VkPresentInfoKHR {
+        sType: vt.VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+        pNext: nullptr,
+        waitSemaphoreCount: 1 as uint32,
+        pWaitSemaphores: &wait_sem,
+        swapchainCount: 1 as uint32,
+        pSwapchains: &sc_handle,
+        pImageIndices: &image_index_u32,
+        pResults: nullptr
+    };
+    let vk.PFN_vkQueuePresentKHR fn_present = (*swap).dispatch.pfn_queue_present;
+    let vt.VkResult present_result = fn_present((*dev).graphics_queue, &pinfo);
+    (*frame).presented = true;
+    (*frame).acquired = false;
+    if (present_result == vt.VK_SUCCESS) {
+        (*frame).error_kind = GFX_ERR_NONE;
+        (*frame).error_code = 0 as int32;
+        return GFX_ERR_NONE;
+    }
+    if (present_result == vt.VK_SUBOPTIMAL_KHR ||
+        present_result == vt.VK_ERROR_OUT_OF_DATE_KHR ||
+        present_result == vk_ext.GFX_VK_ERROR_SURFACE_LOST_KHR) {
+        (*swap).out_of_date = true;
+        return frame_fail_after_acquire(frame, GFX_ERR_SWAPCHAIN_OUT_OF_DATE, present_result);
+    }
+    let int32 err = map_creation_error(present_result);
+    if (err == GFX_ERR_UNKNOWN) {
+        return frame_fail_after_acquire(frame, GFX_ERR_UNKNOWN, present_result);
+    }
+    return frame_fail_after_acquire(frame, err, present_result);
+}
+
+public int32 function frame_present(borrow mut ptr GfxFrameState frame) {
+    if ((*frame).encoder_bound && !(*frame).submitted) {
+        return frame_fail_after_acquire(frame, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    return frame_present_impl(frame);
+}
+
+public void function frame_destroy(borrow mut ptr GfxFrameState frame) {
+    if ((*frame).destroyed) {
+        return;
+    }
+    if ((*frame).alive && (*frame).acquired && !(*frame).presented) {
+        // Returning an acquired image without presenting it would strand the
+        // acquire semaphore; present it so the swapchain stays consistent.
+        frame_present_impl(frame);
+    }
+    (*frame).alive = false;
+    (*frame).destroyed = true;
+    (*frame).acquired = false;
+    (*frame).presented = false;
+    (*frame).encoder_bound = false;
+}
+
+public bool function frame_is_valid(borrow ptr GfxFrameState state) {
+    return (*state).alive && !(*state).destroyed && (*state).acquired &&
+        !(*state).presented;
+}
+
+public int32 function frame_error_kind(borrow ptr GfxFrameState state) {
+    return (*state).error_kind;
+}
+
+public int32 function frame_error_code(borrow ptr GfxFrameState state) {
+    return (*state).error_code;
+}
+
+public int32 function frame_image_index(borrow ptr GfxFrameState state) {
+    return (*state).image_index;
+}
+
+public int32 function frame_width(borrow ptr GfxFrameState state) {
+    return (*state).width;
+}
+
+public int32 function frame_height(borrow ptr GfxFrameState state) {
+    return (*state).height;
+}
+
+// ---------------------------------------------------------------------------
+// Frame-attached command encoding
+// ---------------------------------------------------------------------------
+
+void function command_encoder_begin_frame_pass(
+    borrow mut ptr GfxCommandEncoderState state,
+    borrow mut ptr GfxFrameState frame,
+    GfxEncoderDepthInput depth,
+    borrow ptr GfxRenderPassIn desc,
+    bool with_depth
+) {
+    let int32 rec_err = command_encoder_check_recording(state);
+    if (rec_err != GFX_ERR_NONE) {
+        return;
+    }
+    if ((*state).in_render_pass) {
+        command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    if (!(*frame).alive || (*frame).destroyed || !(*frame).acquired ||
+        (*frame).presented) {
+        var int32 kind = GFX_ERR_INVALID_STATE;
+        if ((*frame).error_kind != GFX_ERR_NONE) {
+            kind = (*frame).error_kind;
+        }
+        command_encoder_fail(state, kind, (*frame).error_code);
+        return;
+    }
+    if ((*state).frame_owner != nullptr &&
+        (*state).frame_owner != ((&*frame) as ptr void)) {
+        command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    if ((*frame).encoder_bound && (*state).frame_owner == nullptr) {
+        command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    var ptr GfxSwapchainState swap = (*frame).swapchain_owner as ptr GfxSwapchainState;
+    if (swap == nullptr || !swapchain_usable(swap) ||
+        (*swap).generation != (*frame).generation) {
+        command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    if ((*swap).device != (*state).device ||
+        (*swap).device_owner != (*state).device_owner) {
+        command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    if ((*frame).image_index < (0 as int32) ||
+        (*frame).image_index >= (*swap).image_count ||
+        (*frame).slot < (0 as int32) ||
+        (*frame).slot >= (*swap).frames_in_flight) {
+        command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    var ptr GfxImageViewState view_block = (*swap).views_raw as ptr GfxImageViewState;
+    if (view_block == nullptr) {
+        command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    var ptr GfxImageViewState color_view = &view_block[(*frame).image_index];
+    encoder_begin_pass(state, color_view, depth, desc, with_depth);
+    if ((*state).error_kind != GFX_ERR_NONE || !(*state).in_render_pass) {
+        return;
+    }
+    (*state).frame_owner = (&*frame) as ptr void;
+    (*state).frame_swapchain_owner = (swap as ptr void);
+    (*state).frame_slot = (*frame).slot;
+    (*state).frame_image_index = (*frame).image_index;
+    (*state).frame_generation = (*frame).generation;
+    (*frame).encoder_bound = true;
+}
+
+public void function command_encoder_begin_render_pass_frame(
+    borrow mut ptr GfxCommandEncoderState state,
+    borrow mut ptr GfxFrameState frame,
+    borrow ptr GfxRenderPassIn desc
+) {
+    let GfxEncoderDepthInput depth = GfxEncoderDepthInput {
+        native_view: nullptr,
+        owner: nullptr,
+        present: false
+    };
+    command_encoder_begin_frame_pass(state, frame, depth, desc, false);
+}
+
+public void function command_encoder_begin_render_pass_frame_with_depth(
+    borrow mut ptr GfxCommandEncoderState state,
+    borrow mut ptr GfxFrameState frame,
+    borrow ptr GfxImageViewState depth_view,
+    borrow ptr GfxRenderPassIn desc
+) {
+    var GfxEncoderDepthInput depth = GfxEncoderDepthInput {
+        native_view: nullptr,
+        owner: nullptr,
+        present: false
+    };
+    if (image_view_is_valid(depth_view)) {
+        depth.native_view = (*depth_view).view;
+        depth.owner = (*depth_view).image_owner;
+        depth.present = true;
+    }
+    command_encoder_begin_frame_pass(state, frame, depth, desc, true);
+}
+
+int32 function command_encoder_submit_frame(borrow mut ptr GfxCommandEncoderState state) {
+    var ptr GfxFrameState frame = (*state).frame_owner as ptr GfxFrameState;
+    var ptr GfxSwapchainState swap = (*state).frame_swapchain_owner as ptr GfxSwapchainState;
+    if (frame == nullptr || swap == nullptr) {
+        (*state).submit_failed = true;
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if (!(*frame).alive || (*frame).destroyed || !(*frame).acquired ||
+        (*frame).presented || (*frame).submitted ||
+        (*frame).generation != (*state).frame_generation ||
+        (*swap).generation != (*state).frame_generation ||
+        !swapchain_usable(swap) || !(*swap).alive || (*swap).destroyed) {
+        (*state).submit_failed = true;
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*swap).device != (*state).device ||
+        (*swap).device_owner != (*state).device_owner) {
+        (*state).submit_failed = true;
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    let int32 slot = (*state).frame_slot;
+    let int32 image_index = (*state).frame_image_index;
+    if (slot < (0 as int32) || slot >= (*swap).frames_in_flight ||
+        image_index < (0 as int32) || image_index >= (*swap).image_count) {
+        (*state).submit_failed = true;
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    let vt.VkFence fence = (*swap).slots[slot].in_flight;
+    if (fence == nullptr || (*swap).slots[slot].image_available == nullptr ||
+        (*swap).render_finished[image_index] == nullptr) {
+        (*state).submit_failed = true;
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    var ptr GfxDeviceState dev = (*state).device_owner as ptr GfxDeviceState;
+    let int32 submit_err = raw_submit_frame_command(
+        dev, (*state).cmd, swap, slot, image_index, fence
+    );
+    if (submit_err != GFX_ERR_NONE) {
+        (*state).submit_failed = true;
+        return command_encoder_fail(state, submit_err, 0 as int32);
+    }
+    (*state).fence = fence;
+    (*state).fence_shared = true;
+    (*state).submitted = true;
+    (*swap).slots[slot].fence_pending = true;
+    (*frame).submitted = true;
+    command_encoder_clear_error(state);
+    return GFX_ERR_NONE;
+}

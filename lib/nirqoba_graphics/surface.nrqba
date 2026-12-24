@@ -10,11 +10,12 @@ public type Surface = gfx.Surface;
 public type Swapchain = gfx.Swapchain;
 public type SwapchainDesc = gfx.SwapchainDesc;
 public type PresentMode = gfx.PresentMode;
+public type Frame = gfx.Frame;
 
 public SwapchainDesc function default_swapchain_desc(int32 width, int32 height) {
     return gfx.default_swapchain_desc(width, height);
 }
 
 public int32 function surface_module_version() {
-    return 2 as int32;
+    return 3 as int32;
 }

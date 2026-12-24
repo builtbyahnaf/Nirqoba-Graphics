@@ -1736,6 +1736,27 @@ public class Swapchain {
         return self.state != nullptr && internal.swapchain_is_minimized(&*self.state);
     }
 
+    public function recreate(int32 width, int32 height) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.swapchain_recreate(&*self.state, width, height);
+        return error_from_internal(kind, internal.swapchain_error_code(&*self.state));
+    }
+
+    public function acquire_frame() -> Frame {
+        var ptr internal.GfxFrameState frame_state =
+            memory.allocate<internal.GfxFrameState>(sizeof(internal.GfxFrameState));
+        if (frame_state != nullptr) {
+            if (self.state != nullptr) {
+                internal.swapchain_acquire_frame(&*self.state, frame_state);
+            } else {
+                internal.frame_init_invalid(frame_state);
+            }
+        }
+        return Frame { state: frame_state };
+    }
+
     public function destroy() -> void {
         if (self.state != nullptr) {
             internal.swapchain_destroy(&*self.state);
@@ -1744,6 +1765,73 @@ public class Swapchain {
 }
 
 impl Drop for Swapchain {
+    void function drop() {
+        if (self.state != nullptr) {
+            self.destroy();
+        }
+    }
+}
+
+// One acquired swapchain image. While valid, an encoder may render into it via
+// CommandEncoder.begin_render_pass_frame(); after submission, present() hands
+// the image to the presentation engine. Frames must be destroyed or dropped
+// before the Swapchain and Device that created them. Dropping an acquired frame
+// that was never presented presents it implicitly so the swapchain stays
+// consistent.
+public class Frame {
+    private owned ptr internal.GfxFrameState state;
+
+    public function is_valid() -> bool {
+        return self.state != nullptr && internal.frame_is_valid(&*self.state);
+    }
+
+    public function last_error() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        return error_from_internal(
+            internal.frame_error_kind(&*self.state),
+            internal.frame_error_code(&*self.state)
+        );
+    }
+
+    public function image_index() -> int32 {
+        if (self.state == nullptr) {
+            return 0 as int32;
+        }
+        return internal.frame_image_index(&*self.state);
+    }
+
+    public function width() -> int32 {
+        if (self.state == nullptr) {
+            return 0 as int32;
+        }
+        return internal.frame_width(&*self.state);
+    }
+
+    public function height() -> int32 {
+        if (self.state == nullptr) {
+            return 0 as int32;
+        }
+        return internal.frame_height(&*self.state);
+    }
+
+    public function present() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.frame_present(&*self.state);
+        return error_from_internal(kind, internal.frame_error_code(&*self.state));
+    }
+
+    public function destroy() -> void {
+        if (self.state != nullptr) {
+            internal.frame_destroy(&*self.state);
+        }
+    }
+}
+
+impl Drop for Frame {
     void function drop() {
         if (self.state != nullptr) {
             self.destroy();
@@ -2508,6 +2596,56 @@ public class CommandEncoder {
         let ptr internal.GfxImageViewState depth_state = &*(*depth).state;
         internal.command_encoder_begin_render_pass_with_depth(
             &*self.state, &*color_state, &*depth_state, &input
+        );
+        return error_from_internal(
+            internal.command_encoder_error_kind(&*self.state),
+            internal.command_encoder_error_code(&*self.state)
+        );
+    }
+
+    public function begin_render_pass_frame(
+        borrow ptr Frame frame,
+        RenderPassDesc desc
+    ) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        var internal.GfxRenderPassIn input = render_pass_in_from_public(desc);
+        if ((*frame).state == nullptr) {
+            let int32 kind = internal.command_encoder_fail_invalid_state(&*self.state);
+            return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+        }
+        var ptr internal.GfxFrameState frame_state = &*(*frame).state;
+        internal.command_encoder_begin_render_pass_frame(
+            &*self.state, &*frame_state, &input
+        );
+        return error_from_internal(
+            internal.command_encoder_error_kind(&*self.state),
+            internal.command_encoder_error_code(&*self.state)
+        );
+    }
+
+    public function begin_render_pass_frame_with_depth(
+        borrow ptr Frame frame,
+        borrow ptr ImageView depth,
+        RenderPassDesc desc
+    ) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        var internal.GfxRenderPassIn input = render_pass_in_from_public(desc);
+        if ((*frame).state == nullptr) {
+            let int32 kind = internal.command_encoder_fail_invalid_state(&*self.state);
+            return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+        }
+        if ((*depth).state == nullptr) {
+            let int32 kind = internal.command_encoder_fail_invalid_state(&*self.state);
+            return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+        }
+        var ptr internal.GfxFrameState frame_state = &*(*frame).state;
+        let ptr internal.GfxImageViewState depth_state = &*(*depth).state;
+        internal.command_encoder_begin_render_pass_frame_with_depth(
+            &*self.state, &*frame_state, &*depth_state, &input
         );
         return error_from_internal(
             internal.command_encoder_error_kind(&*self.state),

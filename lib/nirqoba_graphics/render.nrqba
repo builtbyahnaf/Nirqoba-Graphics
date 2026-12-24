@@ -1,4 +1,4 @@
-﻿module render;
+module render;
 
 // nirqoba_graphics.render - backend-independent rendering interfaces.
 // Render passes and command encoding; importing this module never creates a
@@ -12,11 +12,19 @@ public type DeviceCapabilities = gfx.DeviceCapabilities;
 public type IndexType = gfx.IndexType;
 public type RenderPassDesc = gfx.RenderPassDesc;
 public type CommandEncoder = gfx.CommandEncoder;
+public type Frame = gfx.Frame;
+public type Swapchain = gfx.Swapchain;
+public type SwapchainDesc = gfx.SwapchainDesc;
+public type PresentMode = gfx.PresentMode;
 
 public RenderPassDesc function default_render_pass_desc() {
     return gfx.default_render_pass_desc();
 }
 
+public SwapchainDesc function default_swapchain_desc(int32 width, int32 height) {
+    return gfx.default_swapchain_desc(width, height);
+}
+
 public int32 function render_module_version() {
-    return 2 as int32;
+    return 3 as int32;
 }
