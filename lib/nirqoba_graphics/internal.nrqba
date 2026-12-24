@@ -348,3 +348,465 @@ int32 function map_creation_error(int32 result) {
     return GFX_ERR_UNKNOWN;
 }
 
+// ---------------------------------------------------------------------------
+// Instance lifecycle
+// ---------------------------------------------------------------------------
+
+void function instance_init(borrow mut ptr GfxInstanceState state, int32 requested_backend) {
+    (*state).adapter_count = 0 as int32;
+    (*state).backend_kind = requested_backend;
+    (*state).alive = false;
+    (*state).destroyed = false;
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+    (*state).owner.instance = nullptr;
+    (*state).owner.dispatch = empty_instance_dispatch();
+    (*state).owner.ext = empty_instance_ext();
+    (*state).owner.instance_api_version = 0 as uint32;
+    (*state).owner.has_surface_extension = false;
+    (*state).owner.has_win32_surface_extension = false;
+    (*state).owner.null_backend = false;
+
+    var int32 backend = requested_backend;
+    if (backend == GFX_BACKEND_AUTO) {
+        backend = GFX_BACKEND_VULKAN;
+    }
+    if (backend == GFX_BACKEND_NULL) {
+        (*state).backend_kind = GFX_BACKEND_NULL;
+        (*state).owner.null_backend = true;
+        (*state).alive = true;
+        return;
+    }
+    if (backend != GFX_BACKEND_VULKAN) {
+        (*state).error_kind = GFX_ERR_INVALID_ARGUMENT;
+        return;
+    }
+    (*state).backend_kind = GFX_BACKEND_VULKAN;
+
+    let vk.VulkanGlobal global = vk.VulkanGlobal.load();
+    if (!global.is_valid()) {
+        (*state).error_kind = GFX_ERR_BACKEND_UNAVAILABLE;
+        return;
+    }
+
+    // Optional instance extensions. Missing surface support is not an instance
+    // failure: creating a Surface later reports ExtensionUnavailable.
+    var bool has_surface = false;
+    var bool has_win32_surface = false;
+    let vk_ext.GfxPfnEnumerateInstanceExtensionProperties fn_enum_ext =
+        vk_ext.load_enumerate_instance_extensions();
+    if (fn_enum_ext != nullptr) {
+        var uint32 ext_count = 0 as uint32;
+        if (fn_enum_ext(nullptr, &ext_count, nullptr) == vt.VK_SUCCESS && ext_count > (0 as uint32)) {
+            var uint32 capped = ext_count;
+            if (capped > (256 as uint32)) {
+                capped = 256 as uint32;
+            }
+            var ptr vk_ext.GfxVkExtensionProperties ext_props =
+                memory.allocate<vk_ext.GfxVkExtensionProperties>(
+                    sizeof(vk_ext.GfxVkExtensionProperties) * (capped as int)
+                );
+            if (ext_props != nullptr) {
+                var uint32 filled = capped;
+                let vt.VkResult ext_res = fn_enum_ext(nullptr, &filled, ext_props);
+                if (ext_res == vt.VK_SUCCESS || ext_res == (5 as int32)) {
+                    var uint32 i = 0 as uint32;
+                    while (i < filled) {
+                        if (vk_ext.extension_name_equals(&ext_props[i as int], vk_ext.GFX_VK_EXT_SURFACE)) {
+                            has_surface = true;
+                        }
+                        if (vk_ext.extension_name_equals(&ext_props[i as int], vk_ext.GFX_VK_EXT_WIN32_SURFACE)) {
+                            has_win32_surface = true;
+                        }
+                        i = i + (1 as uint32);
+                    }
+                }
+                memory.deallocate(ext_props);
+            }
+        }
+    }
+    if (!has_surface) {
+        has_win32_surface = false;
+    }
+
+    var vt.CStr[2] enabled_exts = [
+        vk_ext.GFX_VK_EXT_SURFACE as vt.CStr,
+        vk_ext.GFX_VK_EXT_WIN32_SURFACE as vt.CStr
+    ];
+    var uint32 enabled_count = 0 as uint32;
+    if (has_surface) {
+        enabled_count = 1 as uint32;
+        if (has_win32_surface) {
+            enabled_count = 2 as uint32;
+        }
+    }
+
+    var uint32[3] versions = [
+        vk_ext.make_api_version(1 as uint32, 2 as uint32),
+        vk_ext.make_api_version(1 as uint32, 1 as uint32),
+        vk_ext.make_api_version(1 as uint32, 0 as uint32)
+    ];
+    var bool created = false;
+    var uint32 selected_version = 0 as uint32;
+    var int32 last_result = 0 as int32;
+    @Nullable var vt.VkInstance raw_instance = nullptr;
+    var int version_index = 0;
+    while (version_index < 3) {
+        var vt.VkApplicationInfo app_info = vt.VkApplicationInfo {
+            sType: vt.VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            pNext: nullptr,
+            pApplicationName: "NirqobaGraphics" as vt.CStr,
+            applicationVersion: vk_ext.make_api_version(1 as uint32, 0 as uint32) >> (12 as uint32),
+            pEngineName: "NirqobaGraphics" as vt.CStr,
+            engineVersion: vk_ext.make_api_version(1 as uint32, 0 as uint32) >> (12 as uint32),
+            apiVersion: versions[version_index]
+        };
+        var vt.VkInstanceCreateInfo create_info = vt.VkInstanceCreateInfo {
+            sType: vt.VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            pNext: nullptr,
+            flags: 0 as uint32,
+            pApplicationInfo: &app_info,
+            enabledLayerCount: 0 as uint32,
+            ppEnabledLayerNames: nullptr,
+            enabledExtensionCount: enabled_count,
+            ppEnabledExtensionNames: &enabled_exts[0]
+        };
+        raw_instance = nullptr;
+        let vt.VkResult result = global.create_instance(&create_info, &raw_instance);
+        last_result = result;
+        if (result == vt.VK_SUCCESS && raw_instance != nullptr) {
+            created = true;
+            selected_version = versions[version_index];
+            break;
+        }
+        version_index = version_index + 1;
+    }
+    if (!created) {
+        (*state).error_kind = GFX_ERR_BACKEND_UNAVAILABLE;
+        (*state).error_code = last_result;
+        return;
+    }
+
+    var vk.VulkanInstance dispatch = vk.VulkanInstance.load(raw_instance);
+    let bool dispatch_ok = dispatch.handle != nullptr &&
+        dispatch.pfn_destroy_instance != nullptr &&
+        dispatch.pfn_enumerate_physical_devices != nullptr &&
+        dispatch.pfn_get_queue_family_props != nullptr &&
+        dispatch.pfn_create_device != nullptr;
+    if (!dispatch_ok) {
+        if (dispatch.pfn_destroy_instance != nullptr && dispatch.handle != nullptr) {
+            dispatch.destroy();
+        }
+        (*state).error_kind = GFX_ERR_BACKEND_UNAVAILABLE;
+        (*state).error_code = vk_ext.GFX_VK_ERROR_EXTENSION_NOT_PRESENT;
+        return;
+    }
+
+    var vk_ext.GfxVkInstanceExt ext = vk_ext.GfxVkInstanceExt.load(raw_instance);
+    let bool ext_ok = ext.pfn_get_physical_device_properties != nullptr &&
+        ext.pfn_get_physical_device_memory_properties != nullptr &&
+        ext.pfn_enumerate_device_extension_properties != nullptr;
+    if (!ext_ok) {
+        dispatch.destroy();
+        (*state).error_kind = GFX_ERR_BACKEND_UNAVAILABLE;
+        (*state).error_code = vk_ext.GFX_VK_ERROR_EXTENSION_NOT_PRESENT;
+        return;
+    }
+
+    var uint32 device_count = 0 as uint32;
+    let vk.PFN_vkEnumeratePhysicalDevices fn_enum_devices =
+        dispatch.pfn_enumerate_physical_devices;
+    let vt.VkResult enum_result =
+        fn_enum_devices(raw_instance, &device_count, nullptr);
+    if (enum_result != vt.VK_SUCCESS || device_count == (0 as uint32)) {
+        dispatch.destroy();
+        (*state).error_kind = map_creation_error(enum_result);
+        if ((*state).error_kind == GFX_ERR_UNKNOWN) {
+            (*state).error_kind = GFX_ERR_ADAPTER_UNAVAILABLE;
+        }
+        (*state).error_code = enum_result;
+        return;
+    }
+
+    var uint32 capped_devices = device_count;
+    if (capped_devices > (16 as uint32)) {
+        capped_devices = 16 as uint32;
+    }
+    var ptr vt.VkPhysicalDevice devices =
+        memory.allocate<vt.VkPhysicalDevice>(
+            sizeof(vt.VkPhysicalDevice) * (capped_devices as int)
+        );
+    if (devices == nullptr) {
+        dispatch.destroy();
+        (*state).error_kind = GFX_ERR_OUT_OF_MEMORY;
+        return;
+    }
+    var uint32 filled_devices = capped_devices;
+    let vt.VkResult enum_result2 =
+        fn_enum_devices(raw_instance, &filled_devices, devices);
+    if ((enum_result2 != vt.VK_SUCCESS && enum_result2 != (5 as int32)) ||
+        filled_devices == (0 as uint32)) {
+        memory.deallocate(devices);
+        dispatch.destroy();
+        (*state).error_kind = GFX_ERR_ADAPTER_UNAVAILABLE;
+        (*state).error_code = enum_result2;
+        return;
+    }
+
+    var uint32 i = 0 as uint32;
+    while (i < filled_devices) {
+        fill_adapter_record(state, i as int, devices[i as int], &ext, &dispatch);
+        i = i + (1 as uint32);
+    }
+    memory.deallocate(devices);
+
+    (*state).owner.instance = raw_instance;
+    (*state).owner.dispatch = dispatch;
+    (*state).owner.ext = ext;
+    (*state).owner.instance_api_version = selected_version;
+    (*state).owner.has_surface_extension = has_surface;
+    (*state).owner.has_win32_surface_extension = has_win32_surface;
+    (*state).owner.null_backend = false;
+    (*state).adapter_count = filled_devices as int32;
+    (*state).alive = true;
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+public void function instance_destroy(borrow mut ptr GfxInstanceState state) {
+    if ((*state).destroyed) {
+        return;
+    }
+    (*state).destroyed = true;
+    (*state).alive = false;
+    if (!(*state).owner.null_backend && (*state).owner.dispatch.handle != nullptr) {
+        (*state).owner.dispatch.destroy();
+    }
+    (*state).owner.instance = nullptr;
+}
+
+public bool function instance_is_valid(borrow ptr GfxInstanceState state) {
+    return (*state).alive && !(*state).destroyed;
+}
+
+public int32 function instance_backend_kind(borrow ptr GfxInstanceState state) {
+    return (*state).backend_kind;
+}
+
+public int32 function instance_adapter_count(borrow ptr GfxInstanceState state) {
+    if (!(*state).alive || (*state).destroyed || (*state).owner.null_backend) {
+        return 0 as int32;
+    }
+    return (*state).adapter_count;
+}
+
+public int32 function instance_error_kind(borrow ptr GfxInstanceState state) {
+    return (*state).error_kind;
+}
+
+public int32 function instance_error_code(borrow ptr GfxInstanceState state) {
+    return (*state).error_code;
+}
+
+public GfxAdapterInfoOut function instance_adapter_info(
+    borrow ptr GfxInstanceState state,
+    int32 index
+) {
+    var GfxAdapterInfoOut info = GfxAdapterInfoOut {
+        name: "" + "",
+        vendor_id: 0 as uint32,
+        device_id: 0 as uint32,
+        device_type: 0 as int32,
+        api_version: 0 as uint32,
+        driver_version: 0 as uint32,
+        memory_heap_count: 0 as uint32,
+        memory_size: 0 as uint64,
+        has_graphics: false,
+        has_compute: false,
+        has_transfer: false
+    };
+    if (!(*state).alive || (*state).destroyed || index < (0 as int32) ||
+        index >= (*state).adapter_count || (*state).owner.null_backend) {
+        return info;
+    }
+    let GfxAdapterRecord record = (*state).adapters[index];
+    info.name = record_name(&record);
+    info.vendor_id = record.vendor_id;
+    info.device_id = record.device_id;
+    info.device_type = record.device_type;
+    info.api_version = record.api_version;
+    info.driver_version = record.driver_version;
+    info.memory_heap_count = record.memory_heap_count;
+    info.memory_size = record.memory_size;
+    info.has_graphics = record.has_graphics;
+    info.has_compute = record.has_compute;
+    info.has_transfer = record.has_transfer;
+    return info;
+}
+
+// ---------------------------------------------------------------------------
+// Adapter selection
+// ---------------------------------------------------------------------------
+
+public void function adapter_init(
+    borrow mut ptr GfxAdapterState state,
+    borrow ptr GfxInstanceState instance,
+    int32 requested_index
+) {
+    (*state).owner = (*instance).owner;
+    (*state).index = (0 - 1) as int32;
+    (*state).alive = false;
+    (*state).destroyed = false;
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+
+    if (!instance_is_valid(instance)) {
+        (*state).error_kind = GFX_ERR_INVALID_STATE;
+        return;
+    }
+    if ((*instance).owner.null_backend) {
+        (*state).error_kind = GFX_ERR_ADAPTER_UNAVAILABLE;
+        return;
+    }
+
+    var int32 chosen = (0 - 1) as int32;
+    if (requested_index < (0 as int32)) {
+        // Prefer discrete GPUs, then integrated GPUs, then any other adapter
+        // that exposes a graphics queue.
+        var int32 pass = 0 as int32;
+        while (pass < (3 as int32) && chosen < (0 as int32)) {
+            var int32 scan = 0 as int32;
+            while (scan < (*instance).adapter_count && chosen < (0 as int32)) {
+                let GfxAdapterRecord record = (*instance).adapters[scan as int];
+                if (record.has_graphics) {
+                    if (pass == (0 as int32) && record.device_type == vk_ext.GFX_VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+                        chosen = scan;
+                    } else if (pass == (1 as int32) && record.device_type == vk_ext.GFX_VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+                        chosen = scan;
+                    } else if (pass == (2 as int32) &&
+                               record.device_type != vk_ext.GFX_VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
+                               record.device_type != vk_ext.GFX_VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+                        chosen = scan;
+                    }
+                }
+                scan = scan + (1 as int32);
+            }
+            pass = pass + (1 as int32);
+        }
+        if (chosen < (0 as int32)) {
+            (*state).error_kind = GFX_ERR_UNSUPPORTED;
+            return;
+        }
+    } else {
+        if (requested_index >= (*instance).adapter_count) {
+            (*state).error_kind = GFX_ERR_INVALID_ARGUMENT;
+            return;
+        }
+        let GfxAdapterRecord record = (*instance).adapters[requested_index as int];
+        if (!record.has_graphics) {
+            (*state).error_kind = GFX_ERR_UNSUPPORTED;
+            return;
+        }
+        chosen = requested_index;
+    }
+
+    (*state).index = chosen;
+    let GfxAdapterRecord selected = (*instance).adapters[chosen as int];
+    (*state).record = selected;
+    (*state).alive = true;
+}
+
+public void function adapter_init_invalid(borrow mut ptr GfxAdapterState state) {
+    (*state).owner.instance = nullptr;
+    (*state).owner.null_backend = true;
+    (*state).record.physical_device = nullptr;
+    (*state).index = (0 - 1) as int32;
+    (*state).alive = false;
+    (*state).destroyed = true;
+    (*state).error_kind = GFX_ERR_INVALID_STATE;
+    (*state).error_code = 0 as int32;
+}
+
+public void function adapter_destroy(borrow mut ptr GfxAdapterState state) {
+    (*state).destroyed = true;
+    (*state).alive = false;
+    (*state).owner.instance = nullptr;
+    (*state).record.physical_device = nullptr;
+}
+
+public bool function adapter_is_valid(borrow ptr GfxAdapterState state) {
+    return (*state).alive && !(*state).destroyed;
+}
+
+public int32 function adapter_error_kind(borrow ptr GfxAdapterState state) {
+    return (*state).error_kind;
+}
+
+public int32 function adapter_error_code(borrow ptr GfxAdapterState state) {
+    return (*state).error_code;
+}
+
+public int32 function adapter_index(borrow ptr GfxAdapterState state) {
+    return (*state).index;
+}
+
+public GfxAdapterInfoOut function adapter_info(borrow ptr GfxAdapterState state) {
+    var GfxAdapterInfoOut info = GfxAdapterInfoOut {
+        name: "" + "",
+        vendor_id: 0 as uint32,
+        device_id: 0 as uint32,
+        device_type: 0 as int32,
+        api_version: 0 as uint32,
+        driver_version: 0 as uint32,
+        memory_heap_count: 0 as uint32,
+        memory_size: 0 as uint64,
+        has_graphics: false,
+        has_compute: false,
+        has_transfer: false
+    };
+    if (!adapter_is_valid(state)) {
+        return info;
+    }
+    let GfxAdapterRecord record = (*state).record;
+    info.name = record_name(&record);
+    info.vendor_id = record.vendor_id;
+    info.device_id = record.device_id;
+    info.device_type = record.device_type;
+    info.api_version = record.api_version;
+    info.driver_version = record.driver_version;
+    info.memory_heap_count = record.memory_heap_count;
+    info.memory_size = record.memory_size;
+    info.has_graphics = record.has_graphics;
+    info.has_compute = record.has_compute;
+    info.has_transfer = record.has_transfer;
+    return info;
+}
+
+// ---------------------------------------------------------------------------
+// Device lifecycle
+// ---------------------------------------------------------------------------
+
+void function clear_device_state(borrow mut ptr GfxDeviceState state) {
+    (*state).device = nullptr;
+    (*state).graphics_queue = nullptr;
+    (*state).compute_queue = nullptr;
+    (*state).transfer_queue = nullptr;
+    (*state).graphics_family = (0 - 1) as int32;
+    (*state).compute_family = (0 - 1) as int32;
+    (*state).transfer_family = (0 - 1) as int32;
+    (*state).api_major = 0 as int32;
+    (*state).api_minor = 0 as int32;
+    (*state).max_push_constant_size = 0 as int32;
+    (*state).max_image_dimension_2d = 0 as int32;
+    (*state).max_color_attachments = 0 as int32;
+    (*state).supports_compute = false;
+    (*state).supports_sampled_images = false;
+    (*state).supports_depth = false;
+    (*state).supports_swapchain = false;
+    (*state).supports_timeline_semaphores = false;
+    (*state).alive = false;
+    (*state).destroyed = false;
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
