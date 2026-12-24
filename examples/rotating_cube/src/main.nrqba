@@ -1,0 +1,702 @@
+import env;
+import list;
+import math3d;
+import nirqoba_graphics as gfx;
+import result;
+import string;
+import time;
+import win32;
+
+// Nirqoba Graphics - Rotating textured cube
+//
+// The first complete public 3D rendering workflow of Nirqoba Graphics:
+//
+//   * a real Win32 window presenting through a Vulkan surface and swapchain
+//   * a 24-vertex, 36-index cube drawn with an index buffer
+//   * a procedural 64x64 RGBA8 checker texture sampled through a combined
+//     image sampler descriptor set
+//   * a 128-byte push constant block carrying the `mvp` and `model` matrices
+//   * a Depth32Float attachment rebuilt whenever the swapchain is recreated
+//   * swapchain recreation on resize, minimize, and out-of-date results
+//
+// Usage:
+//
+//   rotating_cube [--frames=N]
+//
+// With `--frames=N` the example presents N frames and exits, which makes it
+// usable as an automated smoke test. Without it the cube spins until the
+// window is closed.
+
+// Reports a failed graphics call with context; returns true on failure.
+bool function step_failed(gfx.GraphicsError err, string what) {
+    if (!gfx.graphics_failed(err)) {
+        return false;
+    }
+    print("error:");
+    print(what);
+    print(gfx.error_kind_name(err.kind));
+    return true;
+}
+
+// Records, submits, and presents one cube frame. Returns 0 when the frame was
+// presented, 1 when the swapchain is out of date (including a minimized
+// window) and should be recreated, and 2 on a fatal error.
+int function render_frame(
+    borrow ptr gfx.Device device,
+    borrow ptr gfx.Swapchain swap,
+    borrow ptr gfx.ImageView depth_view,
+    borrow ptr gfx.Pipeline pipeline,
+    borrow ptr gfx.BindGroup bind_group,
+    borrow ptr gfx.Buffer vertex_buffer,
+    borrow ptr gfx.Buffer index_buffer,
+    borrow ptr uint8 pc_bytes
+) {
+    var gfx.Frame frame = (*swap).acquire_frame();
+    if (!frame.is_valid()) {
+        let gfx.GraphicsError acquired = frame.last_error();
+        if (acquired.kind == gfx.ErrorKind.SwapchainOutOfDate ||
+            (*swap).is_minimized()) {
+            return 1;
+        }
+        print("error: frame acquisition failed");
+        print(gfx.error_kind_name(acquired.kind));
+        return 2;
+    }
+
+    var gfx.CommandEncoder enc = (*device).create_command_encoder();
+    var gfx.RenderPassDesc rp = gfx.default_render_pass_desc();
+    rp.clear_r = 0.07 as float;
+    rp.clear_g = 0.08 as float;
+    rp.clear_b = 0.11 as float;
+    rp.clear_a = 1.0 as float;
+    rp.clear_depth_value = 1.0 as float;
+
+    var bool ok = true;
+    if (step_failed(
+        enc.begin_render_pass_frame_with_depth(&frame, depth_view, rp),
+        "begin render pass"
+    )) {
+        ok = false;
+    }
+    if (ok && step_failed(
+        enc.bind_group(0 as uint32, bind_group), "bind texture group"
+    )) {
+        ok = false;
+    }
+    if (ok && step_failed(enc.bind_pipeline(pipeline), "bind pipeline")) {
+        ok = false;
+    }
+    if (ok && step_failed(
+        enc.bind_vertex_buffer(0 as uint32, vertex_buffer, 0 as uint64),
+        "bind vertex buffer"
+    )) {
+        ok = false;
+    }
+    if (ok && step_failed(
+        enc.bind_index_buffer(index_buffer, 0 as uint64, gfx.IndexType.Uint32),
+        "bind index buffer"
+    )) {
+        ok = false;
+    }
+    if (ok && step_failed(
+        enc.push_constants(0 as uint32, 128 as uint32, pc_bytes),
+        "push constants"
+    )) {
+        ok = false;
+    }
+    if (ok && step_failed(
+        enc.draw_indexed(
+            36 as uint32, 1 as uint32, 0 as uint32, 0 as int32, 0 as uint32
+        ),
+        "draw indexed"
+    )) {
+        ok = false;
+    }
+    if (ok && step_failed(enc.end_render_pass(), "end render pass")) {
+        ok = false;
+    }
+    if (ok && step_failed(enc.end(), "end command buffer")) {
+        ok = false;
+    }
+    if (!ok) {
+        frame.destroy();
+        enc.destroy();
+        return 2;
+    }
+    if (step_failed(enc.submit(), "submit")) {
+        frame.destroy();
+        enc.destroy();
+        return 2;
+    }
+    let gfx.GraphicsError presented = frame.present();
+    if (presented.kind == gfx.ErrorKind.SwapchainOutOfDate) {
+        enc.wait();
+        enc.destroy();
+        return 1;
+    }
+    if (step_failed(presented, "present")) {
+        enc.wait();
+        enc.destroy();
+        return 2;
+    }
+    if (step_failed(enc.wait(), "wait for frame")) {
+        enc.destroy();
+        return 2;
+    }
+    enc.destroy();
+    return 0;
+}
+
+int function main() {
+    let int window_width = 960;
+    let int window_height = 720;
+
+    // ---- command line -------------------------------------------------
+    var int max_frames = 0; // 0 presents frames until the window is closed
+    var list.List<string_owned> argv = env.args();
+    var int arg_i = 0;
+    while (arg_i < argv.len) {
+        let string arg = string.at(&argv, arg_i);
+        if (string.starts_with(arg, "--frames=")) {
+            let string_owned digits = string.substring(arg, 9, arg.length);
+            let result.Result<int64, int> parsed = string.parse_int(digits);
+            let int64 value = match parsed {
+                Result.Ok(v) => v,
+                Result.Err(e) => 0 as int64
+            };
+            if (value > (0 as int64)) {
+                max_frames = value as int;
+            }
+        }
+        arg_i = arg_i + 1;
+    }
+
+    // ---- window, instance, device, surface ----------------------------
+    var win32.NativeWindow window = win32.NativeWindow.create(
+        "NirqobaRotatingCube",
+        "Nirqoba Graphics - Rotating Cube",
+        window_width as int32,
+        window_height as int32,
+        true
+    );
+    if (!window.is_valid()) {
+        print("error: could not create a Win32 window");
+        return 1;
+    }
+    var gfx.Instance instance = gfx.Instance.create();
+    if (!instance.is_valid()) {
+        print("error: could not create a Vulkan instance");
+        window.destroy();
+        return 1;
+    }
+    var gfx.Adapter adapter = instance.request_adapter();
+    var gfx.Device device = adapter.request_device();
+    if (!device.is_valid()) {
+        print("error: could not create a Vulkan device");
+        adapter.destroy();
+        instance.destroy();
+        window.destroy();
+        return 1;
+    }
+    var gfx.Surface surface = instance.create_surface(window.handle());
+    if (!surface.is_valid()) {
+        print("error: could not create a Vulkan surface");
+        device.destroy();
+        adapter.destroy();
+        instance.destroy();
+        window.destroy();
+        return 1;
+    }
+
+    // ---- swapchain ----------------------------------------------------
+    var gfx.SwapchainDesc swap_desc = gfx.default_swapchain_desc(
+        window_width as int32, window_height as int32
+    );
+    swap_desc.frames_in_flight = 2 as int32;
+    var gfx.Swapchain swap = device.create_swapchain(&surface, swap_desc);
+    if (!swap.is_valid()) {
+        print("error: could not create a swapchain");
+        print(gfx.error_kind_name(swap.last_error().kind));
+        surface.destroy();
+        device.destroy();
+        adapter.destroy();
+        instance.destroy();
+        window.destroy();
+        return 1;
+    }
+
+    // ---- cube geometry ------------------------------------------------
+    // 24 vertices, 8 float32 per vertex (position, uv, normal), stride 32.
+    var ptr float vdata = memory.allocate<float>(768);
+    // face 0: normal (0, 0, 1)
+    vdata[0] = -1.0 as float;
+    vdata[1] = -1.0 as float;
+    vdata[2] = 1.0 as float;
+    vdata[3] = 0.0 as float;
+    vdata[4] = 1.0 as float;
+    vdata[5] = 0.0 as float;
+    vdata[6] = 0.0 as float;
+    vdata[7] = 1.0 as float;
+    vdata[8] = 1.0 as float;
+    vdata[9] = -1.0 as float;
+    vdata[10] = 1.0 as float;
+    vdata[11] = 1.0 as float;
+    vdata[12] = 1.0 as float;
+    vdata[13] = 0.0 as float;
+    vdata[14] = 0.0 as float;
+    vdata[15] = 1.0 as float;
+    vdata[16] = 1.0 as float;
+    vdata[17] = 1.0 as float;
+    vdata[18] = 1.0 as float;
+    vdata[19] = 1.0 as float;
+    vdata[20] = 0.0 as float;
+    vdata[21] = 0.0 as float;
+    vdata[22] = 0.0 as float;
+    vdata[23] = 1.0 as float;
+    vdata[24] = -1.0 as float;
+    vdata[25] = 1.0 as float;
+    vdata[26] = 1.0 as float;
+    vdata[27] = 0.0 as float;
+    vdata[28] = 0.0 as float;
+    vdata[29] = 0.0 as float;
+    vdata[30] = 0.0 as float;
+    vdata[31] = 1.0 as float;
+    // face 1: normal (0, 0, -1)
+    vdata[32] = 1.0 as float;
+    vdata[33] = -1.0 as float;
+    vdata[34] = -1.0 as float;
+    vdata[35] = 0.0 as float;
+    vdata[36] = 1.0 as float;
+    vdata[37] = 0.0 as float;
+    vdata[38] = 0.0 as float;
+    vdata[39] = -1.0 as float;
+    vdata[40] = -1.0 as float;
+    vdata[41] = -1.0 as float;
+    vdata[42] = -1.0 as float;
+    vdata[43] = 1.0 as float;
+    vdata[44] = 1.0 as float;
+    vdata[45] = 0.0 as float;
+    vdata[46] = 0.0 as float;
+    vdata[47] = -1.0 as float;
+    vdata[48] = -1.0 as float;
+    vdata[49] = 1.0 as float;
+    vdata[50] = -1.0 as float;
+    vdata[51] = 1.0 as float;
+    vdata[52] = 0.0 as float;
+    vdata[53] = 0.0 as float;
+    vdata[54] = 0.0 as float;
+    vdata[55] = -1.0 as float;
+    vdata[56] = 1.0 as float;
+    vdata[57] = 1.0 as float;
+    vdata[58] = -1.0 as float;
+    vdata[59] = 0.0 as float;
+    vdata[60] = 0.0 as float;
+    vdata[61] = 0.0 as float;
+    vdata[62] = 0.0 as float;
+    vdata[63] = -1.0 as float;
+    // face 2: normal (1, 0, 0)
+    vdata[64] = 1.0 as float;
+    vdata[65] = -1.0 as float;
+    vdata[66] = 1.0 as float;
+    vdata[67] = 0.0 as float;
+    vdata[68] = 1.0 as float;
+    vdata[69] = 1.0 as float;
+    vdata[70] = 0.0 as float;
+    vdata[71] = 0.0 as float;
+    vdata[72] = 1.0 as float;
+    vdata[73] = -1.0 as float;
+    vdata[74] = -1.0 as float;
+    vdata[75] = 1.0 as float;
+    vdata[76] = 1.0 as float;
+    vdata[77] = 1.0 as float;
+    vdata[78] = 0.0 as float;
+    vdata[79] = 0.0 as float;
+    vdata[80] = 1.0 as float;
+    vdata[81] = 1.0 as float;
+    vdata[82] = -1.0 as float;
+    vdata[83] = 1.0 as float;
+    vdata[84] = 0.0 as float;
+    vdata[85] = 1.0 as float;
+    vdata[86] = 0.0 as float;
+    vdata[87] = 0.0 as float;
+    vdata[88] = 1.0 as float;
+    vdata[89] = 1.0 as float;
+    vdata[90] = 1.0 as float;
+    vdata[91] = 0.0 as float;
+    vdata[92] = 0.0 as float;
+    vdata[93] = 1.0 as float;
+    vdata[94] = 0.0 as float;
+    vdata[95] = 0.0 as float;
+    // face 3: normal (-1, 0, 0)
+    vdata[96] = -1.0 as float;
+    vdata[97] = -1.0 as float;
+    vdata[98] = -1.0 as float;
+    vdata[99] = 0.0 as float;
+    vdata[100] = 1.0 as float;
+    vdata[101] = -1.0 as float;
+    vdata[102] = 0.0 as float;
+    vdata[103] = 0.0 as float;
+    vdata[104] = -1.0 as float;
+    vdata[105] = -1.0 as float;
+    vdata[106] = 1.0 as float;
+    vdata[107] = 1.0 as float;
+    vdata[108] = 1.0 as float;
+    vdata[109] = -1.0 as float;
+    vdata[110] = 0.0 as float;
+    vdata[111] = 0.0 as float;
+    vdata[112] = -1.0 as float;
+    vdata[113] = 1.0 as float;
+    vdata[114] = 1.0 as float;
+    vdata[115] = 1.0 as float;
+    vdata[116] = 0.0 as float;
+    vdata[117] = -1.0 as float;
+    vdata[118] = 0.0 as float;
+    vdata[119] = 0.0 as float;
+    vdata[120] = -1.0 as float;
+    vdata[121] = 1.0 as float;
+    vdata[122] = -1.0 as float;
+    vdata[123] = 0.0 as float;
+    vdata[124] = 0.0 as float;
+    vdata[125] = -1.0 as float;
+    vdata[126] = 0.0 as float;
+    vdata[127] = 0.0 as float;
+    // face 4: normal (0, 1, 0)
+    vdata[128] = -1.0 as float;
+    vdata[129] = 1.0 as float;
+    vdata[130] = 1.0 as float;
+    vdata[131] = 0.0 as float;
+    vdata[132] = 1.0 as float;
+    vdata[133] = 0.0 as float;
+    vdata[134] = 1.0 as float;
+    vdata[135] = 0.0 as float;
+    vdata[136] = 1.0 as float;
+    vdata[137] = 1.0 as float;
+    vdata[138] = 1.0 as float;
+    vdata[139] = 1.0 as float;
+    vdata[140] = 1.0 as float;
+    vdata[141] = 0.0 as float;
+    vdata[142] = 1.0 as float;
+    vdata[143] = 0.0 as float;
+    vdata[144] = 1.0 as float;
+    vdata[145] = 1.0 as float;
+    vdata[146] = -1.0 as float;
+    vdata[147] = 1.0 as float;
+    vdata[148] = 0.0 as float;
+    vdata[149] = 0.0 as float;
+    vdata[150] = 1.0 as float;
+    vdata[151] = 0.0 as float;
+    vdata[152] = -1.0 as float;
+    vdata[153] = 1.0 as float;
+    vdata[154] = -1.0 as float;
+    vdata[155] = 0.0 as float;
+    vdata[156] = 0.0 as float;
+    vdata[157] = 0.0 as float;
+    vdata[158] = 1.0 as float;
+    vdata[159] = 0.0 as float;
+    // face 5: normal (0, -1, 0)
+    vdata[160] = -1.0 as float;
+    vdata[161] = -1.0 as float;
+    vdata[162] = -1.0 as float;
+    vdata[163] = 0.0 as float;
+    vdata[164] = 1.0 as float;
+    vdata[165] = 0.0 as float;
+    vdata[166] = -1.0 as float;
+    vdata[167] = 0.0 as float;
+    vdata[168] = 1.0 as float;
+    vdata[169] = -1.0 as float;
+    vdata[170] = -1.0 as float;
+    vdata[171] = 1.0 as float;
+    vdata[172] = 1.0 as float;
+    vdata[173] = 0.0 as float;
+    vdata[174] = -1.0 as float;
+    vdata[175] = 0.0 as float;
+    vdata[176] = 1.0 as float;
+    vdata[177] = -1.0 as float;
+    vdata[178] = 1.0 as float;
+    vdata[179] = 1.0 as float;
+    vdata[180] = 0.0 as float;
+    vdata[181] = 0.0 as float;
+    vdata[182] = -1.0 as float;
+    vdata[183] = 0.0 as float;
+    vdata[184] = -1.0 as float;
+    vdata[185] = -1.0 as float;
+    vdata[186] = 1.0 as float;
+    vdata[187] = 0.0 as float;
+    vdata[188] = 0.0 as float;
+    vdata[189] = 0.0 as float;
+    vdata[190] = -1.0 as float;
+    vdata[191] = 0.0 as float;
+    var gfx.Buffer vbuf = device.create_buffer(
+        gfx.buffer_desc(768 as uint64, gfx.BufferKind.Vertex, true)
+    );
+    var ptr uint8 vbytes = vdata as ptr uint8;
+    let gfx.GraphicsError vmap = vbuf.map();
+    let gfx.GraphicsError vwrite = vbuf.write(0 as uint64, vbytes, 768 as uint64);
+    vbuf.unmap();
+
+    // 36 uint32 indices forming the 12 triangles (2 per face).
+    var ptr uint32 idata = memory.allocate<uint32>(144);
+    idata[0] = 0 as uint32; idata[1] = 1 as uint32; idata[2] = 2 as uint32; idata[3] = 2 as uint32; idata[4] = 3 as uint32; idata[5] = 0 as uint32;
+    idata[6] = 4 as uint32; idata[7] = 5 as uint32; idata[8] = 6 as uint32; idata[9] = 6 as uint32; idata[10] = 7 as uint32; idata[11] = 4 as uint32;
+    idata[12] = 8 as uint32; idata[13] = 9 as uint32; idata[14] = 10 as uint32; idata[15] = 10 as uint32; idata[16] = 11 as uint32; idata[17] = 8 as uint32;
+    idata[18] = 12 as uint32; idata[19] = 13 as uint32; idata[20] = 14 as uint32; idata[21] = 14 as uint32; idata[22] = 15 as uint32; idata[23] = 12 as uint32;
+    idata[24] = 16 as uint32; idata[25] = 17 as uint32; idata[26] = 18 as uint32; idata[27] = 18 as uint32; idata[28] = 19 as uint32; idata[29] = 16 as uint32;
+    idata[30] = 20 as uint32; idata[31] = 21 as uint32; idata[32] = 22 as uint32; idata[33] = 22 as uint32; idata[34] = 23 as uint32; idata[35] = 20 as uint32;
+    var gfx.Buffer ibuf = device.create_buffer(
+        gfx.buffer_desc(144 as uint64, gfx.BufferKind.Index, true)
+    );
+    var ptr uint8 ibytes = idata as ptr uint8;
+    let gfx.GraphicsError imap = ibuf.map();
+    let gfx.GraphicsError iwrite = ibuf.write(0 as uint64, ibytes, 144 as uint64);
+    ibuf.unmap();
+
+    if (!vbuf.is_valid() || !ibuf.is_valid() ||
+        gfx.graphics_failed(vmap) || gfx.graphics_failed(vwrite) ||
+        gfx.graphics_failed(imap) || gfx.graphics_failed(iwrite)) {
+        print("error: could not upload cube geometry");
+        ibuf.destroy();
+        vbuf.destroy();
+        swap.destroy();
+        surface.destroy();
+        device.destroy();
+        adapter.destroy();
+        instance.destroy();
+        window.destroy();
+        return 1;
+    }
+
+    // ---- checkerboard texture -----------------------------------------
+    // 64x64 RGBA8 with 8x8 pixel cells alternating orange and dark navy.
+    var ptr uint8 texels = memory.allocate<uint8>(16384);
+    var int p = 0;
+    while (p < 4096) {
+        let int tx = p % 64;
+        let int ty = p / 64;
+        let bool odd = (((tx / 8) + (ty / 8)) % 2) == 1;
+        let int o = p * 4;
+        if (odd) {
+            texels[o] = 240 as uint8;
+            texels[o + 1] = 140 as uint8;
+            texels[o + 2] = 40 as uint8;
+        } else {
+            texels[o] = 36 as uint8;
+            texels[o + 1] = 48 as uint8;
+            texels[o + 2] = 92 as uint8;
+        }
+        texels[o + 3] = 255 as uint8;
+        p = p + 1;
+    }
+    var gfx.SamplerDesc sampler_desc = gfx.sampler_desc(
+        gfx.Filter.Linear,
+        gfx.Filter.Linear,
+        gfx.AddressMode.Repeat,
+        gfx.AddressMode.Repeat,
+        gfx.AddressMode.Repeat,
+        false,
+        1.0 as float
+    );
+    var gfx.Texture texture = device.create_texture(
+        gfx.image_desc(
+            64 as int32, 64 as int32, 1 as int32, gfx.ImageFormat.Rgba8Unorm
+        ),
+        texels,
+        16384 as uint64,
+        sampler_desc
+    );
+
+    // ---- pipeline ------------------------------------------------------
+    var gfx.BindGroupLayoutDesc bgl_desc = gfx.empty_bind_group_layout_desc();
+    gfx.bind_group_layout_add_binding(
+        &bgl_desc,
+        0 as uint32,
+        gfx.DescriptorKind.CombinedImageSampler,
+        gfx.ShaderStage.Fragment
+    );
+    var gfx.BindGroupLayout bgl = device.create_bind_group_layout(bgl_desc);
+    var gfx.PipelineLayout pl = device.create_pipeline_layout_1(
+        &bgl, 128 as uint32
+    );
+    var gfx.Shader vs = device.create_shader("shaders/mesh.vert.spv");
+    var gfx.Shader fs = device.create_shader("shaders/mesh.frag.spv");
+
+    var gfx.PipelineDesc pipe_desc = gfx.default_pipeline_desc();
+    gfx.pipeline_desc_add_vertex_binding(
+        &pipe_desc, gfx.vertex_binding_desc(0 as uint32, 32 as uint32, false)
+    );
+    gfx.pipeline_desc_add_vertex_attribute(
+        &pipe_desc,
+        gfx.vertex_attribute_desc(
+            0 as uint32, 0 as uint32, gfx.VertexFormat.Float32x3, 0 as uint32
+        )
+    );
+    gfx.pipeline_desc_add_vertex_attribute(
+        &pipe_desc,
+        gfx.vertex_attribute_desc(
+            1 as uint32, 0 as uint32, gfx.VertexFormat.Float32x2, 12 as uint32
+        )
+    );
+    gfx.pipeline_desc_add_vertex_attribute(
+        &pipe_desc,
+        gfx.vertex_attribute_desc(
+            2 as uint32, 0 as uint32, gfx.VertexFormat.Float32x3, 20 as uint32
+        )
+    );
+    pipe_desc.cull_mode = gfx.CullMode.Back;
+    pipe_desc.front_face = gfx.FrontFace.CounterClockwise;
+    pipe_desc.depth_test = true;
+    pipe_desc.depth_write = true;
+    pipe_desc.color_format = swap.format();
+    var gfx.Pipeline pipeline = device.create_graphics_pipeline(
+        &pl, &vs, &fs, pipe_desc
+    );
+    var gfx.BindGroup bind_group = device.create_bind_group(&pl, 0 as uint32);
+    let gfx.GraphicsError tex_bind = texture.bind(&bind_group, 0 as uint32);
+
+    if (!texture.is_valid() || !bgl.is_valid() || !pl.is_valid() ||
+        !vs.is_valid() || !fs.is_valid() || !pipeline.is_valid() ||
+        !bind_group.is_valid() || !bind_group.is_complete() ||
+        gfx.graphics_failed(tex_bind)) {
+        print("error: could not create the cube pipeline");
+        print(gfx.error_kind_name(pipeline.last_error().kind));
+        bind_group.destroy();
+        pipeline.destroy();
+        fs.destroy();
+        vs.destroy();
+        pl.destroy();
+        bgl.destroy();
+        texture.destroy();
+        ibuf.destroy();
+        vbuf.destroy();
+        swap.destroy();
+        surface.destroy();
+        device.destroy();
+        adapter.destroy();
+        instance.destroy();
+        window.destroy();
+        return 1;
+    }
+
+    // ---- camera and push constant staging ------------------------------
+    let math3d.Mat4 view = math3d.look_at_vk(
+        math3d.vec3_new(0.0 as float, 0.0 as float, 4.6 as float),
+        math3d.vec3_zero(),
+        math3d.vec3_new(0.0 as float, 1.0 as float, 0.0 as float)
+    );
+    // 32 float32: mvp (16) followed by model (16), pushed as 128 bytes.
+    var ptr float pc = memory.allocate<float>(128);
+    var ptr uint8 pc_bytes = pc as ptr uint8;
+
+    // ---- render loop ---------------------------------------------------
+    var int presented_frames = 0;
+    var bool running = true;
+    var int exit_code = 0;
+    var time.Timer timer = time.Timer.create();
+
+    while (running) {
+        // The depth attachment matches the swapchain extent, so it is rebuilt
+        // every time the swapchain is (re)created outside this loop.
+        var gfx.Image depth_image = device.create_depth_image(
+            swap.width(), swap.height()
+        );
+        var gfx.ImageView depth_view = depth_image.create_view();
+        if (!depth_image.is_valid() || !depth_view.is_valid()) {
+            print("error: could not create the depth attachment");
+            exit_code = 1;
+            running = false;
+        }
+        var bool size_changed = false;
+        while (running && !size_changed) {
+            if (!window.poll_events()) {
+                running = false;
+            } else {
+                let float t = timer.elapsed_seconds() as float;
+                let math3d.Mat4 model = math3d.mat4_mul(
+                    math3d.mat4_rotate_x(0.45 as float),
+                    math3d.mat4_rotate_y(t * (0.9 as float))
+                );
+                let float aspect =
+                    (swap.width() as float) / (swap.height() as float);
+                let math3d.Mat4 proj = math3d.perspective_vk(
+                    0.785398 as float, aspect, 0.1 as float, 100.0 as float
+                );
+                let math3d.Mat4 mvp = math3d.mat4_mul(
+                    math3d.mat4_mul(proj, view), model
+                );
+                var int k = 0;
+                while (k < 16) {
+                    pc[k] = mvp.data[k];
+                    pc[16 + k] = model.data[k];
+                    k = k + 1;
+                }
+
+                let int status = render_frame(
+                    &device,
+                    &swap,
+                    &depth_view,
+                    &pipeline,
+                    &bind_group,
+                    &vbuf,
+                    &ibuf,
+                    pc_bytes
+                );
+                if (status == 0) {
+                    presented_frames = presented_frames + 1;
+                    if (max_frames > 0 && presented_frames >= max_frames) {
+                        running = false;
+                    }
+                } else if (status == 1) {
+                    let gfx.GraphicsError rec = swap.recreate(
+                        window_width as int32, window_height as int32
+                    );
+                    if (rec.kind == gfx.ErrorKind.None) {
+                        size_changed = true;
+                    } else if (rec.kind == gfx.ErrorKind.SwapchainOutOfDate) {
+                        // Minimized (zero extent): throttle and retry.
+                        var time.Timer throttle = time.Timer.create();
+                        var bool waited = false;
+                        while (!waited) {
+                            if (throttle.elapsed_seconds() >= 0.016) {
+                                waited = true;
+                            }
+                        }
+                    } else {
+                        print("error: swapchain recreation failed");
+                        print(gfx.error_kind_name(rec.kind));
+                        exit_code = 1;
+                        running = false;
+                    }
+                } else {
+                    exit_code = 1;
+                    running = false;
+                }
+            }
+        }
+        depth_view.destroy();
+        depth_image.destroy();
+    }
+
+    // ---- shutdown ------------------------------------------------------
+    device.wait_idle();
+    bind_group.destroy();
+    texture.destroy();
+    pipeline.destroy();
+    fs.destroy();
+    vs.destroy();
+    pl.destroy();
+    bgl.destroy();
+    ibuf.destroy();
+    vbuf.destroy();
+    swap.destroy();
+    surface.destroy();
+    device.destroy();
+    adapter.destroy();
+    instance.destroy();
+    window.destroy();
+
+    print("presented frames:");
+    print(presented_frames);
+    if (max_frames > 0 && presented_frames < max_frames) {
+        exit_code = 1;
+    }
+    return exit_code;
+}

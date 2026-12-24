@@ -12,6 +12,8 @@
 **/*.pdb
 **/*.ilk
 **/*.spv
-# The prebuilt test shaders are committed so tests never need a shader compiler.
+# The prebuilt test and example shaders are committed so they never need a
+# shader compiler.
 !/tests/shaders/*.spv
+!/examples/*/shaders/*.spv
 __pycache__/

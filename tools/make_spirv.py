@@ -9,8 +9,8 @@ Run from the repository root:
 
     python tools/make_spirv.py
 
-Outputs are written to `tests/shaders/` and committed so tests do not need
-Python at run time.
+Outputs are written to `tests/shaders/` and `examples/rotating_cube/shaders/`
+and committed so tests and examples do not need Python at run time.
 """
 import struct
 from pathlib import Path
@@ -19,6 +19,8 @@ MAGIC = 0x07230203
 VERSION_1_5 = 0x00010500
 
 # Opcodes.
+OP_EXT_INST_IMPORT = 11
+OP_EXT_INST = 12
 OP_ENTRY_POINT = 15
 OP_EXECUTION_MODE = 16
 OP_CAPABILITY = 17
@@ -26,6 +28,7 @@ OP_TYPE_VOID = 19
 OP_TYPE_INT = 21
 OP_TYPE_FLOAT = 22
 OP_TYPE_VECTOR = 23
+OP_TYPE_MATRIX = 24
 OP_TYPE_IMAGE = 25
 OP_TYPE_SAMPLER = 26
 OP_TYPE_SAMPLED_IMAGE = 27
@@ -49,6 +52,9 @@ OP_CONVERT_U_TO_F = 112
 OP_FADD = 129
 OP_FSUB = 131
 OP_FMUL = 133
+OP_VECTOR_TIMES_SCALAR = 142
+OP_MATRIX_TIMES_VECTOR = 145
+OP_DOT = 148
 OP_SHIFT_LEFT_LOGICAL = 196
 OP_BITWISE_AND = 199
 OP_LABEL = 248
@@ -70,6 +76,8 @@ EXEC_ORIGIN_UPPER_LEFT = 7
 
 # Decorations.
 DEC_BLOCK = 2
+DEC_COL_MAJOR = 5
+DEC_MATRIX_STRIDE = 7
 DEC_BUILTIN = 11
 DEC_LOCATION = 30
 DEC_BINDING = 33
@@ -79,6 +87,9 @@ DEC_OFFSET = 35
 # Built-ins.
 BI_POSITION = 0
 BI_VERTEX_INDEX = 42
+
+# GLSL.std.450 extended instruction numbers.
+GLSL_FMAX = 40
 
 
 def inst(op, *operands):
@@ -99,6 +110,7 @@ def string_words(text):
 class Builder:
     def __init__(self):
         self.next_id = 1
+        self.ext_inst_imports = []
         self.entry_points = []
         self.execution_modes = []
         self.annotations = []
@@ -141,6 +153,13 @@ class Builder:
             inst(OP_MEMBER_DECORATE, struct_id, member, decoration, *values)
         )
 
+    def import_ext_inst(self, name):
+        result = self.new_id()
+        self.ext_inst_imports.append(
+            inst(OP_EXT_INST_IMPORT, result, *string_words(name))
+        )
+        return result
+
     def entry_point(self, model, fn_id, name, interfaces):
         self.entry_points.append(
             inst(OP_ENTRY_POINT, model, fn_id, *string_words(name), *interfaces)
@@ -152,6 +171,8 @@ class Builder:
     def finish(self, function_words):
         body = []
         body += inst(OP_CAPABILITY, 1)  # Shader
+        for ext in self.ext_inst_imports:
+            body += ext
         body += inst(OP_MEMORY_MODEL := 14, 0, 1)  # Logical, GLSL450
         for entry in self.entry_points:
             body += entry
@@ -449,13 +470,224 @@ def build_texture_fragment():
     return b.finish(w)
 
 
+def build_mesh_vertex():
+    """Vertex shader for the rotating textured cube example.
+
+    Inputs: location 0 vec3 position, location 1 vec2 uv, location 2 vec3 normal.
+    Push constants: column-major `mat4 mvp` at offset 0 and `mat4 model` at
+    offset 64 (128 bytes total). Outputs: location 0 vec2 uv, location 1 vec3
+    world-space normal, and the built-in clip position.
+    """
+    b = Builder()
+    void_t = b.add_type(OP_TYPE_VOID)
+    uint_t = b.add_type(OP_TYPE_INT, 32, 0)
+    float_t = b.add_type(OP_TYPE_FLOAT, 32)
+    vec2_t = b.add_type(OP_TYPE_VECTOR, float_t, 2)
+    vec3_t = b.add_type(OP_TYPE_VECTOR, float_t, 3)
+    vec4_t = b.add_type(OP_TYPE_VECTOR, float_t, 4)
+    mat4_t = b.add_type(OP_TYPE_MATRIX, vec4_t, 4)
+    block_t = b.add_type(OP_TYPE_STRUCT, mat4_t, mat4_t)
+    ptr_pc_block = b.add_type(OP_TYPE_POINTER, SC_PUSH_CONSTANT, block_t)
+    ptr_pc_mat4 = b.add_type(OP_TYPE_POINTER, SC_PUSH_CONSTANT, mat4_t)
+    ptr_in_vec3 = b.add_type(OP_TYPE_POINTER, SC_INPUT, vec3_t)
+    ptr_in_vec2 = b.add_type(OP_TYPE_POINTER, SC_INPUT, vec2_t)
+    ptr_out_vec3 = b.add_type(OP_TYPE_POINTER, SC_OUTPUT, vec3_t)
+    ptr_out_vec2 = b.add_type(OP_TYPE_POINTER, SC_OUTPUT, vec2_t)
+    ptr_out_vec4 = b.add_type(OP_TYPE_POINTER, SC_OUTPUT, vec4_t)
+    fn_t = b.add_type(OP_TYPE_FUNCTION, void_t)
+
+    c_zero_u = b.add_const(uint_t, 0)
+    c_one_u = b.add_const(uint_t, 1)
+    c_zero_f = b.add_const(float_t, f32(0.0))
+    c_one_f = b.add_const(float_t, f32(1.0))
+
+    block = b.add_variable(ptr_pc_block, SC_PUSH_CONSTANT)
+    b.decorate(block_t, DEC_BLOCK)
+    b.member_decorate(block_t, 0, DEC_COL_MAJOR)
+    b.member_decorate(block_t, 0, DEC_MATRIX_STRIDE, 16)
+    b.member_decorate(block_t, 0, DEC_OFFSET, 0)
+    b.member_decorate(block_t, 1, DEC_COL_MAJOR)
+    b.member_decorate(block_t, 1, DEC_MATRIX_STRIDE, 16)
+    b.member_decorate(block_t, 1, DEC_OFFSET, 64)
+
+    in_pos = b.add_variable(ptr_in_vec3, SC_INPUT)
+    b.decorate(in_pos, DEC_LOCATION, 0)
+    in_uv = b.add_variable(ptr_in_vec2, SC_INPUT)
+    b.decorate(in_uv, DEC_LOCATION, 1)
+    in_normal = b.add_variable(ptr_in_vec3, SC_INPUT)
+    b.decorate(in_normal, DEC_LOCATION, 2)
+    out_uv = b.add_variable(ptr_out_vec2, SC_OUTPUT)
+    b.decorate(out_uv, DEC_LOCATION, 0)
+    out_normal = b.add_variable(ptr_out_vec3, SC_OUTPUT)
+    b.decorate(out_normal, DEC_LOCATION, 1)
+    gl_pos = b.add_variable(ptr_out_vec4, SC_OUTPUT)
+    b.decorate(gl_pos, DEC_BUILTIN, BI_POSITION)
+
+    fn_id = b.new_id()
+    b.entry_point(
+        EM_VERTEX,
+        fn_id,
+        "main",
+        [block, in_pos, in_uv, in_normal, out_uv, out_normal, gl_pos],
+    )
+
+    w = []
+    w += inst(OP_FUNCTION, void_t, fn_id, 0, fn_t)
+    w += inst(OP_LABEL, b.new_id())
+    pos = b.new_id()
+    emit_load(w, vec3_t, pos, in_pos)
+    uv = b.new_id()
+    emit_load(w, vec2_t, uv, in_uv)
+    normal = b.new_id()
+    emit_load(w, vec3_t, normal, in_normal)
+    px = b.new_id()
+    emit_extract(w, float_t, px, pos, 0)
+    py = b.new_id()
+    emit_extract(w, float_t, py, pos, 1)
+    pz = b.new_id()
+    emit_extract(w, float_t, pz, pos, 2)
+    pos4 = b.new_id()
+    w += inst(OP_COMPOSITE_CONSTRUCT, vec4_t, pos4, px, py, pz, c_one_f)
+
+    mvp_ptr = b.new_id()
+    w += inst(OP_ACCESS_CHAIN, ptr_pc_mat4, mvp_ptr, block, c_zero_u)
+    mvp = b.new_id()
+    emit_load(w, mat4_t, mvp, mvp_ptr)
+    clip = b.new_id()
+    w += inst(OP_MATRIX_TIMES_VECTOR, vec4_t, clip, mvp, pos4)
+    w += inst(OP_STORE, gl_pos, clip)
+
+    nx = b.new_id()
+    emit_extract(w, float_t, nx, normal, 0)
+    ny = b.new_id()
+    emit_extract(w, float_t, ny, normal, 1)
+    nz = b.new_id()
+    emit_extract(w, float_t, nz, normal, 2)
+    normal4 = b.new_id()
+    w += inst(OP_COMPOSITE_CONSTRUCT, vec4_t, normal4, nx, ny, nz, c_zero_f)
+    model_ptr = b.new_id()
+    w += inst(OP_ACCESS_CHAIN, ptr_pc_mat4, model_ptr, block, c_one_u)
+    model = b.new_id()
+    emit_load(w, mat4_t, model, model_ptr)
+    world4 = b.new_id()
+    w += inst(OP_MATRIX_TIMES_VECTOR, vec4_t, world4, model, normal4)
+    wx = b.new_id()
+    emit_extract(w, float_t, wx, world4, 0)
+    wy = b.new_id()
+    emit_extract(w, float_t, wy, world4, 1)
+    wz = b.new_id()
+    emit_extract(w, float_t, wz, world4, 2)
+    world3 = b.new_id()
+    w += inst(OP_COMPOSITE_CONSTRUCT, vec3_t, world3, wx, wy, wz)
+    w += inst(OP_STORE, out_normal, world3)
+    w += inst(OP_STORE, out_uv, uv)
+    w += inst(OP_RETURN)
+    w += inst(OP_FUNCTION_END)
+    return b.finish(w)
+
+
+def build_mesh_fragment():
+    """Fragment shader for the rotating textured cube example.
+
+    Samples a combined image sampler (set 0, binding 0) at input location 0
+    and shades it with a constant-direction light against the world-space
+    normal at input location 1: `albedo.rgb * (0.25 + 0.75 * max(dot(n, l), 0))`.
+    """
+    light = (0.3714, 0.7428, 0.5571)
+    b = Builder()
+    void_t = b.add_type(OP_TYPE_VOID)
+    float_t = b.add_type(OP_TYPE_FLOAT, 32)
+    vec2_t = b.add_type(OP_TYPE_VECTOR, float_t, 2)
+    vec3_t = b.add_type(OP_TYPE_VECTOR, float_t, 3)
+    vec4_t = b.add_type(OP_TYPE_VECTOR, float_t, 4)
+    image_t = b.add_type(OP_TYPE_IMAGE, float_t, 1, 0, 0, 0, 1, 1)
+    sampled_t = b.add_type(OP_TYPE_SAMPLED_IMAGE, image_t)
+    ptr_uc_sampled = b.add_type(OP_TYPE_POINTER, SC_UNIFORM_CONSTANT, sampled_t)
+    ptr_in_vec2 = b.add_type(OP_TYPE_POINTER, SC_INPUT, vec2_t)
+    ptr_in_vec3 = b.add_type(OP_TYPE_POINTER, SC_INPUT, vec3_t)
+    ptr_out_vec4 = b.add_type(OP_TYPE_POINTER, SC_OUTPUT, vec4_t)
+    fn_t = b.add_type(OP_TYPE_FUNCTION, void_t)
+
+    c_zero = b.add_const(float_t, f32(0.0))
+    c_one = b.add_const(float_t, f32(1.0))
+    c_ambient = b.add_const(float_t, f32(0.25))
+    c_diffuse = b.add_const(float_t, f32(0.75))
+    lx = b.add_const(float_t, f32(light[0]))
+    ly = b.add_const(float_t, f32(light[1]))
+    lz = b.add_const(float_t, f32(light[2]))
+    light_dir = b.add_const_composite(vec3_t, lx, ly, lz)
+
+    tex = b.add_variable(ptr_uc_sampled, SC_UNIFORM_CONSTANT)
+    b.decorate(tex, DEC_DESCRIPTOR_SET, 0)
+    b.decorate(tex, DEC_BINDING, 0)
+    in_uv = b.add_variable(ptr_in_vec2, SC_INPUT)
+    b.decorate(in_uv, DEC_LOCATION, 0)
+    in_normal = b.add_variable(ptr_in_vec3, SC_INPUT)
+    b.decorate(in_normal, DEC_LOCATION, 1)
+    out_color = b.add_variable(ptr_out_vec4, SC_OUTPUT)
+    b.decorate(out_color, DEC_LOCATION, 0)
+
+    glsl = b.import_ext_inst("GLSL.std.450")
+
+    fn_id = b.new_id()
+    b.entry_point(
+        EM_FRAGMENT, fn_id, "main", [tex, in_uv, in_normal, out_color]
+    )
+    b.execution_mode(fn_id, EXEC_ORIGIN_UPPER_LEFT)
+
+    w = []
+    w += inst(OP_FUNCTION, void_t, fn_id, 0, fn_t)
+    w += inst(OP_LABEL, b.new_id())
+    uv = b.new_id()
+    emit_load(w, vec2_t, uv, in_uv)
+    combined = b.new_id()
+    emit_load(w, sampled_t, combined, tex)
+    albedo = b.new_id()
+    w += inst(OP_IMAGE_SAMPLE_IMPLICIT_LOD, vec4_t, albedo, combined, uv)
+    normal = b.new_id()
+    emit_load(w, vec3_t, normal, in_normal)
+    ndl = b.new_id()
+    w += inst(OP_DOT, float_t, ndl, normal, light_dir)
+    lit = b.new_id()
+    w += inst(OP_EXT_INST, float_t, lit, glsl, GLSL_FMAX, ndl, c_zero)
+    scaled = b.new_id()
+    w += inst(OP_FMUL, float_t, scaled, lit, c_diffuse)
+    bright = b.new_id()
+    w += inst(OP_FADD, float_t, bright, scaled, c_ambient)
+    cr = b.new_id()
+    emit_extract(w, float_t, cr, albedo, 0)
+    cg = b.new_id()
+    emit_extract(w, float_t, cg, albedo, 1)
+    cb = b.new_id()
+    emit_extract(w, float_t, cb, albedo, 2)
+    rgb = b.new_id()
+    w += inst(OP_COMPOSITE_CONSTRUCT, vec3_t, rgb, cr, cg, cb)
+    shaded = b.new_id()
+    w += inst(OP_VECTOR_TIMES_SCALAR, vec3_t, shaded, rgb, bright)
+    sr = b.new_id()
+    emit_extract(w, float_t, sr, shaded, 0)
+    sg = b.new_id()
+    emit_extract(w, float_t, sg, shaded, 1)
+    sb = b.new_id()
+    emit_extract(w, float_t, sb, shaded, 2)
+    color = b.new_id()
+    w += inst(OP_COMPOSITE_CONSTRUCT, vec4_t, color, sr, sg, sb, c_one)
+    w += inst(OP_STORE, out_color, color)
+    w += inst(OP_RETURN)
+    w += inst(OP_FUNCTION_END)
+    return b.finish(w)
+
+
 def to_bytes(words):
     return b"".join(struct.pack("<I", w & 0xFFFFFFFF) for w in words)
 
 
 def main():
-    out = Path(__file__).resolve().parent.parent / "tests" / "shaders"
-    out.mkdir(parents=True, exist_ok=True)
+    root = Path(__file__).resolve().parent.parent
+    test_out = root / "tests" / "shaders"
+    example_out = root / "examples" / "rotating_cube" / "shaders"
+    test_out.mkdir(parents=True, exist_ok=True)
+    example_out.mkdir(parents=True, exist_ok=True)
     modules = {
         "fullscreen.vert.spv": build_fullscreen_vertex(False),
         "fullscreen_uv.vert.spv": build_fullscreen_vertex(True),
@@ -468,8 +700,15 @@ def main():
         "unsupported_stage.spv": build_fullscreen_vertex(False, 3),
     }
     for name, words in modules.items():
-        (out / name).write_bytes(to_bytes(words))
-        print(f"wrote {name}: {len(words)} words")
+        (test_out / name).write_bytes(to_bytes(words))
+        print(f"wrote tests/shaders/{name}: {len(words)} words")
+    examples = {
+        "mesh.vert.spv": build_mesh_vertex(),
+        "mesh.frag.spv": build_mesh_fragment(),
+    }
+    for name, words in examples.items():
+        (example_out / name).write_bytes(to_bytes(words))
+        print(f"wrote examples/rotating_cube/shaders/{name}: {len(words)} words")
 
 
 if __name__ == "__main__":

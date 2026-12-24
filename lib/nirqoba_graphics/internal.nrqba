@@ -6035,8 +6035,10 @@ int32 function pipeline_vertex_format_vk(int32 format) {
 vt.VkRenderPass function render_pass_create_for_layout(
     borrow mut ptr GfxDeviceState device,
     int32 color_format,
-    bool with_depth
+    bool with_depth,
+    borrow mut ptr int32 out_result
 ) {
+    (*out_result) = 0 as int32;
     if ((*device).dispatch.pfn_create_render_pass == nullptr) {
         return nullptr;
     }
@@ -6125,6 +6127,7 @@ vt.VkRenderPass function render_pass_create_for_layout(
     let vk.PFN_vkCreateRenderPass fn_rp = (*device).dispatch.pfn_create_render_pass;
     let int32 res = fn_rp((*device).device, &rp_info, nullptr, &rp) as int32;
     if (res != vt.VK_SUCCESS || rp == nullptr) {
+        (*out_result) = res;
         return nullptr;
     }
     return rp;
@@ -6590,10 +6593,12 @@ void function pipeline_build(
         return;
     }
 
-    var vt.VkRenderPass temp_render_pass =
-        render_pass_create_for_layout(device, (*desc).color_format, (*desc).depth_test);
+    var int32 rp_result = 0 as int32;
+    var vt.VkRenderPass temp_render_pass = render_pass_create_for_layout(
+        device, (*desc).color_format, (*desc).depth_test, &rp_result
+    );
     if (temp_render_pass == nullptr) {
-        pipeline_fail(state, GFX_ERR_PIPELINE_CREATION_FAILED, 0 as int32);
+        pipeline_fail(state, GFX_ERR_PIPELINE_CREATION_FAILED, rp_result);
         return;
     }
 

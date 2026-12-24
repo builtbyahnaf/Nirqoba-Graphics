@@ -1,0 +1,17 @@
+[package]
+name = "rotating_cube"
+version = "0.1.0"
+authors = ["Muhammad Tahmid Ahnaf"]
+description = "Rotating textured 3D cube rendered with Nirqoba Graphics"
+
+[bin]
+name = "rotating_cube"
+path = "src/main.nrqba"
+
+[dependencies]
+nirqoba_graphics = { path = "../.." }
+win32 = { path = "../../lib/win32" }
+vulkan = { path = "../../lib/vulkan" }
+
+[build]
+link_libs = ["vulkan-1", "user32", "kernel32", "gdi32", "winmm", "nirqoba_image"]
