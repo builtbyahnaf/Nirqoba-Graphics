@@ -2,6 +2,7 @@ module internal;
 
 import "internal/vk_ext" as vk_ext;
 import vulkan as vk;
+import swapchain;
 import vulkan_types as vt;
 import win32_vulkan as wvk;
 import text_codec;
@@ -8381,3 +8382,666 @@ public int32 function command_encoder_error_kind(borrow ptr GfxCommandEncoderSta
 public int32 function command_encoder_error_code(borrow ptr GfxCommandEncoderState state) {
     return (*state).error_code;
 }
+
+// ---------------------------------------------------------------------------
+// Swapchains, frames, and presentation
+// ---------------------------------------------------------------------------
+
+public const int32 GFX_PRESENT_MODE_FIFO = 0;
+public const int32 GFX_PRESENT_MODE_IMMEDIATE = 1;
+public const int32 GFX_PRESENT_MODE_MAILBOX = 2;
+
+public const int32 GFX_MAX_SWAPCHAIN_IMAGES = 16;
+public const int32 GFX_MAX_FRAMES_IN_FLIGHT = 3;
+
+public struct GfxSwapchainSlot {
+    public vt.VkSemaphore image_available;
+    public vt.VkFence in_flight;
+    public bool fence_pending;
+}
+
+public struct GfxSwapchainState {
+    public ptr void device_owner;
+    public ptr void surface_owner;
+    public GfxInstanceOwner owner;
+    public vt.VkPhysicalDevice physical_device;
+    public vt.VkDevice device;
+    public vk.VulkanDevice dispatch;
+    public vk_ext.GfxVkDeviceExt ext;
+    public vt.VkSurfaceKHR surface;
+    public vt.VkSwapchainKHR native_handle;
+    public swapchain.Swapchain native;
+    public int32 requested_width;
+    public int32 requested_height;
+    public int32 present_mode;
+    public int32 frames_in_flight;
+    public int32 format;
+    public int32 width;
+    public int32 height;
+    public int32 image_count;
+    public uint64 generation;
+    public uint64 frame_counter;
+    public bool alive;
+    public bool destroyed;
+    public bool native_created;
+    public bool out_of_date;
+    public bool minimized;
+    public ptr void images_raw;
+    public ptr void views_raw;
+    public GfxSwapchainSlot[3] slots;
+    public vt.VkSemaphore[16] render_finished;
+    public int32 error_kind;
+    public int32 error_code;
+}
+
+public struct GfxFrameState {
+    public ptr void swapchain_owner;
+    public int32 slot;
+    public int32 image_index;
+    public int32 width;
+    public int32 height;
+    public uint64 generation;
+    public bool acquired;
+    public bool submitted;
+    public bool presented;
+    public bool encoder_bound;
+    public bool alive;
+    public bool destroyed;
+    public int32 error_kind;
+    public int32 error_code;
+}
+
+int32 function swapchain_format_from_vk(int32 vk_format) {
+    if (vk_format == vt.VK_FORMAT_B8G8R8A8_SRGB) {
+        return GFX_IMAGE_FORMAT_BGRA8_SRGB;
+    }
+    if (vk_format == vt.VK_FORMAT_B8G8R8A8_UNORM) {
+        return GFX_IMAGE_FORMAT_BGRA8_UNORM;
+    }
+    if (vk_format == vt.VK_FORMAT_R8G8B8A8_UNORM) {
+        return GFX_IMAGE_FORMAT_RGBA8_UNORM;
+    }
+    if (vk_format == vt.VK_FORMAT_R8G8B8A8_SRGB) {
+        return GFX_IMAGE_FORMAT_RGBA8_SRGB;
+    }
+    return (0 - 1) as int32;
+}
+
+void function swapchain_clear_error(borrow mut ptr GfxSwapchainState state) {
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+int32 function swapchain_fail(
+    borrow mut ptr GfxSwapchainState state,
+    int32 kind,
+    int32 code
+) {
+    (*state).error_kind = kind;
+    (*state).error_code = code;
+    return kind;
+}
+
+int32 function raw_create_semaphore(
+    borrow mut ptr GfxDeviceState dev,
+    borrow mut ptr vt.VkSemaphore out_sem
+) {
+    if ((*dev).dispatch.pfn_create_semaphore == nullptr) {
+        return GFX_ERR_UNSUPPORTED;
+    }
+    var ptr vt.VkSemaphoreCreateInfo info =
+        memory.allocate<vt.VkSemaphoreCreateInfo>(sizeof(vt.VkSemaphoreCreateInfo));
+    if (info == nullptr) {
+        return GFX_ERR_OUT_OF_MEMORY;
+    }
+    info[0] = vt.VkSemaphoreCreateInfo {
+        sType: vt.VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+        pNext: nullptr,
+        flags: 0 as uint32
+    };
+    let vk.PFN_vkCreateSemaphore fn_create = (*dev).dispatch.pfn_create_semaphore;
+    @Nullable var vt.VkSemaphore sem = nullptr;
+    let vt.VkResult create_result = fn_create((*dev).device, info, nullptr, &sem);
+    memory.deallocate(info);
+    if (create_result != vt.VK_SUCCESS || sem == nullptr) {
+        let int32 err = map_creation_error(create_result);
+        if (err == GFX_ERR_UNKNOWN) { return GFX_ERR_OUT_OF_MEMORY; }
+        return err;
+    }
+    out_sem[0] = sem;
+    return GFX_ERR_NONE;
+}
+
+void function raw_destroy_semaphore(borrow mut ptr GfxDeviceState dev, vt.VkSemaphore sem) {
+    if (sem == nullptr) {
+        return;
+    }
+    let vk.PFN_vkDestroySemaphore fn_destroy = (*dev).dispatch.pfn_destroy_semaphore;
+    if (fn_destroy == nullptr) {
+        return;
+    }
+    fn_destroy((*dev).device, sem, nullptr);
+}
+
+void function swapchain_destroy_slot_objects(borrow mut ptr GfxSwapchainState state) {
+    if ((*state).device_owner == nullptr) {
+        return;
+    }
+    var ptr GfxDeviceState dev = (*state).device_owner as ptr GfxDeviceState;
+    var int s = 0;
+    while (s < (GFX_MAX_FRAMES_IN_FLIGHT as int)) {
+        if ((*state).slots[s].image_available != nullptr) {
+            raw_destroy_semaphore(dev, (*state).slots[s].image_available);
+            (*state).slots[s].image_available = nullptr;
+        }
+        if ((*state).slots[s].in_flight != nullptr) {
+            raw_destroy_fence(dev, (*state).slots[s].in_flight);
+            (*state).slots[s].in_flight = nullptr;
+        }
+        (*state).slots[s].fence_pending = false;
+        s = s + 1;
+    }
+    var int r = 0;
+    while (r < (GFX_MAX_SWAPCHAIN_IMAGES as int)) {
+        if ((*state).render_finished[r] != nullptr) {
+            raw_destroy_semaphore(dev, (*state).render_finished[r]);
+            (*state).render_finished[r] = nullptr;
+        }
+        r = r + 1;
+    }
+}
+
+int32 function swapchain_create_slot_objects(borrow mut ptr GfxSwapchainState state) {
+    var ptr GfxDeviceState dev = (*state).device_owner as ptr GfxDeviceState;
+    var int s = 0;
+    while (s < ((*state).frames_in_flight as int)) {
+        @Nullable var vt.VkSemaphore sem = nullptr;
+        let int32 sem_err = raw_create_semaphore(dev, &sem);
+        if (sem_err != GFX_ERR_NONE || sem == nullptr) {
+            swapchain_destroy_slot_objects(state);
+            return sem_err;
+        }
+        (*state).slots[s].image_available = sem;
+        @Nullable var vt.VkFence fence = nullptr;
+        let int32 fence_err = raw_create_fence(dev, &fence);
+        if (fence_err != GFX_ERR_NONE || fence == nullptr) {
+            swapchain_destroy_slot_objects(state);
+            if (fence_err == GFX_ERR_NONE) { return GFX_ERR_OUT_OF_MEMORY; }
+            return fence_err;
+        }
+        (*state).slots[s].in_flight = fence;
+        (*state).slots[s].fence_pending = false;
+        s = s + 1;
+    }
+    return GFX_ERR_NONE;
+}
+
+int32 function swapchain_ensure_render_finished(borrow mut ptr GfxSwapchainState state) {
+    var ptr GfxDeviceState dev = (*state).device_owner as ptr GfxDeviceState;
+    var int i = 0;
+    while (i < ((*state).image_count as int)) {
+        if ((*state).render_finished[i] == nullptr) {
+            @Nullable var vt.VkSemaphore sem = nullptr;
+            let int32 sem_err = raw_create_semaphore(dev, &sem);
+            if (sem_err != GFX_ERR_NONE || sem == nullptr) {
+                if (sem_err == GFX_ERR_NONE) { return GFX_ERR_OUT_OF_MEMORY; }
+                return sem_err;
+            }
+            (*state).render_finished[i] = sem;
+        }
+        i = i + 1;
+    }
+    return GFX_ERR_NONE;
+}
+
+void function swapchain_invalidate_images(borrow mut ptr GfxSwapchainState state) {
+    var ptr GfxImageState img_block = (*state).images_raw as ptr GfxImageState;
+    var ptr GfxImageViewState view_block = (*state).views_raw as ptr GfxImageViewState;
+    var int i = 0;
+    while (i < (GFX_MAX_SWAPCHAIN_IMAGES as int)) {
+        if (img_block != nullptr) {
+            img_block[i].device_owner = nullptr;
+            img_block[i].device = nullptr;
+            img_block[i].dispatch = empty_device_dispatch();
+            img_block[i].ext = empty_device_ext();
+            img_block[i].image = nullptr;
+            img_block[i].memory = nullptr;
+            img_block[i].width = 0 as int32;
+            img_block[i].height = 0 as int32;
+            img_block[i].mip_levels = 0 as int32;
+            img_block[i].format = 0 as int32;
+            img_block[i].allocation_size = 0 as uint64;
+            img_block[i].memory_type_index = (0 - 1) as int32;
+            img_block[i].layout = vt.VK_IMAGE_LAYOUT_UNDEFINED;
+            img_block[i].alive = false;
+            img_block[i].destroyed = true;
+            img_block[i].error_kind = GFX_ERR_INVALID_STATE;
+            img_block[i].error_code = 0 as int32;
+        }
+        if (view_block != nullptr) {
+            view_block[i].device_owner = nullptr;
+            view_block[i].image_owner = nullptr;
+            view_block[i].device = nullptr;
+            view_block[i].dispatch = empty_device_dispatch();
+            view_block[i].ext = empty_device_ext();
+            view_block[i].view = nullptr;
+            view_block[i].width = 0 as int32;
+            view_block[i].height = 0 as int32;
+            view_block[i].format = 0 as int32;
+            view_block[i].alive = false;
+            view_block[i].destroyed = true;
+            view_block[i].error_kind = GFX_ERR_INVALID_STATE;
+            view_block[i].error_code = 0 as int32;
+        }
+        i = i + 1;
+    }
+    (*state).image_count = 0 as int32;
+    (*state).width = 0 as int32;
+    (*state).height = 0 as int32;
+}
+
+int32 function swapchain_sync_images(borrow mut ptr GfxSwapchainState state) {
+    let int count = (*state).image_count as int;
+    if (count <= 0 || count > (GFX_MAX_SWAPCHAIN_IMAGES as int)) {
+        return GFX_ERR_UNSUPPORTED;
+    }
+    let vk.PFN_vkGetSwapchainImagesKHR fn_imgs = (*state).dispatch.pfn_get_swapchain_images;
+    if (fn_imgs == nullptr) {
+        return GFX_ERR_UNSUPPORTED;
+    }
+    var ptr vt.VkImage raw_images = memory.allocate<vt.VkImage>(sizeof(vt.VkImage) * count);
+    if (raw_images == nullptr) {
+        return GFX_ERR_OUT_OF_MEMORY;
+    }
+    var uint32 actual = count as uint32;
+    let vt.VkResult got = fn_imgs(
+        (*state).device, (*state).native_handle, &actual, raw_images
+    );
+    if (got != vt.VK_SUCCESS || actual != (count as uint32)) {
+        memory.deallocate(raw_images);
+        return GFX_ERR_SWAPCHAIN_OUT_OF_DATE;
+    }
+    let int32 w = (*state).width;
+    let int32 h = (*state).height;
+    let int32 fmt = (*state).format;
+    var ptr GfxImageState img_block = (*state).images_raw as ptr GfxImageState;
+    var ptr GfxImageViewState view_block = (*state).views_raw as ptr GfxImageViewState;
+    if (img_block == nullptr || view_block == nullptr) {
+        memory.deallocate(raw_images);
+        return GFX_ERR_INVALID_STATE;
+    }
+    var int i = 0;
+    while (i < count) {
+        let vt.VkImage raw_image = raw_images[i];
+        let vt.VkImageView raw_view = (*state).native.image_view(i);
+        if (raw_image == nullptr || raw_view == nullptr) {
+            memory.deallocate(raw_images);
+            return GFX_ERR_SWAPCHAIN_OUT_OF_DATE;
+        }
+        img_block[i] = GfxImageState {
+            device_owner: (*state).device_owner,
+            device: (*state).device,
+            dispatch: (*state).dispatch,
+            ext: (*state).ext,
+            image: raw_image,
+            memory: nullptr,
+            width: w,
+            height: h,
+            mip_levels: 1 as int32,
+            format: fmt,
+            allocation_size: 0 as uint64,
+            memory_type_index: (0 - 1) as int32,
+            layout: vt.VK_IMAGE_LAYOUT_UNDEFINED,
+            alive: true,
+            destroyed: false,
+            error_kind: GFX_ERR_NONE,
+            error_code: 0 as int32
+        };
+        var ptr GfxImageState img_ptr = &img_block[i];
+        view_block[i] = GfxImageViewState {
+            device_owner: (*state).device_owner,
+            image_owner: img_ptr as ptr void,
+            device: (*state).device,
+            dispatch: (*state).dispatch,
+            ext: (*state).ext,
+            view: raw_view,
+            width: w,
+            height: h,
+            format: fmt,
+            alive: true,
+            destroyed: false,
+            error_kind: GFX_ERR_NONE,
+            error_code: 0 as int32
+        };
+        i = i + 1;
+    }
+    memory.deallocate(raw_images);
+    return GFX_ERR_NONE;
+}
+
+int32 function swapchain_apply_native(borrow mut ptr GfxSwapchainState state) {
+    (*state).generation = (*state).generation + (1 as uint64);
+    (*state).frame_counter = 0 as uint64;
+    (*state).out_of_date = false;
+    if ((*state).native.is_minimized()) {
+        swapchain_invalidate_images(state);
+        (*state).native_handle = nullptr;
+        (*state).minimized = true;
+        return GFX_ERR_NONE;
+    }
+    if (!(*state).native.is_valid()) {
+        swapchain_invalidate_images(state);
+        (*state).native_handle = nullptr;
+        (*state).minimized = false;
+        return GFX_ERR_SWAPCHAIN_OUT_OF_DATE;
+    }
+    let int32 fmt = swapchain_format_from_vk((*state).native.format());
+    if (fmt < (0 as int32)) {
+        swapchain_invalidate_images(state);
+        (*state).native_handle = nullptr;
+        (*state).minimized = false;
+        return GFX_ERR_UNSUPPORTED;
+    }
+    let int count = (*state).native.image_count();
+    if (count <= 0 || count > (GFX_MAX_SWAPCHAIN_IMAGES as int)) {
+        swapchain_invalidate_images(state);
+        (*state).native_handle = nullptr;
+        (*state).minimized = false;
+        return GFX_ERR_UNSUPPORTED;
+    }
+    (*state).format = fmt;
+    (*state).width = (*state).native.width() as int32;
+    (*state).height = (*state).native.height() as int32;
+    (*state).image_count = count as int32;
+    (*state).native_handle = (*state).native.handle();
+    let int32 sem_err = swapchain_ensure_render_finished(state);
+    if (sem_err != GFX_ERR_NONE) {
+        swapchain_invalidate_images(state);
+        (*state).native_handle = nullptr;
+        (*state).minimized = false;
+        return sem_err;
+    }
+    let int32 sync_err = swapchain_sync_images(state);
+    if (sync_err != GFX_ERR_NONE) {
+        swapchain_invalidate_images(state);
+        (*state).native_handle = nullptr;
+        (*state).minimized = false;
+        return sync_err;
+    }
+    (*state).minimized = false;
+    return GFX_ERR_NONE;
+}
+
+public void function swapchain_init(
+    borrow mut ptr GfxSwapchainState state,
+    borrow mut ptr GfxDeviceState device,
+    borrow mut ptr GfxSurfaceState surface,
+    int32 width,
+    int32 height,
+    int32 present_mode,
+    int32 frames_in_flight
+) {
+    (*state).device_owner = nullptr;
+    (*state).surface_owner = nullptr;
+    (*state).physical_device = nullptr;
+    (*state).device = nullptr;
+    (*state).dispatch = empty_device_dispatch();
+    (*state).ext = empty_device_ext();
+    (*state).surface = nullptr;
+    (*state).native_handle = nullptr;
+    (*state).requested_width = width;
+    (*state).requested_height = height;
+    (*state).present_mode = present_mode;
+    (*state).frames_in_flight = frames_in_flight;
+    (*state).format = GFX_IMAGE_FORMAT_BGRA8_SRGB;
+    (*state).generation = 0 as uint64;
+    (*state).frame_counter = 0 as uint64;
+    (*state).alive = false;
+    (*state).destroyed = false;
+    (*state).native_created = false;
+    (*state).out_of_date = false;
+    (*state).minimized = false;
+    (*state).images_raw = nullptr;
+    (*state).views_raw = nullptr;
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+    var int s = 0;
+    while (s < (GFX_MAX_FRAMES_IN_FLIGHT as int)) {
+        (*state).slots[s].image_available = nullptr;
+        (*state).slots[s].in_flight = nullptr;
+        (*state).slots[s].fence_pending = false;
+        s = s + 1;
+    }
+    var int r = 0;
+    while (r < (GFX_MAX_SWAPCHAIN_IMAGES as int)) {
+        (*state).render_finished[r] = nullptr;
+        r = r + 1;
+    }
+
+    if (!device_is_valid(device)) {
+        (*state).error_kind = GFX_ERR_INVALID_STATE;
+        return;
+    }
+    if (surface == nullptr || !surface_is_valid(surface)) {
+        (*state).error_kind = GFX_ERR_INVALID_STATE;
+        return;
+    }
+    if (width < (0 as int32) || height < (0 as int32)) {
+        (*state).error_kind = GFX_ERR_INVALID_ARGUMENT;
+        return;
+    }
+    if (present_mode != GFX_PRESENT_MODE_FIFO) {
+        (*state).error_kind = GFX_ERR_UNSUPPORTED;
+        return;
+    }
+    if (frames_in_flight < (1 as int32) ||
+        frames_in_flight > GFX_MAX_FRAMES_IN_FLIGHT) {
+        (*state).error_kind = GFX_ERR_INVALID_ARGUMENT;
+        return;
+    }
+    if ((*surface).owner.instance == nullptr ||
+        (*surface).owner.instance != (*device).owner.instance) {
+        (*state).error_kind = GFX_ERR_INVALID_ARGUMENT;
+        return;
+    }
+    if (!(*device).supports_swapchain ||
+        (*device).dispatch.pfn_create_swapchain == nullptr ||
+        (*device).dispatch.pfn_get_swapchain_images == nullptr ||
+        (*device).dispatch.pfn_acquire_next_image == nullptr ||
+        (*device).dispatch.pfn_queue_present == nullptr ||
+        (*device).dispatch.pfn_create_semaphore == nullptr ||
+        (*device).dispatch.pfn_destroy_semaphore == nullptr ||
+        (*device).dispatch.pfn_reset_fences == nullptr ||
+        (*device).ext.pfn_create_fence == nullptr ||
+        (*device).ext.pfn_destroy_fence == nullptr) {
+        (*state).error_kind = GFX_ERR_UNSUPPORTED;
+        return;
+    }
+
+    var ptr GfxImageState img_block = memory.allocate<GfxImageState>(
+        sizeof(GfxImageState) * (GFX_MAX_SWAPCHAIN_IMAGES as int)
+    );
+    var ptr GfxImageViewState view_block = memory.allocate<GfxImageViewState>(
+        sizeof(GfxImageViewState) * (GFX_MAX_SWAPCHAIN_IMAGES as int)
+    );
+    if (img_block == nullptr || view_block == nullptr) {
+        if (img_block != nullptr) { memory.deallocate(img_block); }
+        if (view_block != nullptr) { memory.deallocate(view_block); }
+        (*state).error_kind = GFX_ERR_OUT_OF_MEMORY;
+        return;
+    }
+    (*state).images_raw = img_block as ptr void;
+    (*state).views_raw = view_block as ptr void;
+    swapchain_invalidate_images(state);
+
+    (*state).device_owner = (&*device) as ptr void;
+    (*state).surface_owner = (&*surface) as ptr void;
+    (*state).owner = (*device).owner;
+    (*state).physical_device = (*device).record.physical_device;
+    (*state).device = (*device).device;
+    (*state).dispatch = (*device).dispatch;
+    (*state).ext = (*device).ext;
+    (*state).surface = (*surface).surface;
+
+    let int32 slot_err = swapchain_create_slot_objects(state);
+    if (slot_err != GFX_ERR_NONE) {
+        swapchain_destroy_slot_objects(state);
+        (*state).device_owner = nullptr;
+        (*state).surface_owner = nullptr;
+        (*state).error_kind = slot_err;
+        return;
+    }
+
+    var vk.VulkanInstance inst = (*state).owner.dispatch;
+    var vk.VulkanDevice vkdev = (*state).dispatch;
+    var swapchain.Swapchain sc = swapchain.Swapchain.create(
+        &inst,
+        &vkdev,
+        (*state).physical_device,
+        (*state).surface,
+        width as uint32,
+        height as uint32
+    );
+    (*state).native = sc;
+    (*state).native_created = true;
+
+    let int32 applied = swapchain_apply_native(state);
+    if (applied != GFX_ERR_NONE) {
+        (*state).native.destroy(&vkdev);
+        (*state).native_created = false;
+        (*state).native_handle = nullptr;
+        swapchain_destroy_slot_objects(state);
+        (*state).device_owner = nullptr;
+        (*state).surface_owner = nullptr;
+        (*state).alive = false;
+        (*state).error_kind = applied;
+        return;
+    }
+    (*state).alive = true;
+    swapchain_clear_error(state);
+}
+
+public void function swapchain_init_invalid(borrow mut ptr GfxSwapchainState state) {
+    (*state).device_owner = nullptr;
+    (*state).surface_owner = nullptr;
+    (*state).physical_device = nullptr;
+    (*state).device = nullptr;
+    (*state).dispatch = empty_device_dispatch();
+    (*state).ext = empty_device_ext();
+    (*state).surface = nullptr;
+    (*state).native_handle = nullptr;
+    (*state).requested_width = 0 as int32;
+    (*state).requested_height = 0 as int32;
+    (*state).present_mode = GFX_PRESENT_MODE_FIFO;
+    (*state).frames_in_flight = 0 as int32;
+    (*state).format = GFX_IMAGE_FORMAT_BGRA8_SRGB;
+    (*state).generation = 0 as uint64;
+    (*state).frame_counter = 0 as uint64;
+    (*state).alive = false;
+    (*state).destroyed = true;
+    (*state).native_created = false;
+    (*state).out_of_date = false;
+    (*state).minimized = false;
+    (*state).images_raw = nullptr;
+    (*state).views_raw = nullptr;
+    (*state).error_kind = GFX_ERR_INVALID_STATE;
+    (*state).error_code = 0 as int32;
+    var int s = 0;
+    while (s < (GFX_MAX_FRAMES_IN_FLIGHT as int)) {
+        (*state).slots[s].image_available = nullptr;
+        (*state).slots[s].in_flight = nullptr;
+        (*state).slots[s].fence_pending = false;
+        s = s + 1;
+    }
+    var int r = 0;
+    while (r < (GFX_MAX_SWAPCHAIN_IMAGES as int)) {
+        (*state).render_finished[r] = nullptr;
+        r = r + 1;
+    }
+}
+
+public void function swapchain_destroy(borrow mut ptr GfxSwapchainState state) {
+    if ((*state).destroyed) {
+        return;
+    }
+    if (handle_device_live((*state).device_owner, (*state).device)) {
+        var vk.VulkanDevice vkdev = (*state).dispatch;
+        if ((*state).dispatch.pfn_device_wait_idle != nullptr) {
+            (*state).dispatch.wait_idle();
+        }
+        if ((*state).native_created) {
+            (*state).native.destroy(&vkdev);
+            (*state).native_created = false;
+        }
+        swapchain_destroy_slot_objects(state);
+    }
+    (*state).native_handle = nullptr;
+    (*state).alive = false;
+    (*state).destroyed = true;
+    (*state).native_created = false;
+    swapchain_invalidate_images(state);
+    // Image/view descriptor blocks are retained for the lifetime of the state
+    // allocation, matching the other handle state blocks in this library.
+    (*state).images_raw = nullptr;
+    (*state).views_raw = nullptr;
+    (*state).device_owner = nullptr;
+    (*state).surface_owner = nullptr;
+}
+
+bool function swapchain_usable(borrow ptr GfxSwapchainState state) {
+    if (!(*state).alive || (*state).destroyed || (*state).minimized) {
+        return false;
+    }
+    return (*state).native_handle != nullptr &&
+        (*state).width > (0 as int32) &&
+        (*state).height > (0 as int32) &&
+        (*state).image_count > (0 as int32);
+}
+
+public bool function swapchain_is_valid(borrow ptr GfxSwapchainState state) {
+    if (!swapchain_usable(state)) {
+        return false;
+    }
+    return !(*state).out_of_date;
+}
+
+public bool function swapchain_is_minimized(borrow ptr GfxSwapchainState state) {
+    return (*state).alive && !(*state).destroyed && (*state).minimized;
+}
+
+public bool function swapchain_out_of_date(borrow ptr GfxSwapchainState state) {
+    return (*state).alive && !(*state).destroyed && (*state).out_of_date;
+}
+
+public int32 function swapchain_error_kind(borrow ptr GfxSwapchainState state) {
+    return (*state).error_kind;
+}
+
+public int32 function swapchain_error_code(borrow ptr GfxSwapchainState state) {
+    return (*state).error_code;
+}
+
+public int32 function swapchain_width(borrow ptr GfxSwapchainState state) {
+    return (*state).width;
+}
+
+public int32 function swapchain_height(borrow ptr GfxSwapchainState state) {
+    return (*state).height;
+}
+
+public int32 function swapchain_format(borrow ptr GfxSwapchainState state) {
+    return (*state).format;
+}
+
+public int32 function swapchain_present_mode(borrow ptr GfxSwapchainState state) {
+    return (*state).present_mode;
+}
+
+public int32 function swapchain_image_count(borrow ptr GfxSwapchainState state) {
+    return (*state).image_count;
+}
+
+public int32 function swapchain_frames_in_flight(borrow ptr GfxSwapchainState state) {
+    return (*state).frames_in_flight;
+}
+

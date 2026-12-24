@@ -1454,6 +1454,33 @@ public class Device {
         return CommandEncoder { state: encoder_state };
     }
 
+    public function create_swapchain(
+        borrow ptr Surface surface,
+        SwapchainDesc desc
+    ) -> Swapchain {
+        var ptr internal.GfxSwapchainState swap_state =
+            memory.allocate<internal.GfxSwapchainState>(
+                sizeof(internal.GfxSwapchainState)
+            );
+        if (swap_state != nullptr) {
+            if (self.state != nullptr && (*surface).state != nullptr) {
+                var ptr internal.GfxSurfaceState surface_state = &*(*surface).state;
+                internal.swapchain_init(
+                    swap_state,
+                    &*self.state,
+                    &*surface_state,
+                    desc.width,
+                    desc.height,
+                    present_mode_to_internal(desc.present_mode),
+                    desc.frames_in_flight
+                );
+            } else {
+                internal.swapchain_init_invalid(swap_state);
+            }
+        }
+        return Swapchain { state: swap_state };
+    }
+
     public function deferred_resource_count() -> int32 {
         if (self.state == nullptr) {
             return 0 as int32;
@@ -1566,6 +1593,52 @@ impl Drop for Queue {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Presentation and swapchains
+// ---------------------------------------------------------------------------
+
+public enum PresentMode {
+    Fifo,
+    Immediate,
+    Mailbox
+}
+
+public struct SwapchainDesc {
+    public int32 width;
+    public int32 height;
+    public PresentMode present_mode;
+    public int32 frames_in_flight;
+}
+
+public SwapchainDesc function default_swapchain_desc(int32 width, int32 height) {
+    return SwapchainDesc {
+        width: width,
+        height: height,
+        present_mode: PresentMode.Fifo,
+        frames_in_flight: 2 as int32
+    };
+}
+
+int32 function present_mode_to_internal(PresentMode mode) {
+    if (mode == PresentMode.Immediate) {
+        return internal.GFX_PRESENT_MODE_IMMEDIATE;
+    }
+    if (mode == PresentMode.Mailbox) {
+        return internal.GFX_PRESENT_MODE_MAILBOX;
+    }
+    return internal.GFX_PRESENT_MODE_FIFO;
+}
+
+PresentMode function present_mode_from_internal(int32 mode) {
+    if (mode == internal.GFX_PRESENT_MODE_IMMEDIATE) {
+        return PresentMode.Immediate;
+    }
+    if (mode == internal.GFX_PRESENT_MODE_MAILBOX) {
+        return PresentMode.Mailbox;
+    }
+    return PresentMode.Fifo;
+}
+
 public class Surface {
     private owned ptr internal.GfxSurfaceState state;
 
@@ -1591,6 +1664,86 @@ public class Surface {
 }
 
 impl Drop for Surface {
+    void function drop() {
+        if (self.state != nullptr) {
+            self.destroy();
+        }
+    }
+}
+
+public class Swapchain {
+    private owned ptr internal.GfxSwapchainState state;
+
+    public function is_valid() -> bool {
+        return self.state != nullptr && internal.swapchain_is_valid(&*self.state);
+    }
+
+    public function last_error() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        return error_from_internal(
+            internal.swapchain_error_kind(&*self.state),
+            internal.swapchain_error_code(&*self.state)
+        );
+    }
+
+    public function width() -> int32 {
+        if (self.state == nullptr) {
+            return 0 as int32;
+        }
+        return internal.swapchain_width(&*self.state);
+    }
+
+    public function height() -> int32 {
+        if (self.state == nullptr) {
+            return 0 as int32;
+        }
+        return internal.swapchain_height(&*self.state);
+    }
+
+    public function format() -> ImageFormat {
+        if (self.state == nullptr) {
+            return ImageFormat.Rgba8Unorm;
+        }
+        return image_format_from_internal(internal.swapchain_format(&*self.state));
+    }
+
+    public function present_mode() -> PresentMode {
+        if (self.state == nullptr) {
+            return PresentMode.Fifo;
+        }
+        return present_mode_from_internal(
+            internal.swapchain_present_mode(&*self.state)
+        );
+    }
+
+    public function image_count() -> int32 {
+        if (self.state == nullptr) {
+            return 0 as int32;
+        }
+        return internal.swapchain_image_count(&*self.state);
+    }
+
+    public function frames_in_flight() -> int32 {
+        if (self.state == nullptr) {
+            return 0 as int32;
+        }
+        return internal.swapchain_frames_in_flight(&*self.state);
+    }
+
+    public function is_minimized() -> bool {
+        return self.state != nullptr && internal.swapchain_is_minimized(&*self.state);
+    }
+
+    public function destroy() -> void {
+        if (self.state != nullptr) {
+            internal.swapchain_destroy(&*self.state);
+        }
+    }
+}
+
+impl Drop for Swapchain {
     void function drop() {
         if (self.state != nullptr) {
             self.destroy();
