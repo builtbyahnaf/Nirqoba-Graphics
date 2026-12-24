@@ -14,9 +14,18 @@ public type BindGroupLayoutDesc = gfx.BindGroupLayoutDesc;
 public type BindGroupLayout = gfx.BindGroupLayout;
 public type PipelineLayout = gfx.PipelineLayout;
 public type BindGroup = gfx.BindGroup;
+public type PrimitiveTopology = gfx.PrimitiveTopology;
+public type CullMode = gfx.CullMode;
+public type FrontFace = gfx.FrontFace;
+public type VertexFormat = gfx.VertexFormat;
+public type VertexBindingDesc = gfx.VertexBindingDesc;
+public type VertexAttributeDesc = gfx.VertexAttributeDesc;
+public type PipelineDesc = gfx.PipelineDesc;
+public type PipelineCache = gfx.PipelineCache;
+public type Pipeline = gfx.Pipeline;
 
 public int32 function shader_module_version() {
-    return 2 as int32;
+    return 3 as int32;
 }
 
 public BindGroupLayoutDesc function empty_bind_group_layout_desc() {
@@ -30,4 +39,39 @@ public void function bind_group_layout_add_binding(
     gfx.ShaderStage stage
 ) {
     gfx.bind_group_layout_add_binding(desc, binding, kind, stage);
+}
+
+public gfx.VertexBindingDesc function vertex_binding_desc(
+    uint32 binding,
+    uint32 stride,
+    bool instanced
+) {
+    return gfx.vertex_binding_desc(binding, stride, instanced);
+}
+
+public gfx.VertexAttributeDesc function vertex_attribute_desc(
+    uint32 location,
+    uint32 binding,
+    gfx.VertexFormat format,
+    uint32 offset
+) {
+    return gfx.vertex_attribute_desc(location, binding, format, offset);
+}
+
+public gfx.PipelineDesc function default_pipeline_desc() {
+    return gfx.default_pipeline_desc();
+}
+
+public void function pipeline_desc_add_vertex_binding(
+    borrow mut ptr gfx.PipelineDesc desc,
+    gfx.VertexBindingDesc binding
+) {
+    gfx.pipeline_desc_add_vertex_binding(desc, binding);
+}
+
+public void function pipeline_desc_add_vertex_attribute(
+    borrow mut ptr gfx.PipelineDesc desc,
+    gfx.VertexAttributeDesc attribute
+) {
+    gfx.pipeline_desc_add_vertex_attribute(desc, attribute);
 }

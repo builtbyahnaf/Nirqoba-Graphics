@@ -1,0 +1,569 @@
+import nirqoba_graphics as gfx;
+import fs;
+import path;
+import result;
+
+// Graphics pipeline creation and caching: description helpers and capacity
+// limits, valid pipeline configurations, configuration validation, shader
+// stage errors, cross-handle state checks, cache save/load round-trips, and
+// destroy/teardown behavior.
+
+int function check(bool condition, int failures) {
+    print(condition);
+    if (!condition) {
+        return failures + 1;
+    }
+    return failures;
+}
+
+int function main() {
+    var int failures = 0;
+
+    var gfx.Instance instance = gfx.Instance.create();
+    var gfx.Adapter adapter = instance.request_adapter();
+    var gfx.Device device = adapter.request_device();
+    if (!device.is_valid()) {
+        print("device-invalid");
+        return 1;
+    }
+
+    // Description helpers start from documented defaults and append entries.
+    var gfx.PipelineDesc desc = gfx.default_pipeline_desc();
+    failures = check(desc.topology == gfx.PrimitiveTopology.TriangleList, failures);
+    failures = check(desc.cull_mode == gfx.CullMode.None, failures);
+    failures = check(desc.front_face == gfx.FrontFace.CounterClockwise, failures);
+    failures = check(!desc.depth_test, failures);
+    failures = check(!desc.depth_write, failures);
+    failures = check(desc.color_format == gfx.ImageFormat.Rgba8Unorm, failures);
+    failures = check(desc.vertex_binding_count == (0 as int32), failures);
+    failures = check(desc.vertex_attribute_count == (0 as int32), failures);
+
+    gfx.pipeline_desc_add_vertex_binding(
+        &desc, gfx.vertex_binding_desc(0 as uint32, 24 as uint32, false)
+    );
+    gfx.pipeline_desc_add_vertex_attribute(
+        &desc,
+        gfx.vertex_attribute_desc(
+            0 as uint32, 0 as uint32, gfx.VertexFormat.Float32x3, 0 as uint32
+        )
+    );
+    failures = check(desc.vertex_binding_count == (1 as int32), failures);
+    failures = check(desc.vertex_bindings[0].binding == (0 as uint32), failures);
+    failures = check(desc.vertex_bindings[0].stride == (24 as uint32), failures);
+    failures = check(!desc.vertex_bindings[0].instanced, failures);
+    failures = check(desc.vertex_attribute_count == (1 as int32), failures);
+    failures = check(desc.vertex_attributes[0].location == (0 as uint32), failures);
+    failures = check(desc.vertex_attributes[0].binding == (0 as uint32), failures);
+    failures = check(
+        desc.vertex_attributes[0].format == gfx.VertexFormat.Float32x3, failures
+    );
+    failures = check(desc.vertex_attributes[0].offset == (0 as uint32), failures);
+
+    // Appending stops at four bindings and eight attributes.
+    var gfx.PipelineDesc cap_desc = gfx.default_pipeline_desc();
+    var int n = 0;
+    while (n < 6) {
+        gfx.pipeline_desc_add_vertex_binding(
+            &cap_desc,
+            gfx.vertex_binding_desc(n as uint32, 16 as uint32, true)
+        );
+        n = n + 1;
+    }
+    n = 0;
+    while (n < 10) {
+        gfx.pipeline_desc_add_vertex_attribute(
+            &cap_desc,
+            gfx.vertex_attribute_desc(
+                n as uint32, 0 as uint32, gfx.VertexFormat.Float32, 0 as uint32
+            )
+        );
+        n = n + 1;
+    }
+    failures = check(cap_desc.vertex_binding_count == (4 as int32), failures);
+    failures = check(cap_desc.vertex_bindings[3].binding == (3 as uint32), failures);
+    failures = check(cap_desc.vertex_bindings[3].instanced, failures);
+    failures = check(cap_desc.vertex_attribute_count == (8 as int32), failures);
+    failures = check(
+        cap_desc.vertex_attributes[7].location == (7 as uint32), failures
+    );
+
+    // Shader modules used across valid and invalid pipeline attempts.
+    var gfx.Shader vs_full = device.create_shader("tests/shaders/fullscreen.vert.spv");
+    var gfx.Shader vs_color = device.create_shader("tests/shaders/color.vert.spv");
+    var gfx.Shader fs_solid = device.create_shader("tests/shaders/solid.frag.spv");
+    var gfx.Shader fs_color = device.create_shader("tests/shaders/color.frag.spv");
+    var gfx.Shader fs_uniform = device.create_shader("tests/shaders/uniform.frag.spv");
+    failures = check(vs_full.is_valid(), failures);
+    failures = check(vs_color.is_valid(), failures);
+    failures = check(fs_solid.is_valid(), failures);
+    failures = check(fs_color.is_valid(), failures);
+    failures = check(fs_uniform.is_valid(), failures);
+
+    var gfx.PipelineLayout empty_layout = device.create_pipeline_layout(0 as uint32);
+    failures = check(empty_layout.is_valid(), failures);
+
+    // Default pipeline: no vertex input, no depth, single color attachment.
+    var gfx.PipelineDesc base_desc = gfx.default_pipeline_desc();
+    var gfx.Pipeline p_default = device.create_graphics_pipeline(
+        &empty_layout, &vs_full, &fs_solid, base_desc
+    );
+    failures = check(p_default.is_valid(), failures);
+    failures = check(p_default.last_error().kind == gfx.ErrorKind.None, failures);
+    failures = check(p_default.color_format() == gfx.ImageFormat.Rgba8Unorm, failures);
+    failures = check(!p_default.uses_depth(), failures);
+    failures = check(p_default.topology() == gfx.PrimitiveTopology.TriangleList, failures);
+    failures = check(!p_default.is_cached(), failures);
+
+    // Vertex bindings and attributes matching color.vert's two vec3 inputs.
+    var gfx.PipelineDesc layout_desc = gfx.default_pipeline_desc();
+    gfx.pipeline_desc_add_vertex_binding(
+        &layout_desc, gfx.vertex_binding_desc(0 as uint32, 24 as uint32, false)
+    );
+    gfx.pipeline_desc_add_vertex_attribute(
+        &layout_desc,
+        gfx.vertex_attribute_desc(
+            0 as uint32, 0 as uint32, gfx.VertexFormat.Float32x3, 0 as uint32
+        )
+    );
+    gfx.pipeline_desc_add_vertex_attribute(
+        &layout_desc,
+        gfx.vertex_attribute_desc(
+            1 as uint32, 0 as uint32, gfx.VertexFormat.Float32x3, 12 as uint32
+        )
+    );
+    layout_desc.cull_mode = gfx.CullMode.Back;
+    var gfx.Pipeline p_color = device.create_graphics_pipeline(
+        &empty_layout, &vs_color, &fs_color, layout_desc
+    );
+    failures = check(p_color.is_valid(), failures);
+    failures = check(p_color.last_error().kind == gfx.ErrorKind.None, failures);
+    failures = check(p_color.topology() == gfx.PrimitiveTopology.TriangleList, failures);
+    failures = check(!p_color.uses_depth(), failures);
+
+    // Depth testing and writing with a non-default topology/cull setup.
+    var gfx.PipelineDesc depth_desc = gfx.default_pipeline_desc();
+    depth_desc.depth_test = true;
+    depth_desc.depth_write = true;
+    depth_desc.topology = gfx.PrimitiveTopology.TriangleStrip;
+    depth_desc.cull_mode = gfx.CullMode.Front;
+    depth_desc.front_face = gfx.FrontFace.Clockwise;
+    var gfx.Pipeline p_depth = device.create_graphics_pipeline(
+        &empty_layout, &vs_full, &fs_solid, depth_desc
+    );
+    failures = check(p_depth.is_valid(), failures);
+    failures = check(p_depth.last_error().kind == gfx.ErrorKind.None, failures);
+    failures = check(p_depth.uses_depth(), failures);
+    failures = check(p_depth.topology() == gfx.PrimitiveTopology.TriangleStrip, failures);
+
+    // sRGB color target and the remaining primitive topologies.
+    var gfx.PipelineDesc srgb_desc = gfx.default_pipeline_desc();
+    srgb_desc.color_format = gfx.ImageFormat.Rgba8Srgb;
+    srgb_desc.topology = gfx.PrimitiveTopology.PointList;
+    var gfx.Pipeline p_point = device.create_graphics_pipeline(
+        &empty_layout, &vs_full, &fs_solid, srgb_desc
+    );
+    failures = check(p_point.is_valid(), failures);
+    failures = check(p_point.color_format() == gfx.ImageFormat.Rgba8Srgb, failures);
+    failures = check(p_point.topology() == gfx.PrimitiveTopology.PointList, failures);
+
+    var gfx.PipelineDesc line_desc = gfx.default_pipeline_desc();
+    line_desc.topology = gfx.PrimitiveTopology.LineList;
+    line_desc.cull_mode = gfx.CullMode.Back;
+    var gfx.Pipeline p_line = device.create_graphics_pipeline(
+        &empty_layout, &vs_full, &fs_solid, line_desc
+    );
+    failures = check(p_line.is_valid(), failures);
+    failures = check(p_line.topology() == gfx.PrimitiveTopology.LineList, failures);
+
+    // A pipeline using a descriptor layout declared by the fragment shader.
+    var gfx.BindGroupLayoutDesc uniform_bgl_desc = gfx.empty_bind_group_layout_desc();
+    gfx.bind_group_layout_add_binding(
+        &uniform_bgl_desc,
+        0 as uint32,
+        gfx.DescriptorKind.UniformBuffer,
+        gfx.ShaderStage.Fragment
+    );
+    var gfx.BindGroupLayout uniform_bgl =
+        device.create_bind_group_layout(uniform_bgl_desc);
+    failures = check(uniform_bgl.is_valid(), failures);
+    var gfx.PipelineLayout uniform_layout =
+        device.create_pipeline_layout_1(&uniform_bgl, 0 as uint32);
+    failures = check(uniform_layout.is_valid(), failures);
+    var gfx.Pipeline p_uniform = device.create_graphics_pipeline(
+        &uniform_layout, &vs_full, &fs_uniform, base_desc
+    );
+    failures = check(p_uniform.is_valid(), failures);
+    failures = check(p_uniform.last_error().kind == gfx.ErrorKind.None, failures);
+
+    // Description validation: depth write requires depth testing.
+    var gfx.PipelineDesc bad_depth = gfx.default_pipeline_desc();
+    bad_depth.depth_write = true;
+    var gfx.Pipeline p_bad_depth = device.create_graphics_pipeline(
+        &empty_layout, &vs_full, &fs_solid, bad_depth
+    );
+    failures = check(!p_bad_depth.is_valid(), failures);
+    failures = check(
+        p_bad_depth.last_error().kind == gfx.ErrorKind.InvalidArgument, failures
+    );
+
+    // Attribute referring to a binding that was never declared.
+    var gfx.PipelineDesc bad_binding = gfx.default_pipeline_desc();
+    gfx.pipeline_desc_add_vertex_attribute(
+        &bad_binding,
+        gfx.vertex_attribute_desc(
+            0 as uint32, 2 as uint32, gfx.VertexFormat.Float32x3, 0 as uint32
+        )
+    );
+    var gfx.Pipeline p_bad_binding = device.create_graphics_pipeline(
+        &empty_layout, &vs_color, &fs_color, bad_binding
+    );
+    failures = check(!p_bad_binding.is_valid(), failures);
+    failures = check(
+        p_bad_binding.last_error().kind == gfx.ErrorKind.InvalidArgument, failures
+    );
+
+    // Duplicate binding indices.
+    var gfx.PipelineDesc dup_binding = gfx.default_pipeline_desc();
+    gfx.pipeline_desc_add_vertex_binding(
+        &dup_binding, gfx.vertex_binding_desc(0 as uint32, 24 as uint32, false)
+    );
+    gfx.pipeline_desc_add_vertex_binding(
+        &dup_binding, gfx.vertex_binding_desc(0 as uint32, 16 as uint32, false)
+    );
+    var gfx.Pipeline p_dup_binding = device.create_graphics_pipeline(
+        &empty_layout, &vs_color, &fs_color, dup_binding
+    );
+    failures = check(!p_dup_binding.is_valid(), failures);
+    failures = check(
+        p_dup_binding.last_error().kind == gfx.ErrorKind.InvalidArgument, failures
+    );
+
+    // Duplicate attribute locations.
+    var gfx.PipelineDesc dup_location = gfx.default_pipeline_desc();
+    gfx.pipeline_desc_add_vertex_binding(
+        &dup_location, gfx.vertex_binding_desc(0 as uint32, 24 as uint32, false)
+    );
+    gfx.pipeline_desc_add_vertex_attribute(
+        &dup_location,
+        gfx.vertex_attribute_desc(
+            1 as uint32, 0 as uint32, gfx.VertexFormat.Float32x3, 0 as uint32
+        )
+    );
+    gfx.pipeline_desc_add_vertex_attribute(
+        &dup_location,
+        gfx.vertex_attribute_desc(
+            1 as uint32, 0 as uint32, gfx.VertexFormat.Float32x3, 12 as uint32
+        )
+    );
+    var gfx.Pipeline p_dup_location = device.create_graphics_pipeline(
+        &empty_layout, &vs_color, &fs_color, dup_location
+    );
+    failures = check(!p_dup_location.is_valid(), failures);
+    failures = check(
+        p_dup_location.last_error().kind == gfx.ErrorKind.InvalidArgument, failures
+    );
+
+    // Counts outside the embedded capacities are rejected even when only the
+    // in-bounds array prefix is populated.
+    var gfx.PipelineDesc over_binding = gfx.default_pipeline_desc();
+    gfx.pipeline_desc_add_vertex_binding(
+        &over_binding, gfx.vertex_binding_desc(0 as uint32, 24 as uint32, false)
+    );
+    over_binding.vertex_binding_count = 5 as int32;
+    var gfx.Pipeline p_over_binding = device.create_graphics_pipeline(
+        &empty_layout, &vs_full, &fs_solid, over_binding
+    );
+    failures = check(!p_over_binding.is_valid(), failures);
+    failures = check(
+        p_over_binding.last_error().kind == gfx.ErrorKind.InvalidArgument, failures
+    );
+
+    var gfx.PipelineDesc over_attr = gfx.default_pipeline_desc();
+    over_attr.vertex_attribute_count = 9 as int32;
+    var gfx.Pipeline p_over_attr = device.create_graphics_pipeline(
+        &empty_layout, &vs_full, &fs_solid, over_attr
+    );
+    failures = check(!p_over_attr.is_valid(), failures);
+    failures = check(
+        p_over_attr.last_error().kind == gfx.ErrorKind.InvalidArgument, failures
+    );
+
+    var gfx.PipelineDesc negative_count = gfx.default_pipeline_desc();
+    negative_count.vertex_binding_count = (0 - 1) as int32;
+    var gfx.Pipeline p_negative_count = device.create_graphics_pipeline(
+        &empty_layout, &vs_full, &fs_solid, negative_count
+    );
+    failures = check(!p_negative_count.is_valid(), failures);
+    failures = check(
+        p_negative_count.last_error().kind == gfx.ErrorKind.InvalidArgument, failures
+    );
+
+    // Zero stride, out-of-range enum values, and a depth format color target.
+    var gfx.PipelineDesc zero_stride = gfx.default_pipeline_desc();
+    gfx.pipeline_desc_add_vertex_binding(
+        &zero_stride, gfx.vertex_binding_desc(0 as uint32, 0 as uint32, false)
+    );
+    var gfx.Pipeline p_zero_stride = device.create_graphics_pipeline(
+        &empty_layout, &vs_color, &fs_color, zero_stride
+    );
+    failures = check(!p_zero_stride.is_valid(), failures);
+    failures = check(
+        p_zero_stride.last_error().kind == gfx.ErrorKind.InvalidArgument, failures
+    );
+
+    var gfx.PipelineDesc bad_topology = gfx.default_pipeline_desc();
+    bad_topology.topology = 9 as gfx.PrimitiveTopology;
+    var gfx.Pipeline p_bad_topology = device.create_graphics_pipeline(
+        &empty_layout, &vs_full, &fs_solid, bad_topology
+    );
+    failures = check(!p_bad_topology.is_valid(), failures);
+    failures = check(
+        p_bad_topology.last_error().kind == gfx.ErrorKind.InvalidArgument, failures
+    );
+
+    var gfx.PipelineDesc bad_cull = gfx.default_pipeline_desc();
+    bad_cull.cull_mode = 9 as gfx.CullMode;
+    var gfx.Pipeline p_bad_cull = device.create_graphics_pipeline(
+        &empty_layout, &vs_full, &fs_solid, bad_cull
+    );
+    failures = check(!p_bad_cull.is_valid(), failures);
+    failures = check(
+        p_bad_cull.last_error().kind == gfx.ErrorKind.InvalidArgument, failures
+    );
+
+    var gfx.PipelineDesc bad_front = gfx.default_pipeline_desc();
+    bad_front.front_face = 9 as gfx.FrontFace;
+    var gfx.Pipeline p_bad_front = device.create_graphics_pipeline(
+        &empty_layout, &vs_full, &fs_solid, bad_front
+    );
+    failures = check(!p_bad_front.is_valid(), failures);
+    failures = check(
+        p_bad_front.last_error().kind == gfx.ErrorKind.InvalidArgument, failures
+    );
+
+    var gfx.PipelineDesc bad_format = gfx.default_pipeline_desc();
+    gfx.pipeline_desc_add_vertex_binding(
+        &bad_format, gfx.vertex_binding_desc(0 as uint32, 24 as uint32, false)
+    );
+    gfx.pipeline_desc_add_vertex_attribute(
+        &bad_format,
+        gfx.vertex_attribute_desc(
+            0 as uint32, 0 as uint32, 9 as gfx.VertexFormat, 0 as uint32
+        )
+    );
+    var gfx.Pipeline p_bad_format = device.create_graphics_pipeline(
+        &empty_layout, &vs_color, &fs_color, bad_format
+    );
+    failures = check(!p_bad_format.is_valid(), failures);
+    failures = check(
+        p_bad_format.last_error().kind == gfx.ErrorKind.InvalidArgument, failures
+    );
+
+    var gfx.PipelineDesc depth_color = gfx.default_pipeline_desc();
+    depth_color.color_format = gfx.ImageFormat.Depth32Float;
+    var gfx.Pipeline p_depth_color = device.create_graphics_pipeline(
+        &empty_layout, &vs_full, &fs_solid, depth_color
+    );
+    failures = check(!p_depth_color.is_valid(), failures);
+    failures = check(
+        p_depth_color.last_error().kind == gfx.ErrorKind.InvalidArgument, failures
+    );
+
+    // Shader stages are checked against the slot they are passed in. The error
+    // code records the actual stage ordinal (Vertex=0, Fragment=1).
+    var gfx.Pipeline p_frag_as_vertex = device.create_graphics_pipeline(
+        &empty_layout, &fs_solid, &fs_color, base_desc
+    );
+    failures = check(!p_frag_as_vertex.is_valid(), failures);
+    failures = check(
+        p_frag_as_vertex.last_error().kind == gfx.ErrorKind.InvalidArgument, failures
+    );
+    failures = check(p_frag_as_vertex.last_error().code == (1 as int32), failures);
+
+    var gfx.Pipeline p_vertex_as_fragment = device.create_graphics_pipeline(
+        &empty_layout, &vs_full, &vs_color, base_desc
+    );
+    failures = check(!p_vertex_as_fragment.is_valid(), failures);
+    failures = check(
+        p_vertex_as_fragment.last_error().kind == gfx.ErrorKind.InvalidArgument,
+        failures
+    );
+    failures = check(p_vertex_as_fragment.last_error().code == (0 as int32), failures);
+
+    // Destroyed layouts and shaders are invalid state for pipeline creation.
+    var gfx.PipelineLayout dead_layout = device.create_pipeline_layout(0 as uint32);
+    dead_layout.destroy();
+    var gfx.Pipeline p_dead_layout = device.create_graphics_pipeline(
+        &dead_layout, &vs_full, &fs_solid, base_desc
+    );
+    failures = check(!p_dead_layout.is_valid(), failures);
+    failures = check(
+        p_dead_layout.last_error().kind == gfx.ErrorKind.InvalidState, failures
+    );
+
+    var gfx.Shader dead_vs = device.create_shader("tests/shaders/fullscreen.vert.spv");
+    dead_vs.destroy();
+    var gfx.Pipeline p_dead_shader = device.create_graphics_pipeline(
+        &empty_layout, &dead_vs, &fs_solid, base_desc
+    );
+    failures = check(!p_dead_shader.is_valid(), failures);
+    failures = check(
+        p_dead_shader.last_error().kind == gfx.ErrorKind.InvalidState, failures
+    );
+
+    // Pipelines created without a cache report no cache usage and no error.
+    var gfx.Pipeline p_idle = device.create_graphics_pipeline(
+        &empty_layout, &vs_full, &fs_solid, base_desc
+    );
+    failures = check(p_idle.is_valid(), failures);
+    p_idle.destroy();
+    failures = check(!p_idle.is_valid(), failures);
+    failures = check(p_idle.last_error().kind == gfx.ErrorKind.None, failures);
+    p_idle.destroy();
+    failures = check(!p_idle.is_valid(), failures);
+    failures = check(p_idle.last_error().kind == gfx.ErrorKind.None, failures);
+
+    // Pipeline cache creation, save, load, and cached pipeline creation.
+    var gfx.PipelineCache cache = device.create_pipeline_cache();
+    failures = check(cache.is_valid(), failures);
+    failures = check(cache.last_error().kind == gfx.ErrorKind.None, failures);
+    failures = check(cache.size() > (0 as uint64), failures);
+
+    let result.Result<string_owned, int> temp = fs.create_temp_dir("nrqoba_gfx_cache-");
+    switch (temp) {
+        case Result.Ok(string_owned root): {
+            let string_owned cache_file = path.join(root, "pipelines.cache");
+            let gfx.GraphicsError save_result = cache.save(cache_file);
+            failures = check(!gfx.graphics_failed(save_result), failures);
+            if (gfx.graphics_failed(save_result)) {
+                print(gfx.error_kind_name(save_result.kind));
+            }
+
+            var gfx.PipelineCache loaded = device.load_pipeline_cache(cache_file);
+            failures = check(loaded.is_valid(), failures);
+            failures = check(loaded.last_error().kind == gfx.ErrorKind.None, failures);
+            failures = check(loaded.size() > (0 as uint64), failures);
+
+            var gfx.PipelineDesc cached_desc = gfx.default_pipeline_desc();
+            var gfx.Pipeline p_cached = device.create_graphics_pipeline_cached(
+                &loaded, &empty_layout, &vs_full, &fs_solid, cached_desc
+            );
+            failures = check(p_cached.is_valid(), failures);
+            failures = check(p_cached.is_cached(), failures);
+            failures = check(p_cached.last_error().kind == gfx.ErrorKind.None, failures);
+            failures = check(
+                p_cached.topology() == gfx.PrimitiveTopology.TriangleList, failures
+            );
+
+            // Saving after compiling a pipeline writes the updated blob, which
+            // can be loaded again by a fresh cache object.
+            let gfx.GraphicsError resave_result = loaded.save(cache_file);
+            failures = check(!gfx.graphics_failed(resave_result), failures);
+            var gfx.PipelineCache reloaded = device.load_pipeline_cache(cache_file);
+            failures = check(reloaded.is_valid(), failures);
+            failures = check(reloaded.last_error().kind == gfx.ErrorKind.None, failures);
+            reloaded.destroy();
+            failures = check(!reloaded.is_valid(), failures);
+            failures = check(reloaded.last_error().kind == gfx.ErrorKind.None, failures);
+
+            p_cached.destroy();
+            loaded.destroy();
+            fs.remove_file(cache_file);
+            fs.remove_dir(root);
+        }
+        case Result.Err(int err): {
+            print("cache-temp-failed");
+            failures = failures + 1;
+        }
+    }
+
+    // Destroyed caches reject save and cached pipeline creation.
+    var gfx.PipelineCache dead_cache = device.create_pipeline_cache();
+    failures = check(dead_cache.is_valid(), failures);
+    dead_cache.destroy();
+    failures = check(!dead_cache.is_valid(), failures);
+    failures = check(dead_cache.last_error().kind == gfx.ErrorKind.None, failures);
+    dead_cache.destroy();
+    failures = check(!dead_cache.is_valid(), failures);
+    failures = check(dead_cache.last_error().kind == gfx.ErrorKind.None, failures);
+    failures = check(dead_cache.size() == (0 as uint64), failures);
+    let gfx.GraphicsError dead_save = dead_cache.save("tests/shaders/never.cache");
+    failures = check(dead_save.kind == gfx.ErrorKind.InvalidState, failures);
+    var gfx.Pipeline p_dead_cache = device.create_graphics_pipeline_cached(
+        &dead_cache, &empty_layout, &vs_full, &fs_solid, base_desc
+    );
+    failures = check(!p_dead_cache.is_valid(), failures);
+    failures = check(
+        p_dead_cache.last_error().kind == gfx.ErrorKind.InvalidState, failures
+    );
+
+    // Loading a cache from a missing path fails as an invalid argument.
+    var gfx.PipelineCache missing_cache =
+        device.load_pipeline_cache("tests/shaders/no_such_pipeline.cache");
+    failures = check(!missing_cache.is_valid(), failures);
+    failures = check(
+        missing_cache.last_error().kind == gfx.ErrorKind.InvalidArgument, failures
+    );
+    failures = check(missing_cache.size() == (0 as uint64), failures);
+    let gfx.GraphicsError missing_save = missing_cache.save("tests/shaders/never.cache");
+    failures = check(missing_save.kind == gfx.ErrorKind.InvalidState, failures);
+
+    // Release valid pipelines before their layouts and shaders.
+    p_default.destroy();
+    p_color.destroy();
+    p_depth.destroy();
+    p_point.destroy();
+    p_line.destroy();
+    p_uniform.destroy();
+    p_idle.destroy();
+    failures = check(!p_default.is_valid(), failures);
+    failures = check(p_default.last_error().kind == gfx.ErrorKind.None, failures);
+    p_default.destroy();
+    failures = check(!p_default.is_valid(), failures);
+    failures = check(p_default.last_error().kind == gfx.ErrorKind.None, failures);
+
+    cache.destroy();
+    dead_cache.destroy();
+    missing_cache.destroy();
+    uniform_layout.destroy();
+    uniform_bgl.destroy();
+    empty_layout.destroy();
+    dead_layout.destroy();
+    vs_full.destroy();
+    vs_color.destroy();
+    fs_solid.destroy();
+    fs_color.destroy();
+    fs_uniform.destroy();
+    dead_vs.destroy();
+
+    // After device teardown, cache and pipeline creation fail as invalid state.
+    device.destroy();
+    var gfx.PipelineCache late_cache = device.create_pipeline_cache();
+    failures = check(!late_cache.is_valid(), failures);
+    failures = check(
+        late_cache.last_error().kind == gfx.ErrorKind.InvalidState, failures
+    );
+    var gfx.PipelineCache late_loaded =
+        device.load_pipeline_cache("tests/shaders/solid.frag.spv");
+    failures = check(!late_loaded.is_valid(), failures);
+    failures = check(
+        late_loaded.last_error().kind == gfx.ErrorKind.InvalidState, failures
+    );
+    var gfx.Pipeline late_pipeline = device.create_graphics_pipeline(
+        &empty_layout, &vs_full, &fs_solid, base_desc
+    );
+    failures = check(!late_pipeline.is_valid(), failures);
+    failures = check(
+        late_pipeline.last_error().kind == gfx.ErrorKind.InvalidState, failures
+    );
+    var gfx.Pipeline late_cached = device.create_graphics_pipeline_cached(
+        &cache, &empty_layout, &vs_full, &fs_solid, base_desc
+    );
+    failures = check(!late_cached.is_valid(), failures);
+    failures = check(
+        late_cached.last_error().kind == gfx.ErrorKind.InvalidState, failures
+    );
+
+    print(failures);
+    return failures;
+}

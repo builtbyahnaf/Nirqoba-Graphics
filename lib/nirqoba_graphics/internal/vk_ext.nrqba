@@ -716,6 +716,35 @@ public type GfxPfnUpdateDescriptorSets = ptr fn(
 
 public const int32 GFX_VK_ERROR_OUT_OF_POOL_MEMORY = -1000069000;
 
+public type GfxPfnCreatePipelineCache = ptr fn(
+    vt.VkDevice,
+    ptr GfxVkPipelineCacheCreateInfo,
+    ptr void,
+    ptr vt.VkPipelineCache
+) -> int32;
+
+public type GfxPfnDestroyPipelineCache = ptr fn(
+    vt.VkDevice, vt.VkPipelineCache, ptr void
+) -> void;
+
+public type GfxPfnGetPipelineCacheData = ptr fn(
+    vt.VkDevice, vt.VkPipelineCache, ptr uint64, ptr void
+) -> int32;
+
+// Exact 40-byte `VkPipelineCacheCreateInfo` layout on x64:
+// sType(4) + pad(4) + pNext(8) + flags(4) + pad(4) +
+// initialDataSize(8) + pInitialData(8).
+@repr(C)
+public struct GfxVkPipelineCacheCreateInfo {
+    public int32 sType;
+    public ptr void pNext;
+    public uint32 flags;
+    public uint64 initialDataSize;
+    public ptr void pInitialData;
+}
+
+public const int32 GFX_VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO = 17;
+
 // Device-level entry points beyond `vulkan.VulkanDevice`, loaded through
 // `vkGetDeviceProcAddr`.
 public class GfxVkDeviceExt {
@@ -758,6 +787,9 @@ public class GfxVkDeviceExt {
     public GfxPfnAllocateDescriptorSets pfn_allocate_descriptor_sets;
     public GfxPfnFreeDescriptorSets pfn_free_descriptor_sets;
     public GfxPfnUpdateDescriptorSets pfn_update_descriptor_sets;
+    public GfxPfnCreatePipelineCache pfn_create_pipeline_cache;
+    public GfxPfnDestroyPipelineCache pfn_destroy_pipeline_cache;
+    public GfxPfnGetPipelineCacheData pfn_get_pipeline_cache_data;
 
     public static function load(vt.VkDevice dev) -> GfxVkDeviceExt {
         return GfxVkDeviceExt {
@@ -849,7 +881,16 @@ public class GfxVkDeviceExt {
                     as GfxPfnFreeDescriptorSets,
             pfn_update_descriptor_sets:
                 vk.vkGetDeviceProcAddr(dev, "vkUpdateDescriptorSets")
-                    as GfxPfnUpdateDescriptorSets
+                    as GfxPfnUpdateDescriptorSets,
+            pfn_create_pipeline_cache:
+                vk.vkGetDeviceProcAddr(dev, "vkCreatePipelineCache")
+                    as GfxPfnCreatePipelineCache,
+            pfn_destroy_pipeline_cache:
+                vk.vkGetDeviceProcAddr(dev, "vkDestroyPipelineCache")
+                    as GfxPfnDestroyPipelineCache,
+            pfn_get_pipeline_cache_data:
+                vk.vkGetDeviceProcAddr(dev, "vkGetPipelineCacheData")
+                    as GfxPfnGetPipelineCacheData
         };
     }
 }
