@@ -88,6 +88,60 @@ from `win32.vulkan`.
   reverse order: views -> images -> memory -> buffers -> device -> surface ->
   instance.
 
+## GPU resources and memory (Phase 3)
+
+- `Buffer`, `Image`, `ImageView`, and `Sampler` are backend-independent handles
+  declared in the root package. Each owns a heap-allocated internal state
+  struct through `owned ptr`, ties its lifetime to a copy of the device state
+  pointer, implements `Drop` (which calls idempotent `destroy()`), and then
+  releases the state allocation through CDMM.
+- Each resource owns one dedicated `VkDeviceMemory` allocation sized from the
+  driver's `VkMemoryRequirements`; there is no sub-allocation. Alignment and
+  memory-type requirements are read from the driver rather than assumed.
+  Memory-type selection scores usable types by the requested properties:
+  device-local requests require `DEVICE_LOCAL`, host-visible requests require
+  `HOST_VISIBLE` and `HOST_COHERENT`. On integrated/UMA adapters a
+  device-local request may legally resolve to host-visible memory; resources
+  report the properties of the memory type they actually received
+  (`is_host_visible`, `is_device_local`, `memory_type_index`,
+  `memory_alignment`).
+- Buffers are created with usage derived from `BufferKind`; staging buffers are
+  always host visible. `map`/`unmap` and `write`/`read` operate only on mapped
+  coherent host-visible memory. Synchronous `upload`/`download` use a direct
+  host copy when the selected memory is host visible; otherwise, and always
+  for `upload_async` on a device-local request, data is copied into an internal
+  host-visible staging allocation and transferred by a one-time command buffer
+  on the device's transfer command pool. Staging allocations are internal and
+  are not reported in `ResourceStats`.
+- Images are device-local, optimal-tiling 2D textures with base-mip `upload`
+  and `readback` (layout `UNDEFINED` before first upload, then
+  `SHADER_READ_ONLY_OPTIMAL`; readback stages into a host-visible buffer and
+  restores the shader-read layout). Image views and samplers are created from
+  validated descriptors; sampler anisotropy is rejected with `Unsupported`
+  rather than silently ignored.
+- Deferred destruction: one-time transfer work is tracked in a fixed pending
+  table (command buffer, fence, staging allocation). A resource destroyed while
+  its upload is pending is invalidated immediately (`is_valid()` false, later
+  operations report `InvalidState`) and its native objects are parked in a
+  deferred table together with their byte count. `process_deferred()` polls
+  completion fences without blocking and releases parked objects once related
+  pending work has completed; `flush_deferred()` waits on pending fences first;
+  if the deferred table is full the device flushes before parking; device
+  `destroy()` waits for pending work and releases everything before destroying
+  the device.
+- `ResourceStats`: `live_buffers`, `live_images`, `live_image_views`, and
+  `live_samplers` count live handles; `allocation_count` counts buffer and
+  image allocations (not samplers or views); `allocated_bytes` is live buffer
+  and image allocation size; `deferred_bytes` is retired bytes whose native
+  objects await verified completion; `total_allocated_bytes` is cumulative
+  requested resource bytes since device creation. Staging allocations are
+  excluded.
+- Resource errors are sticky per handle (`last_error()`), reset to `None` by a
+  successful mutation, and reported through the same `ErrorKind` enum.
+  Destroyed or failed-construction handles reject every operation with
+  `InvalidState` (a failed descriptor reports its descriptor-specific kind,
+  such as `InvalidArgument` or `Unsupported`).
+
 ## Error and naming conventions
 
 - Functions that can fail return `GraphicsError` or write one through an output

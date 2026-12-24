@@ -56,6 +56,30 @@ the device or instance that produced them.
   `Device` does not create a surface; constructing a `Surface` does not create a
   swapchain; constructing a `CommandEncoder` does not submit work.
 
+## Resource handles
+
+`Buffer`, `Image`, `ImageView`, and `Sampler` live in the root package with
+backend-independent descriptors (`BufferDesc`, `ImageDesc`, `SamplerDesc`).
+`nirqoba_graphics.buffer` aliases the buffer types and exposes `buffer_desc`;
+`nirqoba_graphics.texture` aliases the image/view/sampler types and exposes
+`image_desc` and `default_sampler_desc`. Static entry points stay on `Device`:
+`create_buffer`, `create_image`, `create_sampler`, `deferred_resource_count`,
+`process_deferred`, `flush_deferred`, and `resource_stats`.
+
+- Creation never returns a nullable handle; a rejected descriptor yields an
+  invalid handle whose `last_error()` reports why.
+- `create_view()` is called on a live `Image`; a destroyed or invalid image
+  yields an invalid view with `InvalidState`.
+- Byte-buffer parameters are `borrow ptr uint8` (input) or
+  `borrow mut ptr uint8` (output); null data or zero size is `InvalidArgument`.
+- `destroy()` is idempotent. Destroying a resource with pending GPU work
+  invalidates the handle immediately and defers native release until
+  completion is verified; applications can call `Device.process_deferred()` or
+  `Device.flush_deferred()` to reclaim earlier.
+- No Vulkan memory-type indices, `VkFormat`, or sample-count enums appear in
+  public signatures; `memory_type_index()` is a diagnostic integer and
+  capability checks should use `is_host_visible()` / `is_device_local()`.
+
 ## Compatibility rules
 
 - Within the `0.1.x` line, existing public names and signatures are preserved

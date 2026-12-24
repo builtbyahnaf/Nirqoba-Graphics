@@ -35,3 +35,36 @@ uses its own release version, independent of the Nirqoba compiler version.
 - Lifecycle tests covering enumeration, selection, device/queue creation,
   surface creation from a hidden window, invalid handles, repeated
   initialization, and idempotent teardown.
+- GPU resource abstractions: `BufferKind`, `ImageFormat`, `Filter`,
+  `AddressMode`, `BufferDesc`, `ImageDesc`, `SamplerDesc`, `ResourceStats`,
+  and descriptor helpers (`buffer_desc`, `image_desc`, `sampler_desc`,
+  `default_sampler_desc`, `empty_resource_stats`).
+- GPU buffers (`Buffer`): vertex, index, uniform, storage, and staging kinds;
+  explicit host-visible or device-local requests resolved through Vulkan
+  memory-type selection; allocation size/alignment taken from the driver's
+  memory requirements; mapping/unmapping of coherent host-visible memory;
+  `write`/`read` while mapped, synchronous `upload`/`download` (direct host
+  copy when the selected memory is host visible, otherwise a staged transfer),
+  and fence-tracked `upload_async`.
+- GPU images (`Image`), image views (`ImageView`), and samplers (`Sampler`):
+  RGBA8/BGRA8 unorm and sRGB, RGBA32Float, and Depth32Float formats; mip-level
+  metadata; device-local optimal-tiling images; base-mip `upload`/`readback`
+  through staged buffer transfers; sampled image views with format/usage
+  validation; nearest/linear filtering with repeat, mirrored-repeat,
+  clamp-to-edge, and clamp-to-border addressing. Anisotropic filtering is
+  explicitly reported as `Unsupported` until device feature enablement is
+  implemented.
+- Deferred GPU resource destruction: one-time transfer command buffers and
+  staging allocations are fence-tracked; destroying a resource with unfinished
+  work invalidates its handle immediately and parks native objects until
+  completion is verified. `Device.process_deferred()` reaps completed work
+  non-blocking, `Device.flush_deferred()` waits for completion, and device
+  teardown drains all pending and deferred work before destroying the device.
+- `Device.resource_stats()` reporting live handles, allocation count, live
+  bytes, deferred bytes, and cumulative allocated bytes, plus
+  `Device.deferred_resource_count()`.
+- Public submodules `nirqoba_graphics.buffer` and `nirqoba_graphics.texture`
+  (module version 2) exposing type aliases and descriptor helpers for the new
+  resource types.
+- Resource tests covering buffers, images/views/samplers, deferred
+  destruction, and the full error/lifetime contract on real Vulkan hardware.

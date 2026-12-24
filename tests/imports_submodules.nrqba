@@ -32,6 +32,22 @@ int function main() {
     print(desc.clear_depth_enabled);
     print(desc.clear_depth_value);
 
+    let gbuf.BufferDesc bdesc =
+        gbuf.buffer_desc(64 as uint64, gfx.BufferKind.Vertex, true);
+    print(bdesc.size);
+    print(bdesc.host_visible);
+
+    let gtex.SamplerDesc sdesc = gtex.default_sampler_desc();
+    print(sdesc.min_filter == gfx.Filter.Linear);
+    let gtex.ImageDesc idesc =
+        gtex.image_desc((4 as int32), (4 as int32), (1 as int32), gfx.ImageFormat.Rgba8Unorm);
+    print(idesc.width);
+    print(idesc.height);
+
+    let gfx.ResourceStats stats = gfx.empty_resource_stats();
+    let gbuf.ResourceStats bstats = stats;
+    print(bstats.live_buffers);
+
     print(vk.is_compiled_in());
     print(vk.backend_name());
     return 0;

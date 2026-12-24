@@ -1,0 +1,236 @@
+import nirqoba_graphics as gfx;
+
+// Resource error contracts: invalid devices, invalid descriptors, null and
+// out-of-range data, unmapped access, use after destroy, error reset on
+// success, and resource creation after device teardown.
+int function main() {
+    var int failures = 0;
+
+    // Invalid device: no resource can be created, accounting stays empty, and
+    // deferred processing reports an invalid state.
+    {
+        var gfx.Instance null_instance = gfx.Instance.create_with(gfx.BackendKind.Null);
+        var gfx.Adapter null_adapter = null_instance.request_adapter();
+        var gfx.Device null_device = null_adapter.request_device();
+        print(!null_device.is_valid());
+
+        let gfx.BufferDesc nd_desc =
+            gfx.buffer_desc(64 as uint64, gfx.BufferKind.Vertex, true);
+        var gfx.Buffer nb = null_device.create_buffer(nd_desc);
+        print(!nb.is_valid());
+        if (nb.is_valid()) { failures = failures + 1; }
+        print(gfx.error_kind_name(nb.last_error().kind) == "invalid-state");
+        print(gfx.graphics_failed(nb.map()));
+        print(gfx.error_kind_name(nb.last_error().kind) == "invalid-state");
+        nb.destroy();
+
+        let gfx.ImageDesc ni_desc =
+            gfx.image_desc((4 as int32), (4 as int32), (1 as int32), gfx.ImageFormat.Rgba8Unorm);
+        var gfx.Image ni = null_device.create_image(ni_desc);
+        print(!ni.is_valid());
+        if (ni.is_valid()) { failures = failures + 1; }
+        print(gfx.error_kind_name(ni.last_error().kind) == "invalid-state");
+        var gfx.ImageView niv = ni.create_view();
+        print(!niv.is_valid());
+        print(gfx.error_kind_name(niv.last_error().kind) == "invalid-state");
+        niv.destroy();
+        ni.destroy();
+
+        var gfx.Sampler ns = null_device.create_sampler(gfx.default_sampler_desc());
+        print(!ns.is_valid());
+        if (ns.is_valid()) { failures = failures + 1; }
+        print(gfx.error_kind_name(ns.last_error().kind) == "invalid-state");
+        ns.destroy();
+
+        print(null_device.deferred_resource_count() == (0 as int32));
+        print(gfx.graphics_failed(null_device.process_deferred()));
+        print(gfx.error_kind_name(null_device.process_deferred().kind) == "invalid-state");
+        print(gfx.error_kind_name(null_device.flush_deferred().kind) == "invalid-state");
+        let gfx.ResourceStats ns_stats = null_device.resource_stats();
+        print(ns_stats.live_buffers == (0 as int64));
+        print(ns_stats.live_images == (0 as int64));
+        print(ns_stats.live_image_views == (0 as int64));
+        print(ns_stats.live_samplers == (0 as int64));
+        print(ns_stats.allocation_count == (0 as int64));
+        print(ns_stats.allocated_bytes == (0 as uint64));
+        print(ns_stats.deferred_bytes == (0 as uint64));
+        print(ns_stats.total_allocated_bytes == (0 as uint64));
+        null_instance.destroy();
+    }
+
+    var gfx.Instance instance = gfx.Instance.create();
+    var gfx.Adapter adapter = instance.request_adapter();
+    var gfx.Device device = adapter.request_device();
+    if (!device.is_valid()) {
+        print("device-invalid");
+        return 1;
+    }
+
+    var ptr uint8 src = memory.allocate<uint8>(64);
+    var ptr uint8 dst = memory.allocate<uint8>(64);
+    var int i = 0;
+    while (i < 64) {
+        src[i as int] = (i + 1) as uint8;
+        dst[i as int] = 0 as uint8;
+        i = i + 1;
+    }
+
+    // Invalid buffer descriptors.
+    let gfx.BufferDesc zero_desc =
+        gfx.buffer_desc(0 as uint64, gfx.BufferKind.Vertex, true);
+    var gfx.Buffer zero_buf = device.create_buffer(zero_desc);
+    print(!zero_buf.is_valid());
+    if (zero_buf.is_valid()) { failures = failures + 1; }
+    print(gfx.error_kind_name(zero_buf.last_error().kind) == "invalid-argument");
+    zero_buf.destroy();
+    let gfx.ResourceStats after_zero = device.resource_stats();
+    print(after_zero.live_buffers == (0 as int64));
+    print(after_zero.allocation_count == (0 as int64));
+    print(after_zero.allocated_bytes == (0 as uint64));
+
+    let gfx.BufferDesc hv_desc =
+        gfx.buffer_desc(64 as uint64, gfx.BufferKind.Vertex, true);
+    var gfx.Buffer buf = device.create_buffer(hv_desc);
+    if (!buf.is_valid()) { failures = failures + 1; }
+
+    // Unmapped access is rejected, and mapping clears the stored error.
+    if (!gfx.graphics_failed(buf.write(0 as uint64, src, 8 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(buf.last_error().kind) == "invalid-state");
+    if (!gfx.graphics_failed(buf.read(0 as uint64, dst, 8 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(buf.last_error().kind) == "invalid-state");
+    if (gfx.graphics_failed(buf.map())) { failures = failures + 1; }
+    print(buf.is_mapped());
+    print(gfx.error_kind_name(buf.last_error().kind) == "none");
+
+    // Zero-size, null data, and out-of-range requests are invalid arguments.
+    if (!gfx.graphics_failed(buf.write(0 as uint64, src, 0 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(buf.last_error().kind) == "invalid-argument");
+    @Nullable var ptr uint8 null_data = nullptr;
+    if (!gfx.graphics_failed(buf.write(0 as uint64, null_data, 8 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(buf.last_error().kind) == "invalid-argument");
+    if (!gfx.graphics_failed(buf.write(60 as uint64, src, 8 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(buf.last_error().kind) == "invalid-argument");
+    if (!gfx.graphics_failed(buf.write(65 as uint64, src, 1 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(buf.last_error().kind) == "invalid-argument");
+    if (!gfx.graphics_failed(buf.read(60 as uint64, dst, 8 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(buf.last_error().kind) == "invalid-argument");
+    if (!gfx.graphics_failed(buf.read(0 as uint64, null_data, 8 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(buf.last_error().kind) == "invalid-argument");
+    if (gfx.graphics_failed(buf.write(60 as uint64, src, 4 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(buf.last_error().kind) == "none");
+
+    // A successful operation resets the stored error after a failure.
+    if (!gfx.graphics_failed(buf.write(64 as uint64, src, 1 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(buf.last_error().kind) == "invalid-argument");
+    if (gfx.graphics_failed(buf.write(0 as uint64, src, 64 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(buf.last_error().kind) == "none");
+    buf.unmap();
+    print(gfx.error_kind_name(buf.last_error().kind) == "none");
+    buf.unmap();
+
+    // Upload/download size validation.
+    if (!gfx.graphics_failed(buf.upload(src, 65 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(buf.last_error().kind) == "invalid-argument");
+    if (!gfx.graphics_failed(buf.upload(src, 0 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(buf.last_error().kind) == "invalid-argument");
+    if (!gfx.graphics_failed(buf.download(dst, 65 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(buf.last_error().kind) == "invalid-argument");
+    if (!gfx.graphics_failed(buf.upload_async(null_data, 64 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(buf.last_error().kind) == "invalid-argument");
+    if (gfx.graphics_failed(buf.upload(src, 64 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(buf.last_error().kind) == "none");
+
+    // Device-local request: on adapters whose selected memory type is host
+    // visible (integrated/UMA) mapping is allowed; otherwise it is unsupported.
+    let gfx.BufferDesc dl_desc =
+        gfx.buffer_desc(64 as uint64, gfx.BufferKind.Uniform, false);
+    var gfx.Buffer dl = device.create_buffer(dl_desc);
+    print(dl.is_valid());
+    if (!dl.is_valid()) { failures = failures + 1; }
+    if (dl.is_host_visible()) {
+        // Integrated/UMA adapters may back a device-local request with
+        // host-visible memory; mapping and writing are then allowed.
+        print(!gfx.graphics_failed(dl.map()));
+        print(!gfx.graphics_failed(dl.write(0 as uint64, src, 32 as uint64)));
+        print(dl.is_mapped());
+        dl.unmap();
+        print(!dl.is_mapped());
+    } else {
+        print(gfx.error_kind_name(dl.map().kind) == "unsupported");
+        print(gfx.error_kind_name(dl.write(0 as uint64, src, 32 as uint64).kind) == "unsupported");
+        print(gfx.error_kind_name(dl.read(0 as uint64, dst, 32 as uint64).kind) == "unsupported");
+    }
+
+    // Buffer use after destroy reports an invalid state for every operation.
+    buf.destroy();
+    print(!buf.is_valid());
+    print(gfx.error_kind_name(buf.map().kind) == "invalid-state");
+    if (!gfx.graphics_failed(buf.write(0 as uint64, src, 8 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(buf.last_error().kind) == "invalid-state");
+    if (!gfx.graphics_failed(buf.read(0 as uint64, dst, 8 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(buf.last_error().kind) == "invalid-state");
+    if (!gfx.graphics_failed(buf.upload(src, 64 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(buf.last_error().kind) == "invalid-state");
+    if (!gfx.graphics_failed(buf.download(dst, 64 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(buf.last_error().kind) == "invalid-state");
+    if (!gfx.graphics_failed(buf.upload_async(src, 64 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(buf.last_error().kind) == "invalid-state");
+    buf.destroy();
+
+    // Image sizing errors and use after destroy.
+    let gfx.ImageDesc small_desc =
+        gfx.image_desc((2 as int32), (2 as int32), (1 as int32), gfx.ImageFormat.Rgba8Unorm);
+    var gfx.Image img = device.create_image(small_desc);
+    if (!img.is_valid()) { failures = failures + 1; }
+    if (!gfx.graphics_failed(img.upload(src, 15 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(img.last_error().kind) == "invalid-argument");
+    if (!gfx.graphics_failed(img.readback(dst, 17 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(img.last_error().kind) == "invalid-argument");
+    if (!gfx.graphics_failed(img.upload(null_data, 16 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(img.last_error().kind) == "invalid-argument");
+    if (gfx.graphics_failed(img.upload(src, 16 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(img.last_error().kind) == "none");
+    img.destroy();
+    print(!img.is_valid());
+    if (!gfx.graphics_failed(img.upload(src, 16 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(img.last_error().kind) == "invalid-state");
+    if (!gfx.graphics_failed(img.readback(dst, 16 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(img.last_error().kind) == "invalid-state");
+
+    // Device teardown invalidates resource creation and deferred processing.
+    dl.destroy();
+    let gfx.ResourceStats before_teardown = device.resource_stats();
+    print(before_teardown.live_buffers == (0 as int64));
+    print(before_teardown.live_images == (0 as int64));
+    device.destroy();
+    print(!device.is_valid());
+    var gfx.Buffer post_buf = device.create_buffer(hv_desc);
+    print(!post_buf.is_valid());
+    if (post_buf.is_valid()) { failures = failures + 1; }
+    print(gfx.error_kind_name(post_buf.last_error().kind) == "invalid-state");
+    post_buf.destroy();
+    var gfx.Image post_img = device.create_image(small_desc);
+    print(!post_img.is_valid());
+    print(gfx.error_kind_name(post_img.last_error().kind) == "invalid-state");
+    post_img.destroy();
+    var gfx.Sampler post_sampler = device.create_sampler(gfx.default_sampler_desc());
+    print(!post_sampler.is_valid());
+    print(gfx.error_kind_name(post_sampler.last_error().kind) == "invalid-state");
+    post_sampler.destroy();
+    print(gfx.error_kind_name(device.process_deferred().kind) == "invalid-state");
+    print(gfx.error_kind_name(device.flush_deferred().kind) == "invalid-state");
+    let gfx.ResourceStats after_teardown = device.resource_stats();
+    print(after_teardown.live_buffers == (0 as int64));
+    print(after_teardown.live_images == (0 as int64));
+    print(after_teardown.live_samplers == (0 as int64));
+    print(after_teardown.allocated_bytes == (0 as uint64));
+    print(after_teardown.deferred_bytes == (0 as uint64));
+
+    memory.deallocate(src);
+    memory.deallocate(dst);
+    adapter.destroy();
+    instance.destroy();
+
+    print(failures == 0);
+    return failures;
+}
