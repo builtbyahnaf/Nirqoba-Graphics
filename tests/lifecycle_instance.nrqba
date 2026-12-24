@@ -1,0 +1,75 @@
+﻿import nirqoba_graphics as gfx;
+
+// Instance enumeration, adapter discovery, explicit selection, and error paths.
+int function main() {
+    var int failures = 0;
+
+    {
+        var gfx.Instance instance = gfx.Instance.create();
+        if (!instance.is_valid()) { failures = failures + 1; }
+        print(instance.is_valid());
+        print(instance.backend_kind() == gfx.BackendKind.Vulkan);
+        print(gfx.graphics_failed(instance.last_error()));
+        print(gfx.error_kind_name(instance.last_error().kind));
+
+        let int32 count = instance.adapter_count();
+        if (count <= (0 as int32)) { failures = failures + 1; }
+        print(count > (0 as int32));
+
+        if (count > (0 as int32)) {
+            let gfx.AdapterInfo info0 = instance.adapter_info(0 as int32);
+            print(info0.name.length > 0);
+            print(info0.vendor_id != (0 as uint32));
+            print(info0.has_graphics);
+            print(info0.memory_heap_count > (0 as uint32));
+            print(info0.memory_size > (0 as uint64));
+
+            var gfx.Adapter adapter = instance.request_adapter();
+            if (!adapter.is_valid()) { failures = failures + 1; }
+            print(adapter.is_valid());
+            print(adapter.index() >= (0 as int32));
+            print(adapter.index() < count);
+            print(gfx.graphics_failed(adapter.last_error()));
+            let gfx.AdapterInfo chosen = adapter.info();
+            print(chosen.name.length > 0);
+            print(chosen.has_graphics);
+            adapter.destroy();
+            adapter.destroy();
+            print(adapter.is_valid());
+
+            var gfx.Adapter explicit_adapter = instance.select_adapter(0 as int32);
+            print(explicit_adapter.is_valid());
+            print(explicit_adapter.index() == (0 as int32));
+            explicit_adapter.destroy();
+        }
+
+        var gfx.Adapter out_of_range = instance.select_adapter(count);
+        if (out_of_range.is_valid()) { failures = failures + 1; }
+        print(out_of_range.is_valid());
+        print(gfx.error_kind_name(out_of_range.last_error().kind));
+        out_of_range.destroy();
+
+        instance.destroy();
+        print(instance.is_valid());
+        print(gfx.error_kind_name(instance.last_error().kind));
+        instance.destroy();
+    }
+
+    {
+        var gfx.Instance null_instance = gfx.Instance.create_with(gfx.BackendKind.Null);
+        print(null_instance.is_valid());
+        print(null_instance.backend_kind() == gfx.BackendKind.Null);
+        print(null_instance.adapter_count() == (0 as int32));
+        var gfx.Adapter no_adapter = null_instance.request_adapter();
+        if (no_adapter.is_valid()) { failures = failures + 1; }
+        print(no_adapter.is_valid());
+        print(gfx.error_kind_name(no_adapter.last_error().kind));
+        var gfx.Surface unsupported_surface = null_instance.create_surface(nullptr);
+        if (unsupported_surface.is_valid()) { failures = failures + 1; }
+        print(gfx.error_kind_name(unsupported_surface.last_error().kind));
+        null_instance.destroy();
+    }
+
+    print(failures == 0);
+    return failures;
+}

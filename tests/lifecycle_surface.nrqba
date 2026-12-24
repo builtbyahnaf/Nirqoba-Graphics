@@ -1,0 +1,49 @@
+import win32;
+import nirqoba_graphics as gfx;
+
+// Surface creation from a hidden Win32 window, invalid-handle rejection, and
+// idempotent destruction.
+int function main() {
+    var int failures = 0;
+
+    var win32.NativeWindow window = win32.NativeWindow.create(
+        "NirqobaGraphicsSurfaceTest",
+        "Nirqoba Graphics Surface Test",
+        64 as int32,
+        64 as int32,
+        false
+    );
+    if (!window.is_valid()) {
+        print("window-invalid");
+        return 1;
+    }
+
+    {
+        var gfx.Instance instance = gfx.Instance.create();
+        if (!instance.is_valid()) {
+            print("instance-invalid");
+            return 1;
+        }
+        var gfx.Surface surface = instance.create_surface(window.handle());
+        if (!surface.is_valid()) { failures = failures + 1; }
+        print(surface.is_valid());
+        print(gfx.graphics_failed(surface.last_error()));
+
+        var gfx.Surface bad = instance.create_surface(nullptr);
+        if (bad.is_valid()) { failures = failures + 1; }
+        print(bad.is_valid());
+        print(gfx.error_kind_name(bad.last_error().kind));
+        bad.destroy();
+
+        surface.destroy();
+        print(surface.is_valid());
+        surface.destroy();
+        print(surface.is_valid());
+        instance.destroy();
+    }
+
+    window.destroy();
+    print(!window.is_valid());
+    print(failures == 0);
+    return failures;
+}

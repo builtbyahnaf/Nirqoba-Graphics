@@ -1,0 +1,81 @@
+﻿import nirqoba_graphics as gfx;
+
+// Device creation, capabilities, queue families, wait-idle, and explicit
+// reverse-order teardown.
+int function main() {
+    var int failures = 0;
+
+    var gfx.Instance instance = gfx.Instance.create();
+    if (!instance.is_valid()) {
+        print("instance-invalid");
+        return 1;
+    }
+    var gfx.Adapter adapter = instance.request_adapter();
+    if (!adapter.is_valid()) {
+        print("adapter-invalid");
+        return 1;
+    }
+
+    var gfx.Device device = adapter.request_device();
+    if (!device.is_valid()) { failures = failures + 1; }
+    print(device.is_valid());
+    print(gfx.graphics_failed(device.last_error()));
+
+    let gfx.DeviceInfo info = device.info();
+    let gfx.DeviceCapabilities caps = device.capabilities();
+    print(info.adapter_name.length > 0);
+    print(info.vendor_id != (0 as uint32));
+    print(info.device_type == (1 as int32) || info.device_type == (2 as int32));
+    print(info.api_major >= (1 as int32));
+    print(caps.max_push_constant_size >= (128 as int32));
+    print(caps.max_image_dimension_2d >= (4096 as int32));
+    print(caps.max_color_attachments >= (4 as int32));
+    print(caps.supports_compute);
+    print(caps.supports_depth);
+    print(caps.supports_sampled_images);
+    print(caps.supports_swapchain);
+    print(caps.supports_timeline_semaphores);
+    print(info.capabilities.max_push_constant_size == caps.max_push_constant_size);
+    print(info.capabilities.api_major == info.api_major);
+
+    var gfx.Queue graphics_queue = device.graphics_queue();
+    var gfx.Queue compute_queue = device.compute_queue();
+    var gfx.Queue transfer_queue = device.transfer_queue();
+    print(graphics_queue.is_valid());
+    print(compute_queue.is_valid());
+    print(transfer_queue.is_valid());
+    print(graphics_queue.kind() == gfx.QueueKind.Graphics);
+    print(compute_queue.kind() == gfx.QueueKind.Compute);
+    print(transfer_queue.kind() == gfx.QueueKind.Transfer);
+    print(graphics_queue.family_index() >= (0 as int32));
+    print(compute_queue.family_index() >= (0 as int32));
+    print(transfer_queue.family_index() >= (0 as int32));
+
+    let gfx.GraphicsError idle = device.wait_idle();
+    if (gfx.graphics_failed(idle)) { failures = failures + 1; }
+    print(gfx.graphics_failed(idle));
+
+    graphics_queue.destroy();
+    compute_queue.destroy();
+    transfer_queue.destroy();
+    graphics_queue.destroy();
+    print(graphics_queue.is_valid());
+    print(compute_queue.is_valid());
+    print(transfer_queue.is_valid());
+
+    device.destroy();
+    device.destroy();
+    print(device.is_valid());
+    print(gfx.error_kind_name(device.wait_idle().kind));
+
+    adapter.destroy();
+    adapter.destroy();
+    print(adapter.is_valid());
+
+    instance.destroy();
+    instance.destroy();
+    print(instance.is_valid());
+
+    print(failures == 0);
+    return failures;
+}

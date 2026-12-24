@@ -1,0 +1,65 @@
+﻿import nirqoba_graphics as gfx;
+
+// Repeated initialization/teardown, automatic scope cleanup, error paths on
+// invalid parents, and rollback after failed requests.
+bool function scope_cycle() {
+    var gfx.Instance instance = gfx.Instance.create();
+    if (!instance.is_valid()) { return false; }
+    var gfx.Adapter adapter = instance.request_adapter();
+    if (!adapter.is_valid()) { return false; }
+    var gfx.Device device = adapter.request_device();
+    if (!device.is_valid()) { return false; }
+    var gfx.Queue queue = device.graphics_queue();
+    if (!queue.is_valid()) { return false; }
+    return true;
+}
+
+int function main() {
+    var int failures = 0;
+
+    var int round = 0;
+    while (round < 8) {
+        if (!scope_cycle()) { failures = failures + 1; }
+        round = round + 1;
+    }
+    print(failures == 0);
+
+    // Invalid parent handles never call into the backend.
+    {
+        var gfx.Instance null_instance = gfx.Instance.create_with(gfx.BackendKind.Null);
+        var gfx.Adapter adapter = null_instance.request_adapter();
+        print(!adapter.is_valid());
+        print(gfx.error_kind_name(adapter.last_error().kind));
+        var gfx.Device device = adapter.request_device();
+        print(!device.is_valid());
+        print(gfx.error_kind_name(device.last_error().kind));
+        print(gfx.graphics_failed(device.wait_idle()));
+        var gfx.Queue queue = device.graphics_queue();
+        print(!queue.is_valid());
+        print(queue.family_index() < (0 as int32));
+        print(gfx.graphics_failed(device.last_error()));
+        let gfx.DeviceInfo info = device.info();
+        print(info.adapter_name.length == 0);
+        let gfx.DeviceCapabilities caps = device.capabilities();
+        print(caps.max_image_dimension_2d == (0 as int32));
+        null_instance.destroy();
+    }
+
+    // Priority values outside [0, 1] are clamped; a second device can be
+    // created after the first is torn down.
+    {
+        var gfx.Instance instance = gfx.Instance.create();
+        var gfx.Adapter adapter = instance.request_adapter();
+        var gfx.Device first = adapter.request_device_with_priority(4.0 as float);
+        print(first.is_valid());
+        first.destroy();
+        var gfx.Device second = adapter.request_device_with_priority(-1.0 as float);
+        print(second.is_valid());
+        second.destroy();
+        adapter.destroy();
+        instance.destroy();
+    }
+
+    print(failures == 0);
+    return failures;
+}
