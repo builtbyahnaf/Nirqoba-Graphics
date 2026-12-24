@@ -1,0 +1,284 @@
+﻿module vk_ext;
+
+import vulkan as vk;
+import vulkan_types as vt;
+
+// Private Vulkan ABI extension layer for Nirqoba Graphics.
+//
+// This file defines only the pieces the shared committed `vulkan` package does
+// not expose: physical-device property and memory-property layouts, device
+// extension enumeration, feature queries, and their dynamically loaded entry
+// points. Handles remain opaque `ptr void` FFI values. Nothing here is public
+// API of nirqoba_graphics.
+
+// Result and limit constants that the shared Vulkan baseline does not define.
+public const int32 GFX_VK_ERROR_OUT_OF_HOST_MEMORY = -1;
+public const int32 GFX_VK_ERROR_OUT_OF_DEVICE_MEMORY = -2;
+public const int32 GFX_VK_ERROR_INITIALIZATION_FAILED = -3;
+public const int32 GFX_VK_ERROR_DEVICE_LOST = -4;
+public const int32 GFX_VK_ERROR_LAYER_NOT_PRESENT = -6;
+public const int32 GFX_VK_ERROR_EXTENSION_NOT_PRESENT = -7;
+public const int32 GFX_VK_ERROR_FEATURE_NOT_PRESENT = -8;
+public const int32 GFX_VK_ERROR_INCOMPATIBLE_DRIVER = -9;
+public const int32 GFX_VK_ERROR_TOO_MANY_OBJECTS = -10;
+public const int32 GFX_VK_ERROR_SURFACE_LOST_KHR = -1000000000;
+public const int32 GFX_VK_ERROR_NATIVE_WINDOW_IN_USE_KHR = -1000000001;
+public const int32 GFX_VK_TIMEOUT = 2;
+
+public const uint32 GFX_VK_QUEUE_GRAPHICS_BIT = 0x00000001;
+public const uint32 GFX_VK_QUEUE_COMPUTE_BIT = 0x00000002;
+public const uint32 GFX_VK_QUEUE_TRANSFER_BIT = 0x00000004;
+
+public const int32 GFX_VK_PHYSICAL_DEVICE_TYPE_OTHER = 0;
+public const int32 GFX_VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU = 1;
+public const int32 GFX_VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU = 2;
+public const int32 GFX_VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU = 3;
+public const int32 GFX_VK_PHYSICAL_DEVICE_TYPE_CPU = 4;
+
+public const int32 GFX_VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 = 1000059000;
+public const int32 GFX_VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES = 1000207000;
+
+public const string GFX_VK_EXT_SURFACE = "VK_KHR_surface";
+public const string GFX_VK_EXT_WIN32_SURFACE = "VK_KHR_win32_surface";
+public const string GFX_VK_EXT_SWAPCHAIN = "VK_KHR_swapchain";
+
+// `VK_MAKE_API_VERSION(0, major, minor, 0)`.
+public uint32 function make_api_version(uint32 major, uint32 minor) {
+    return (major << (22 as uint32)) | (minor << (12 as uint32));
+}
+
+public uint32 function api_version_major(uint32 version) {
+    return (version >> (22 as uint32)) & (0x7F as uint32);
+}
+
+public uint32 function api_version_minor(uint32 version) {
+    return (version >> (12 as uint32)) & (0x3FF as uint32);
+}
+
+// 260-byte `VkExtensionProperties`.
+@repr(C)
+public struct GfxVkExtensionProperties {
+    public byte[256] extensionName;
+    public uint32 specVersion;
+}
+
+@repr(C)
+public struct GfxVkMemoryType {
+    public uint32 propertyFlags;
+    public uint32 heapIndex;
+}
+
+@repr(C)
+public struct GfxVkMemoryHeap {
+    public uint64 size;
+    public uint32 flags;
+}
+
+// 520-byte `VkPhysicalDeviceMemoryProperties` on x64.
+@repr(C)
+public struct GfxVkPhysicalDeviceMemoryProperties {
+    public uint32 memoryTypeCount;
+    public GfxVkMemoryType[32] memoryTypes;
+    public uint32 memoryHeapCount;
+    public GfxVkMemoryHeap[16] memoryHeaps;
+}
+
+// Prefix of `VkPhysicalDeviceLimits` through `maxColorAttachments`
+// (396 bytes). The trailing limit fields are not needed by the current
+// capability snapshot.
+@repr(C)
+public struct GfxVkPhysicalDeviceLimitsPrefix {
+    public uint32 maxImageDimension1D;
+    public uint32 maxImageDimension2D;
+    public uint32 maxImageDimension3D;
+    public uint32 maxImageDimensionCube;
+    public uint32 maxImageArrayLayers;
+    public uint32 maxTexelBufferElements;
+    public uint32 maxUniformBufferRange;
+    public uint32 maxStorageBufferRange;
+    public uint32 maxPushConstantsSize;
+    public uint32 maxMemoryAllocationCount;
+    public uint32 maxSamplerAllocationCount;
+    public uint64 bufferImageGranularity;
+    public uint64 sparseAddressSpaceSize;
+    public uint32 maxBoundDescriptorSets;
+    public uint32 maxPerStageDescriptorSamplers;
+    public uint32 maxPerStageDescriptorUniformBuffers;
+    public uint32 maxPerStageDescriptorStorageBuffers;
+    public uint32 maxPerStageDescriptorSampledImages;
+    public uint32 maxPerStageDescriptorStorageImages;
+    public uint32 maxPerStageDescriptorInputAttachments;
+    public uint32 maxPerStageResources;
+    public uint32 maxDescriptorSetSamplers;
+    public uint32 maxDescriptorSetUniformBuffers;
+    public uint32 maxDescriptorSetUniformBuffersDynamic;
+    public uint32 maxDescriptorSetStorageBuffers;
+    public uint32 maxDescriptorSetStorageBuffersDynamic;
+    public uint32 maxDescriptorSetSampledImages;
+    public uint32 maxDescriptorSetStorageImages;
+    public uint32 maxDescriptorSetInputAttachments;
+    public uint32 maxVertexInputAttributes;
+    public uint32 maxVertexInputBindings;
+    public uint32 maxVertexInputAttributeOffset;
+    public uint32 maxVertexInputBindingStride;
+    public uint32 maxVertexOutputComponents;
+    public uint32 maxTessellationGenerationLevel;
+    public uint32 maxTessellationPatchSize;
+    public uint32 maxTessellationControlPerVertexInputComponents;
+    public uint32 maxTessellationControlPerVertexOutputComponents;
+    public uint32 maxTessellationControlPerPatchOutputComponents;
+    public uint32 maxTessellationControlTotalOutputComponents;
+    public uint32 maxTessellationEvaluationInputComponents;
+    public uint32 maxTessellationEvaluationOutputComponents;
+    public uint32 maxGeometryShaderInvocations;
+    public uint32 maxGeometryInputComponents;
+    public uint32 maxGeometryOutputComponents;
+    public uint32 maxGeometryOutputVertices;
+    public uint32 maxGeometryTotalOutputComponents;
+    public uint32 maxFragmentInputComponents;
+    public uint32 maxFragmentOutputAttachments;
+    public uint32 maxFragmentDualSrcAttachments;
+    public uint32 maxFragmentCombinedOutputResources;
+    public uint32 maxComputeSharedMemorySize;
+    public uint32[3] maxComputeWorkGroupCount;
+    public uint32 maxComputeWorkGroupInvocations;
+    public uint32[3] maxComputeWorkGroupSize;
+    public uint32 subPixelPrecisionBits;
+    public uint32 subTexelPrecisionBits;
+    public uint32 mipmapPrecisionBits;
+    public uint32 maxDrawIndexedIndexValue;
+    public uint32 maxDrawIndirectCount;
+    public float maxSamplerLodBias;
+    public float maxSamplerAnisotropy;
+    public uint32 maxViewports;
+    public uint32[2] maxViewportDimensions;
+    public float[2] viewportBoundsRange;
+    public uint32 viewportSubPixelBits;
+    public uint64 minMemoryMapAlignment;
+    public uint64 minTexelBufferOffsetAlignment;
+    public uint64 minUniformBufferOffsetAlignment;
+    public uint64 minStorageBufferOffsetAlignment;
+    public int32 minTexelOffset;
+    public uint32 maxTexelOffset;
+    public int32 minTexelGatherOffset;
+    public uint32 maxTexelGatherOffset;
+    public float minInterpolationOffset;
+    public float maxInterpolationOffset;
+    public uint32 subPixelInterpolationOffsetBits;
+    public uint32 maxFramebufferWidth;
+    public uint32 maxFramebufferHeight;
+    public uint32 maxFramebufferLayers;
+    public uint32 framebufferColorSampleCounts;
+    public uint32 framebufferDepthSampleCounts;
+    public uint32 framebufferStencilSampleCounts;
+    public uint32 framebufferNoAttachmentsSampleCounts;
+    public uint32 maxColorAttachments;
+}
+
+// Prefix of `VkPhysicalDeviceProperties` through the limits prefix (692 bytes).
+@repr(C)
+public struct GfxVkPhysicalDevicePropertiesPrefix {
+    public uint32 apiVersion;
+    public uint32 driverVersion;
+    public uint32 vendorID;
+    public uint32 deviceID;
+    public int32 deviceType;
+    public byte[256] deviceName;
+    public byte[16] pipelineCacheUUID;
+    public GfxVkPhysicalDeviceLimitsPrefix limits;
+}
+
+// 228-byte prefix of `VkPhysicalDeviceFeatures2`; `features` is an array of 55
+// `VkBool32` values.
+@repr(C)
+public struct GfxVkPhysicalDeviceFeatures2 {
+    public int32 sType;
+    public ptr void pNext;
+    public uint32[55] features;
+}
+
+// 24-byte `VkPhysicalDeviceTimelineSemaphoreFeatures`.
+@repr(C)
+public struct GfxVkPhysicalDeviceTimelineSemaphoreFeatures {
+    public int32 sType;
+    public ptr void pNext;
+    public uint32 timelineSemaphore;
+}
+
+public type GfxPfnEnumerateInstanceExtensionProperties = ptr fn(
+    ptr byte,
+    ptr uint32,
+    ptr GfxVkExtensionProperties
+) -> int32;
+
+public type GfxPfnGetPhysicalDeviceProperties = ptr fn(
+    vt.VkPhysicalDevice,
+    ptr GfxVkPhysicalDevicePropertiesPrefix
+) -> void;
+
+public type GfxPfnGetPhysicalDeviceMemoryProperties = ptr fn(
+    vt.VkPhysicalDevice,
+    ptr GfxVkPhysicalDeviceMemoryProperties
+) -> void;
+
+public type GfxPfnEnumerateDeviceExtensionProperties = ptr fn(
+    vt.VkPhysicalDevice,
+    ptr byte,
+    ptr uint32,
+    ptr GfxVkExtensionProperties
+) -> int32;
+
+public type GfxPfnGetPhysicalDeviceFeatures2 = ptr fn(
+    vt.VkPhysicalDevice,
+    ptr GfxVkPhysicalDeviceFeatures2
+) -> void;
+
+// Additional instance-level entry points loaded through `vkGetInstanceProcAddr`.
+// The shared `vulkan.VulkanInstance` already owns instance, queue-family,
+// device, and surface entry points.
+public class GfxVkInstanceExt {
+    public GfxPfnGetPhysicalDeviceProperties pfn_get_physical_device_properties;
+    public GfxPfnGetPhysicalDeviceMemoryProperties pfn_get_physical_device_memory_properties;
+    public GfxPfnEnumerateDeviceExtensionProperties pfn_enumerate_device_extension_properties;
+    public GfxPfnGetPhysicalDeviceFeatures2 pfn_get_physical_device_features2;
+
+    public static function load(vt.VkInstance instance) -> GfxVkInstanceExt {
+        return GfxVkInstanceExt {
+            pfn_get_physical_device_properties:
+                vk.vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceProperties")
+                    as GfxPfnGetPhysicalDeviceProperties,
+            pfn_get_physical_device_memory_properties:
+                vk.vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceMemoryProperties")
+                    as GfxPfnGetPhysicalDeviceMemoryProperties,
+            pfn_enumerate_device_extension_properties:
+                vk.vkGetInstanceProcAddr(instance, "vkEnumerateDeviceExtensionProperties")
+                    as GfxPfnEnumerateDeviceExtensionProperties,
+            pfn_get_physical_device_features2:
+                vk.vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2")
+                    as GfxPfnGetPhysicalDeviceFeatures2
+        };
+    }
+}
+
+public GfxPfnEnumerateInstanceExtensionProperties function load_enumerate_instance_extensions() {
+    let ptr void raw = vk.vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceExtensionProperties");
+    return raw as GfxPfnEnumerateInstanceExtensionProperties;
+}
+
+// True when a NUL-terminated extension name matches `expected`.
+public bool function extension_name_equals(
+    borrow ptr GfxVkExtensionProperties properties,
+    string expected
+) {
+    var int i = 0;
+    while (i < expected.length && i < 256) {
+        if (((*properties).extensionName[i] as int) != (expected[i] as int)) {
+            return false;
+        }
+        i = i + 1;
+    }
+    if (i >= 256) {
+        return false;
+    }
+    return ((*properties).extensionName[i] as int) == 0;
+}

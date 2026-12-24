@@ -1,5 +1,11 @@
 module internal;
 
+import "internal/vk_ext" as vk_ext;
+import vulkan as vk;
+import vulkan_types as vt;
+import win32_vulkan as wvk;
+import text_codec;
+
 // nirqoba_graphics.internal - implementation layer.
 //
 // Nothing in this module is part of the supported public API. It is public only
@@ -8,7 +14,337 @@ module internal;
 //
 // The implementation layer owns all native backend objects. No static or
 // module-level initialization creates a driver, adapter, device, or resource.
+// Every creation function allocates no global state, rolls back partial native
+// objects on failure, and records a structured error in its handle state.
+
+// Internal error kinds use the same ordinals as the public gfx.ErrorKind enum.
+public const int32 GFX_ERR_NONE = 0;
+public const int32 GFX_ERR_BACKEND_UNAVAILABLE = 1;
+public const int32 GFX_ERR_EXTENSION_UNAVAILABLE = 2;
+public const int32 GFX_ERR_ADAPTER_UNAVAILABLE = 3;
+public const int32 GFX_ERR_DEVICE_CREATION_FAILED = 4;
+public const int32 GFX_ERR_OUT_OF_MEMORY = 5;
+public const int32 GFX_ERR_INVALID_ARGUMENT = 6;
+public const int32 GFX_ERR_INVALID_STATE = 7;
+public const int32 GFX_ERR_UNSUPPORTED = 8;
+public const int32 GFX_ERR_TIMEOUT = 9;
+public const int32 GFX_ERR_DEVICE_LOST = 10;
+public const int32 GFX_ERR_SURFACE_CREATION_FAILED = 13;
+public const int32 GFX_ERR_UNKNOWN = 16;
+
+public const int32 GFX_BACKEND_AUTO = 0;
+public const int32 GFX_BACKEND_VULKAN = 1;
+public const int32 GFX_BACKEND_NULL = 2;
+
+public const int32 GFX_QUEUE_GRAPHICS = 0;
+public const int32 GFX_QUEUE_COMPUTE = 1;
+public const int32 GFX_QUEUE_TRANSFER = 2;
+
+public const int32 GFX_MAX_ADAPTERS = 16;
 
 public int32 function internal_module_version() {
-    return 1 as int32;
+    return 2 as int32;
 }
+
+// A snapshot of one enumerated physical device.
+public struct GfxAdapterRecord {
+    public vt.VkPhysicalDevice physical_device;
+    public uint32 vendor_id;
+    public uint32 device_id;
+    public int32 device_type;
+    public uint32 api_version;
+    public uint32 driver_version;
+    public byte[256] name;
+    public int32 name_length;
+    public uint32 memory_heap_count;
+    public uint64 memory_size;
+    public int32 max_push_constant_size;
+    public int32 max_image_dimension_2d;
+    public int32 max_color_attachments;
+    public bool has_graphics;
+    public bool has_compute;
+    public bool has_transfer;
+}
+
+// Instance-owned native state copied into child handles. Child handles are
+// non-owning snapshots: they must be destroyed before the Instance that created
+// them, which is the reverse of their lexical creation order for automatic
+// scope cleanup.
+public struct GfxInstanceOwner {
+    public vt.VkInstance instance;
+    public vk.VulkanInstance dispatch;
+    public vk_ext.GfxVkInstanceExt ext;
+    public uint32 instance_api_version;
+    public bool has_surface_extension;
+    public bool has_win32_surface_extension;
+    public bool null_backend;
+}
+
+public struct GfxInstanceState {
+    public GfxInstanceOwner owner;
+    public GfxAdapterRecord[16] adapters;
+    public int32 adapter_count;
+    public int32 backend_kind;
+    public bool alive;
+    public bool destroyed;
+    public int32 error_kind;
+    public int32 error_code;
+}
+
+public struct GfxAdapterState {
+    public GfxInstanceOwner owner;
+    public GfxAdapterRecord record;
+    public int32 index;
+    public bool alive;
+    public bool destroyed;
+    public int32 error_kind;
+    public int32 error_code;
+}
+
+public struct GfxDeviceState {
+    public GfxInstanceOwner owner;
+    public GfxAdapterRecord record;
+    public int32 adapter_index;
+    public vt.VkDevice device;
+    public vk.VulkanDevice dispatch;
+    public vt.VkQueue graphics_queue;
+    public vt.VkQueue compute_queue;
+    public vt.VkQueue transfer_queue;
+    public int32 graphics_family;
+    public int32 compute_family;
+    public int32 transfer_family;
+    public int32 api_major;
+    public int32 api_minor;
+    public int32 max_push_constant_size;
+    public int32 max_image_dimension_2d;
+    public int32 max_color_attachments;
+    public bool supports_compute;
+    public bool supports_sampled_images;
+    public bool supports_depth;
+    public bool supports_swapchain;
+    public bool supports_timeline_semaphores;
+    public bool alive;
+    public bool destroyed;
+    public int32 error_kind;
+    public int32 error_code;
+}
+
+public struct GfxSurfaceState {
+    public GfxInstanceOwner owner;
+    public vt.VkSurfaceKHR surface;
+    public bool alive;
+    public bool destroyed;
+    public int32 error_kind;
+    public int32 error_code;
+}
+
+public struct GfxQueueState {
+    public vt.VkDevice device;
+    public vk.VulkanDevice dispatch;
+    public int32 family_index;
+    public int32 kind;
+    public bool alive;
+    public bool destroyed;
+}
+
+public struct GfxAdapterInfoOut {
+    public string_owned name;
+    public uint32 vendor_id;
+    public uint32 device_id;
+    public int32 device_type;
+    public uint32 api_version;
+    public uint32 driver_version;
+    public uint32 memory_heap_count;
+    public uint64 memory_size;
+    public bool has_graphics;
+    public bool has_compute;
+    public bool has_transfer;
+}
+
+public struct GfxDeviceInfoOut {
+    public string_owned adapter_name;
+    public uint32 vendor_id;
+    public uint32 device_id;
+    public int32 device_type;
+    public int32 api_major;
+    public int32 api_minor;
+    public uint32 driver_version;
+    public int32 max_push_constant_size;
+    public int32 max_image_dimension_2d;
+    public int32 max_color_attachments;
+    public bool supports_compute;
+    public bool supports_sampled_images;
+    public bool supports_depth;
+    public bool supports_swapchain;
+    public bool supports_timeline_semaphores;
+}
+
+// ---------------------------------------------------------------------------
+// Small internal helpers
+// ---------------------------------------------------------------------------
+
+vk.VulkanInstance function empty_instance_dispatch() {
+    return vk.VulkanInstance {
+        handle: nullptr,
+        pfn_destroy_instance: nullptr,
+        pfn_enumerate_physical_devices: nullptr,
+        pfn_get_queue_family_props: nullptr,
+        pfn_create_device: nullptr,
+        pfn_destroy_surface: nullptr,
+        pfn_get_surface_support: nullptr,
+        pfn_get_surface_caps: nullptr,
+        pfn_get_surface_formats: nullptr,
+        pfn_get_surface_present_modes: nullptr
+    };
+}
+
+vk_ext.GfxVkInstanceExt function empty_instance_ext() {
+    return vk_ext.GfxVkInstanceExt {
+        pfn_get_physical_device_properties: nullptr,
+        pfn_get_physical_device_memory_properties: nullptr,
+        pfn_enumerate_device_extension_properties: nullptr,
+        pfn_get_physical_device_features2: nullptr
+    };
+}
+
+string_owned function record_name(borrow ptr GfxAdapterRecord record) {
+    var sb = string_builder.new();
+    var int i = 0;
+    while (i < ((*record).name_length as int) && i < 256) {
+        text_codec.append_byte(sb, (*record).name[i] as int);
+        i = i + 1;
+    }
+    return string_builder.build(sb);
+}
+
+void function zero_region(borrow mut ptr uint8 raw, int size) {
+    var int i = 0;
+    while (i < size) {
+        raw[i] = 0 as uint8;
+        i = i + 1;
+    }
+}
+
+void function fill_adapter_record(
+    borrow mut ptr GfxInstanceState state,
+    int index,
+    vt.VkPhysicalDevice physical,
+    borrow ptr vk_ext.GfxVkInstanceExt ext,
+    borrow ptr vk.VulkanInstance dispatch
+) {
+    (*state).adapters[index].physical_device = physical;
+    (*state).adapters[index].vendor_id = 0 as uint32;
+    (*state).adapters[index].device_id = 0 as uint32;
+    (*state).adapters[index].device_type = 0 as int32;
+    (*state).adapters[index].api_version = 0 as uint32;
+    (*state).adapters[index].driver_version = 0 as uint32;
+    (*state).adapters[index].name_length = 0 as int32;
+    (*state).adapters[index].memory_heap_count = 0 as uint32;
+    (*state).adapters[index].memory_size = 0 as uint64;
+    (*state).adapters[index].max_push_constant_size = 0 as int32;
+    (*state).adapters[index].max_image_dimension_2d = 0 as int32;
+    (*state).adapters[index].max_color_attachments = 0 as int32;
+    (*state).adapters[index].has_graphics = false;
+    (*state).adapters[index].has_compute = false;
+    (*state).adapters[index].has_transfer = false;
+
+    let vk_ext.GfxPfnGetPhysicalDeviceProperties fn_props =
+        (*ext).pfn_get_physical_device_properties;
+    // Vulkan writes the complete 824-byte `VkPhysicalDeviceProperties`; reserve
+    // 1024 bytes so the tail (remaining limits and sparse properties) stays in
+    // bounds even though only the prefix is read.
+    var ptr uint8 props_raw = memory.allocate<uint8>(1024);
+    if (props_raw != nullptr) {
+        zero_region(props_raw, 1024);
+        fn_props(physical, props_raw as ptr vk_ext.GfxVkPhysicalDevicePropertiesPrefix);
+        let ptr vk_ext.GfxVkPhysicalDevicePropertiesPrefix props =
+            props_raw as ptr vk_ext.GfxVkPhysicalDevicePropertiesPrefix;
+        (*state).adapters[index].vendor_id = props[0].vendorID;
+        (*state).adapters[index].device_id = props[0].deviceID;
+        (*state).adapters[index].device_type = props[0].deviceType;
+        (*state).adapters[index].api_version = props[0].apiVersion;
+        (*state).adapters[index].driver_version = props[0].driverVersion;
+        (*state).adapters[index].max_push_constant_size = props[0].limits.maxPushConstantsSize as int32;
+        (*state).adapters[index].max_image_dimension_2d = props[0].limits.maxImageDimension2D as int32;
+        (*state).adapters[index].max_color_attachments = props[0].limits.maxColorAttachments as int32;
+
+        var int name_len = 0;
+        while (name_len < 256 && (props[0].deviceName[name_len] as int) != 0) {
+            (*state).adapters[index].name[name_len] = props[0].deviceName[name_len];
+            name_len = name_len + 1;
+        }
+        (*state).adapters[index].name_length = name_len as int32;
+        memory.deallocate(props_raw);
+    }
+
+    let vk_ext.GfxPfnGetPhysicalDeviceMemoryProperties fn_mem =
+        (*ext).pfn_get_physical_device_memory_properties;
+    var ptr uint8 memory_raw =
+        memory.allocate<uint8>(sizeof(vk_ext.GfxVkPhysicalDeviceMemoryProperties));
+    if (memory_raw != nullptr) {
+        zero_region(memory_raw, sizeof(vk_ext.GfxVkPhysicalDeviceMemoryProperties));
+        fn_mem(physical, memory_raw as ptr vk_ext.GfxVkPhysicalDeviceMemoryProperties);
+        let ptr vk_ext.GfxVkPhysicalDeviceMemoryProperties memory =
+            memory_raw as ptr vk_ext.GfxVkPhysicalDeviceMemoryProperties;
+        var uint32 heap_count = memory[0].memoryHeapCount;
+        if (heap_count > (16 as uint32)) {
+            heap_count = 16 as uint32;
+        }
+        var uint64 total_memory = 0 as uint64;
+        var uint32 heap_index = 0 as uint32;
+        while (heap_index < heap_count) {
+            total_memory = total_memory + memory[0].memoryHeaps[heap_index as int].size;
+            heap_index = heap_index + (1 as uint32);
+        }
+        (*state).adapters[index].memory_heap_count = heap_count;
+        (*state).adapters[index].memory_size = total_memory;
+        memory.deallocate(memory_raw);
+    }
+
+    let vk.VulkanInstance inst_dispatch = (*dispatch);
+    let vk.PFN_vkGetPhysicalDeviceQueueFamilyProperties fn_queue =
+        inst_dispatch.pfn_get_queue_family_props;
+    var uint32 family_count = 0 as uint32;
+    fn_queue(physical, &family_count, nullptr);
+    if (family_count > (0 as uint32)) {
+        var ptr vt.VkQueueFamilyProperties families =
+            memory.allocate<vt.VkQueueFamilyProperties>(
+                sizeof(vt.VkQueueFamilyProperties) * (family_count as int)
+            );
+        if (families != nullptr) {
+            fn_queue(physical, &family_count, families);
+            var uint32 family_index = 0 as uint32;
+            while (family_index < family_count) {
+                let vt.VkQueueFamilyProperties family = families[family_index as int];
+                if (family.queueCount > (0 as uint32)) {
+                    if ((family.queueFlags & vk_ext.GFX_VK_QUEUE_GRAPHICS_BIT) != (0 as uint32)) {
+                        (*state).adapters[index].has_graphics = true;
+                    }
+                    if ((family.queueFlags & vk_ext.GFX_VK_QUEUE_COMPUTE_BIT) != (0 as uint32)) {
+                        (*state).adapters[index].has_compute = true;
+                    }
+                    if ((family.queueFlags & vk_ext.GFX_VK_QUEUE_TRANSFER_BIT) != (0 as uint32)) {
+                        (*state).adapters[index].has_transfer = true;
+                    }
+                }
+                family_index = family_index + (1 as uint32);
+            }
+            memory.deallocate(families);
+        }
+    }
+}
+
+int32 function map_creation_error(int32 result) {
+    if (result == vk_ext.GFX_VK_ERROR_OUT_OF_HOST_MEMORY ||
+        result == vk_ext.GFX_VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+        return GFX_ERR_OUT_OF_MEMORY;
+    }
+    if (result == vk_ext.GFX_VK_ERROR_DEVICE_LOST) {
+        return GFX_ERR_DEVICE_LOST;
+    }
+    if (result == vt.VK_TIMEOUT) {
+        return GFX_ERR_TIMEOUT;
+    }
+    return GFX_ERR_UNKNOWN;
+}
+

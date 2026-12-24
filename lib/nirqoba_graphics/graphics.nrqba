@@ -1,5 +1,7 @@
 module nirqoba_graphics;
 
+import "internal.nrqba" as internal;
+
 // Nirqoba Graphics root package API.
 //
 // The root module owns the backend-independent public types. Submodules under
@@ -147,7 +149,7 @@ public struct DeviceCapabilities {
 // identity returned for an opened Device; AdapterInfo describes an enumerated
 // adapter before a device exists.
 public struct AdapterInfo {
-    public string name;
+    public string_owned name;
     public uint32 vendor_id;
     public uint32 device_id;
     public int32 device_type;
@@ -161,7 +163,7 @@ public struct AdapterInfo {
 }
 
 public struct DeviceInfo {
-    public string adapter_name;
+    public string_owned adapter_name;
     public uint32 vendor_id;
     public uint32 device_id;
     public int32 device_type;
@@ -211,3 +213,61 @@ public BackendKind function resolve_backend(BackendKind requested) {
     }
     return requested;
 }
+
+// ---------------------------------------------------------------------------
+// Error mapping helpers
+// ---------------------------------------------------------------------------
+
+GraphicsError function error_from_internal(int32 kind, int32 code) {
+    if (kind == internal.GFX_ERR_NONE) {
+        return GraphicsError { kind: ErrorKind.None, code: code };
+    }
+    if (kind == internal.GFX_ERR_BACKEND_UNAVAILABLE) {
+        return GraphicsError { kind: ErrorKind.BackendUnavailable, code: code };
+    }
+    if (kind == internal.GFX_ERR_EXTENSION_UNAVAILABLE) {
+        return GraphicsError { kind: ErrorKind.ExtensionUnavailable, code: code };
+    }
+    if (kind == internal.GFX_ERR_ADAPTER_UNAVAILABLE) {
+        return GraphicsError { kind: ErrorKind.AdapterUnavailable, code: code };
+    }
+    if (kind == internal.GFX_ERR_DEVICE_CREATION_FAILED) {
+        return GraphicsError { kind: ErrorKind.DeviceCreationFailed, code: code };
+    }
+    if (kind == internal.GFX_ERR_OUT_OF_MEMORY) {
+        return GraphicsError { kind: ErrorKind.OutOfMemory, code: code };
+    }
+    if (kind == internal.GFX_ERR_INVALID_ARGUMENT) {
+        return GraphicsError { kind: ErrorKind.InvalidArgument, code: code };
+    }
+    if (kind == internal.GFX_ERR_INVALID_STATE) {
+        return GraphicsError { kind: ErrorKind.InvalidState, code: code };
+    }
+    if (kind == internal.GFX_ERR_UNSUPPORTED) {
+        return GraphicsError { kind: ErrorKind.Unsupported, code: code };
+    }
+    if (kind == internal.GFX_ERR_TIMEOUT) {
+        return GraphicsError { kind: ErrorKind.Timeout, code: code };
+    }
+    if (kind == internal.GFX_ERR_DEVICE_LOST) {
+        return GraphicsError { kind: ErrorKind.DeviceLost, code: code };
+    }
+    if (kind == internal.GFX_ERR_SURFACE_CREATION_FAILED) {
+        return GraphicsError { kind: ErrorKind.SurfaceCreationFailed, code: code };
+    }
+    return GraphicsError { kind: ErrorKind.Unknown, code: code };
+}
+
+GraphicsError function invalid_state_error() {
+    return GraphicsError { kind: ErrorKind.InvalidState, code: 0 as int32 };
+}
+
+// ---------------------------------------------------------------------------
+// Instance / Adapter / Device / Queue / Surface
+// ---------------------------------------------------------------------------
+// Handles own their native state and must be destroyed in reverse creation
+// order: resource handles before the Device, Device before Adapter, Adapter
+// before Instance. Automatic scope cleanup runs in that same LIFO order, so
+// lexical nesting matches the required lifetime order. destroy() is idempotent
+// and Drop calls it when a handle is not explicitly destroyed.
+
