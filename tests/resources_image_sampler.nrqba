@@ -1,0 +1,347 @@
+import nirqoba_graphics as gfx;
+
+// Image creation, pixel upload/readback, image views, samplers, and resource
+// accounting on real hardware.
+int function main() {
+    var int failures = 0;
+
+    var gfx.Instance instance = gfx.Instance.create();
+    var gfx.Adapter adapter = instance.request_adapter();
+    var gfx.Device device = adapter.request_device();
+    if (!device.is_valid()) {
+        print("device-invalid");
+        return 1;
+    }
+
+    let gfx.ResourceStats base = device.resource_stats();
+    if (base.live_images != (0 as int64)) { failures = failures + 1; }
+    if (base.live_image_views != (0 as int64)) { failures = failures + 1; }
+    if (base.live_samplers != (0 as int64)) { failures = failures + 1; }
+    print(base.live_images == (0 as int64));
+    print(base.live_image_views == (0 as int64));
+    print(base.live_samplers == (0 as int64));
+
+    var ptr uint8 src = memory.allocate<uint8>(64);
+    var ptr uint8 dst = memory.allocate<uint8>(64);
+    var int i = 0;
+    while (i < 64) {
+        src[i as int] = ((i * 13 + 7) % 251) as uint8;
+        dst[i as int] = 0 as uint8;
+        i = i + 1;
+    }
+
+    // RGBA8 image with three mip levels; uploads and readbacks cover the base
+    // mip only (4 * 4 * 4 = 64 bytes).
+    let gfx.ImageDesc rgba_desc =
+        gfx.image_desc((4 as int32), (4 as int32), (3 as int32), gfx.ImageFormat.Rgba8Unorm);
+    var gfx.Image image = device.create_image(rgba_desc);
+    if (!image.is_valid()) { failures = failures + 1; }
+    print(image.is_valid());
+    print(image.width() == (4 as int32));
+    print(image.height() == (4 as int32));
+    print(image.mip_levels() == (3 as int32));
+    print(image.format() == gfx.ImageFormat.Rgba8Unorm);
+    print(image.memory_type_index() >= (0 as int32));
+    print(image.allocation_size() > (0 as uint64));
+
+    var gfx.ImageView view = image.create_view();
+    if (!view.is_valid()) { failures = failures + 1; }
+    print(view.is_valid());
+    print(view.width() == (4 as int32));
+    print(view.height() == (4 as int32));
+    print(view.format() == gfx.ImageFormat.Rgba8Unorm);
+
+    let gfx.ResourceStats with_image = device.resource_stats();
+    print(with_image.live_images == (1 as int64));
+    print(with_image.live_image_views == (1 as int64));
+    print(with_image.allocation_count == (1 as int64));
+    print(with_image.allocated_bytes >= (64 as uint64));
+    if (with_image.live_images != (1 as int64)) { failures = failures + 1; }
+    if (with_image.live_image_views != (1 as int64)) { failures = failures + 1; }
+
+    if (gfx.graphics_failed(image.upload(src, 64 as uint64))) { failures = failures + 1; }
+    if (gfx.graphics_failed(image.readback(dst, 64 as uint64))) { failures = failures + 1; }
+    var bool eq = true;
+    i = 0;
+    while (i < 64) {
+        if (dst[i as int] != src[i as int]) { eq = false; }
+        i = i + 1;
+    }
+    print(eq);
+    if (!eq) { failures = failures + 1; }
+    print(gfx.error_kind_name(image.last_error().kind) == "none");
+
+    // Wrong byte counts are rejected; a later successful readback clears the
+    // stored error.
+    if (!gfx.graphics_failed(image.upload(src, 63 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(image.last_error().kind) == "invalid-argument");
+    if (!gfx.graphics_failed(image.readback(dst, 65 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(image.last_error().kind) == "invalid-argument");
+    if (!gfx.graphics_failed(image.upload(src, 0 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(image.last_error().kind) == "invalid-argument");
+    i = 0;
+    while (i < 64) { dst[i as int] = 0 as uint8; i = i + 1; }
+    if (gfx.graphics_failed(image.readback(dst, 64 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(image.last_error().kind) == "none");
+    eq = true;
+    i = 0;
+    while (i < 64) {
+        if (dst[i as int] != src[i as int]) { eq = false; }
+        i = i + 1;
+    }
+    print(eq);
+    if (!eq) { failures = failures + 1; }
+
+    // Descriptor validation: rejected images are invalid, report the right
+    // error, and do not change accounting.
+    let gfx.ImageDesc zero_desc =
+        gfx.image_desc((0 as int32), (4 as int32), (1 as int32), gfx.ImageFormat.Rgba8Unorm);
+    var gfx.Image zero_image = device.create_image(zero_desc);
+    print(!zero_image.is_valid());
+    if (zero_image.is_valid()) { failures = failures + 1; }
+    print(gfx.error_kind_name(zero_image.last_error().kind) == "invalid-argument");
+    zero_image.destroy();
+
+    let gfx.ImageDesc neg_desc =
+        gfx.image_desc((4 as int32), (0 - 1) as int32, (1 as int32), gfx.ImageFormat.Rgba8Unorm);
+    var gfx.Image neg_image = device.create_image(neg_desc);
+    print(!neg_image.is_valid());
+    print(gfx.error_kind_name(neg_image.last_error().kind) == "invalid-argument");
+    neg_image.destroy();
+
+    let gfx.ImageDesc mip0_desc =
+        gfx.image_desc((4 as int32), (4 as int32), (0 as int32), gfx.ImageFormat.Rgba8Unorm);
+    var gfx.Image mip0_image = device.create_image(mip0_desc);
+    print(!mip0_image.is_valid());
+    print(gfx.error_kind_name(mip0_image.last_error().kind) == "invalid-argument");
+    mip0_image.destroy();
+
+    let gfx.ImageDesc toomany_desc =
+        gfx.image_desc((4 as int32), (4 as int32), (4 as int32), gfx.ImageFormat.Rgba8Unorm);
+    var gfx.Image toomany_image = device.create_image(toomany_desc);
+    print(!toomany_image.is_valid());
+    if (toomany_image.is_valid()) { failures = failures + 1; }
+    print(gfx.error_kind_name(toomany_image.last_error().kind) == "invalid-argument");
+    toomany_image.destroy();
+
+    let gfx.DeviceCapabilities caps = device.capabilities();
+    let int32 too_wide = caps.max_image_dimension_2d + (1 as int32);
+    let gfx.ImageDesc huge_desc =
+        gfx.image_desc(too_wide, (4 as int32), (1 as int32), gfx.ImageFormat.Rgba8Unorm);
+    var gfx.Image huge_image = device.create_image(huge_desc);
+    print(!huge_image.is_valid());
+    if (huge_image.is_valid()) { failures = failures + 1; }
+    print(gfx.error_kind_name(huge_image.last_error().kind) == "unsupported");
+    huge_image.destroy();
+
+    let gfx.ResourceStats after_rejects = device.resource_stats();
+    print(after_rejects.allocation_count == (1 as int64));
+    print(after_rejects.live_images == (1 as int64));
+    if (after_rejects.allocation_count != (1 as int64)) { failures = failures + 1; }
+
+    // Depth32Float 2x2: 16 bytes.
+    var ptr uint8 src16 = memory.allocate<uint8>(16);
+    var ptr uint8 dst16 = memory.allocate<uint8>(16);
+    i = 0;
+    while (i < 16) {
+        src16[i as int] = ((i * 17 + 1) % 251) as uint8;
+        dst16[i as int] = 0 as uint8;
+        i = i + 1;
+    }
+    let gfx.ImageDesc depth_desc =
+        gfx.image_desc((2 as int32), (2 as int32), (1 as int32), gfx.ImageFormat.Depth32Float);
+    var gfx.Image depth = device.create_image(depth_desc);
+    if (!depth.is_valid()) { failures = failures + 1; }
+    print(depth.is_valid());
+    print(depth.format() == gfx.ImageFormat.Depth32Float);
+    print(depth.allocation_size() > (0 as uint64));
+    if (gfx.graphics_failed(depth.upload(src16, 16 as uint64))) { failures = failures + 1; }
+    if (gfx.graphics_failed(depth.readback(dst16, 16 as uint64))) { failures = failures + 1; }
+    eq = true;
+    i = 0;
+    while (i < 16) {
+        if (dst16[i as int] != src16[i as int]) { eq = false; }
+        i = i + 1;
+    }
+    print(eq);
+    if (!eq) { failures = failures + 1; }
+
+    // RGBA32Float 2x2: 64 bytes.
+    let gfx.ImageDesc f32_desc =
+        gfx.image_desc((2 as int32), (2 as int32), (1 as int32), gfx.ImageFormat.Rgba32Float);
+    var gfx.Image f32_image = device.create_image(f32_desc);
+    if (!f32_image.is_valid()) { failures = failures + 1; }
+    print(f32_image.is_valid());
+    print(f32_image.format() == gfx.ImageFormat.Rgba32Float);
+    if (gfx.graphics_failed(f32_image.upload(src, 64 as uint64))) { failures = failures + 1; }
+    i = 0;
+    while (i < 64) { dst[i as int] = 0 as uint8; i = i + 1; }
+    if (gfx.graphics_failed(f32_image.readback(dst, 64 as uint64))) { failures = failures + 1; }
+    eq = true;
+    i = 0;
+    while (i < 64) {
+        if (dst[i as int] != src[i as int]) { eq = false; }
+        i = i + 1;
+    }
+    print(eq);
+    if (!eq) { failures = failures + 1; }
+
+    let gfx.ResourceStats three_images = device.resource_stats();
+    print(three_images.live_images == (3 as int64));
+    print(three_images.allocation_count == (3 as int64));
+    print(three_images.live_image_views == (1 as int64));
+    if (three_images.live_images != (3 as int64)) { failures = failures + 1; }
+
+    // Image view teardown and view creation from a destroyed image.
+    view.destroy();
+    view.destroy();
+    print(!view.is_valid());
+    let gfx.ResourceStats no_views = device.resource_stats();
+    print(no_views.live_image_views == (0 as int64));
+    print(no_views.live_images == (3 as int64));
+    if (no_views.live_image_views != (0 as int64)) { failures = failures + 1; }
+
+    depth.destroy();
+    f32_image.destroy();
+    let gfx.ResourceStats one_image = device.resource_stats();
+    print(one_image.live_images == (1 as int64));
+    image.destroy();
+    image.destroy();
+    let gfx.ResourceStats no_images = device.resource_stats();
+    print(no_images.live_images == (0 as int64));
+    print(no_images.allocated_bytes == (0 as uint64));
+    print(no_images.allocation_count == (3 as int64));
+    if (no_images.live_images != (0 as int64)) { failures = failures + 1; }
+    if (no_images.allocated_bytes != (0 as uint64)) { failures = failures + 1; }
+
+    var gfx.ImageView bad_view = image.create_view();
+    print(!bad_view.is_valid());
+    if (bad_view.is_valid()) { failures = failures + 1; }
+    print(gfx.error_kind_name(bad_view.last_error().kind) == "invalid-state");
+    bad_view.destroy();
+    if (!gfx.graphics_failed(image.upload(src, 64 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(image.last_error().kind) == "invalid-state");
+    if (!gfx.graphics_failed(image.readback(dst, 64 as uint64))) { failures = failures + 1; }
+    print(gfx.error_kind_name(image.last_error().kind) == "invalid-state");
+
+    // Samplers.
+    let gfx.SamplerDesc defaults = gfx.default_sampler_desc();
+    print(defaults.min_filter == gfx.Filter.Linear);
+    print(defaults.mag_filter == gfx.Filter.Linear);
+    print(defaults.address_u == gfx.AddressMode.Repeat);
+    print(!defaults.anisotropy_enable);
+    print(defaults.max_anisotropy == (1.0 as float));
+
+    var gfx.Sampler sampler = device.create_sampler(defaults);
+    if (!sampler.is_valid()) { failures = failures + 1; }
+    print(sampler.is_valid());
+    print(sampler.max_anisotropy() == (1.0 as float));
+    let gfx.ResourceStats with_sampler = device.resource_stats();
+    print(with_sampler.live_samplers == (1 as int64));
+    print(with_sampler.allocation_count == (3 as int64));
+    print(with_sampler.allocated_bytes == (0 as uint64));
+    if (with_sampler.live_samplers != (1 as int64)) { failures = failures + 1; }
+
+    let gfx.SamplerDesc custom_desc = gfx.sampler_desc(
+        gfx.Filter.Nearest,
+        gfx.Filter.Nearest,
+        gfx.AddressMode.ClampToEdge,
+        gfx.AddressMode.MirroredRepeat,
+        gfx.AddressMode.ClampToBorder,
+        false,
+        2.0 as float
+    );
+    var gfx.Sampler custom = device.create_sampler(custom_desc);
+    if (!custom.is_valid()) { failures = failures + 1; }
+    print(custom.is_valid());
+    print(custom.max_anisotropy() == (1.0 as float));
+
+    let gfx.SamplerDesc aniso_desc = gfx.sampler_desc(
+        gfx.Filter.Linear,
+        gfx.Filter.Linear,
+        gfx.AddressMode.Repeat,
+        gfx.AddressMode.Repeat,
+        gfx.AddressMode.Repeat,
+        true,
+        16.0 as float
+    );
+    var gfx.Sampler aniso = device.create_sampler(aniso_desc);
+    print(!aniso.is_valid());
+    if (aniso.is_valid()) { failures = failures + 1; }
+    print(gfx.error_kind_name(aniso.last_error().kind) == "unsupported");
+    aniso.destroy();
+
+    let gfx.SamplerDesc zero_aniso_desc = gfx.sampler_desc(
+        gfx.Filter.Linear,
+        gfx.Filter.Linear,
+        gfx.AddressMode.Repeat,
+        gfx.AddressMode.Repeat,
+        gfx.AddressMode.Repeat,
+        false,
+        0.0 as float
+    );
+    var gfx.Sampler zero_aniso = device.create_sampler(zero_aniso_desc);
+    print(!zero_aniso.is_valid());
+    print(gfx.error_kind_name(zero_aniso.last_error().kind) == "invalid-argument");
+    zero_aniso.destroy();
+
+    let float neg_one = (0.0 as float) - (1.0 as float);
+    let gfx.SamplerDesc neg_aniso_desc = gfx.sampler_desc(
+        gfx.Filter.Linear,
+        gfx.Filter.Linear,
+        gfx.AddressMode.Repeat,
+        gfx.AddressMode.Repeat,
+        gfx.AddressMode.Repeat,
+        false,
+        neg_one
+    );
+    var gfx.Sampler neg_aniso = device.create_sampler(neg_aniso_desc);
+    print(!neg_aniso.is_valid());
+    print(gfx.error_kind_name(neg_aniso.last_error().kind) == "invalid-argument");
+    neg_aniso.destroy();
+
+    sampler.destroy();
+    sampler.destroy();
+    custom.destroy();
+    print(!sampler.is_valid());
+    print(!custom.is_valid());
+    let gfx.ResourceStats no_samplers = device.resource_stats();
+    print(no_samplers.live_samplers == (0 as int64));
+    print(no_samplers.allocated_bytes == (0 as uint64));
+    if (no_samplers.live_samplers != (0 as int64)) { failures = failures + 1; }
+
+    // Scope cleanup: view and sampler drop before the image they depend on.
+    {
+        let gfx.ImageDesc scope_desc =
+            gfx.image_desc((2 as int32), (2 as int32), (1 as int32), gfx.ImageFormat.Rgba8Unorm);
+        var gfx.Image scope_image = device.create_image(scope_desc);
+        var gfx.ImageView scope_view = scope_image.create_view();
+        var gfx.Sampler scope_sampler = device.create_sampler(gfx.default_sampler_desc());
+        let gfx.ResourceStats in_scope = device.resource_stats();
+        print(in_scope.live_images == (1 as int64));
+        print(in_scope.live_image_views == (1 as int64));
+        print(in_scope.live_samplers == (1 as int64));
+        print(scope_image.is_valid() && scope_view.is_valid() && scope_sampler.is_valid());
+    }
+    let gfx.ResourceStats post_scope = device.resource_stats();
+    print(post_scope.live_images == (0 as int64));
+    print(post_scope.live_image_views == (0 as int64));
+    print(post_scope.live_samplers == (0 as int64));
+    print(post_scope.allocation_count == (4 as int64));
+    print(post_scope.allocated_bytes == (0 as uint64));
+    if (post_scope.live_images != (0 as int64)) { failures = failures + 1; }
+    if (post_scope.live_image_views != (0 as int64)) { failures = failures + 1; }
+    if (post_scope.live_samplers != (0 as int64)) { failures = failures + 1; }
+
+    memory.deallocate(src);
+    memory.deallocate(dst);
+    memory.deallocate(src16);
+    memory.deallocate(dst16);
+
+    device.destroy();
+    adapter.destroy();
+    instance.destroy();
+
+    print(failures == 0);
+    return failures;
+}

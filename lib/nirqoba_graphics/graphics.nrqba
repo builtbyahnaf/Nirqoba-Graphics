@@ -770,6 +770,49 @@ public class Device {
         return Buffer { state: buffer_state };
     }
 
+    public function create_image(ImageDesc desc) -> Image {
+        var ptr internal.GfxImageState image_state =
+            memory.allocate<internal.GfxImageState>(sizeof(internal.GfxImageState));
+        if (image_state != nullptr) {
+            if (self.state != nullptr) {
+                internal.image_init(
+                    image_state,
+                    &*self.state,
+                    desc.width,
+                    desc.height,
+                    desc.mip_levels,
+                    desc.format as int32
+                );
+            } else {
+                internal.image_init_invalid(image_state);
+            }
+        }
+        return Image { state: image_state };
+    }
+
+    public function create_sampler(SamplerDesc desc) -> Sampler {
+        var ptr internal.GfxSamplerState sampler_state =
+            memory.allocate<internal.GfxSamplerState>(sizeof(internal.GfxSamplerState));
+        if (sampler_state != nullptr) {
+            if (self.state != nullptr) {
+                internal.sampler_init(
+                    sampler_state,
+                    &*self.state,
+                    desc.min_filter as int32,
+                    desc.mag_filter as int32,
+                    desc.address_u as int32,
+                    desc.address_v as int32,
+                    desc.address_w as int32,
+                    desc.anisotropy_enable,
+                    desc.max_anisotropy
+                );
+            } else {
+                internal.sampler_init_invalid(sampler_state);
+            }
+        }
+        return Sampler { state: sampler_state };
+    }
+
     public function wait_idle() -> GraphicsError {
         if (self.state == nullptr) {
             return invalid_state_error();
@@ -996,3 +1039,197 @@ impl Drop for Buffer {
     }
 }
 
+public class Image {
+    private owned ptr internal.GfxImageState state;
+
+    public function is_valid() -> bool {
+        return self.state != nullptr && internal.image_is_valid(&*self.state);
+    }
+
+    public function last_error() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        return error_from_internal(
+            internal.image_error_kind(&*self.state),
+            internal.image_error_code(&*self.state)
+        );
+    }
+
+    public function width() -> int32 {
+        if (self.state == nullptr) {
+            return 0 as int32;
+        }
+        return internal.image_width(&*self.state);
+    }
+
+    public function height() -> int32 {
+        if (self.state == nullptr) {
+            return 0 as int32;
+        }
+        return internal.image_height(&*self.state);
+    }
+
+    public function mip_levels() -> int32 {
+        if (self.state == nullptr) {
+            return 0 as int32;
+        }
+        return internal.image_mip_levels(&*self.state);
+    }
+
+    public function format() -> ImageFormat {
+        if (self.state == nullptr) {
+            return ImageFormat.Rgba8Unorm;
+        }
+        return image_format_from_internal(internal.image_format(&*self.state));
+    }
+
+    public function memory_type_index() -> int32 {
+        if (self.state == nullptr) {
+            return (0 - 1) as int32;
+        }
+        return internal.image_memory_type_index(&*self.state);
+    }
+
+    public function allocation_size() -> uint64 {
+        if (self.state == nullptr) {
+            return 0 as uint64;
+        }
+        return internal.image_allocation_size(&*self.state);
+    }
+
+    public function create_view() -> ImageView {
+        var ptr internal.GfxImageViewState view_state =
+            memory.allocate<internal.GfxImageViewState>(sizeof(internal.GfxImageViewState));
+        if (view_state != nullptr) {
+            if (self.state != nullptr) {
+                internal.image_view_init_from_image(view_state, &*self.state);
+            } else {
+                internal.image_view_init_invalid(view_state);
+            }
+        }
+        return ImageView { state: view_state };
+    }
+
+    public function upload(borrow ptr uint8 data, uint64 size) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.image_upload(&*self.state, data, size);
+        return error_from_internal(kind, internal.image_error_code(&*self.state));
+    }
+
+    public function readback(borrow mut ptr uint8 out_data, uint64 size) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.image_readback(&*self.state, out_data, size);
+        return error_from_internal(kind, internal.image_error_code(&*self.state));
+    }
+
+    public function destroy() -> void {
+        if (self.state != nullptr) {
+            internal.image_destroy(&*self.state);
+        }
+    }
+}
+
+impl Drop for Image {
+    void function drop() {
+        if (self.state != nullptr) {
+            self.destroy();
+        }
+    }
+}
+
+public class ImageView {
+    private owned ptr internal.GfxImageViewState state;
+
+    public function is_valid() -> bool {
+        return self.state != nullptr && internal.image_view_is_valid(&*self.state);
+    }
+
+    public function last_error() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        return error_from_internal(
+            internal.image_view_error_kind(&*self.state),
+            internal.image_view_error_code(&*self.state)
+        );
+    }
+
+    public function width() -> int32 {
+        if (self.state == nullptr) {
+            return 0 as int32;
+        }
+        return internal.image_view_width(&*self.state);
+    }
+
+    public function height() -> int32 {
+        if (self.state == nullptr) {
+            return 0 as int32;
+        }
+        return internal.image_view_height(&*self.state);
+    }
+
+    public function format() -> ImageFormat {
+        if (self.state == nullptr) {
+            return ImageFormat.Rgba8Unorm;
+        }
+        return image_format_from_internal(internal.image_view_format(&*self.state));
+    }
+
+    public function destroy() -> void {
+        if (self.state != nullptr) {
+            internal.image_view_destroy(&*self.state);
+        }
+    }
+}
+
+impl Drop for ImageView {
+    void function drop() {
+        if (self.state != nullptr) {
+            self.destroy();
+        }
+    }
+}
+
+public class Sampler {
+    private owned ptr internal.GfxSamplerState state;
+
+    public function is_valid() -> bool {
+        return self.state != nullptr && internal.sampler_is_valid(&*self.state);
+    }
+
+    public function last_error() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        return error_from_internal(
+            internal.sampler_error_kind(&*self.state),
+            internal.sampler_error_code(&*self.state)
+        );
+    }
+
+    public function max_anisotropy() -> float {
+        if (self.state == nullptr) {
+            return 0.0 as float;
+        }
+        return internal.sampler_max_anisotropy(&*self.state);
+    }
+
+    public function destroy() -> void {
+        if (self.state != nullptr) {
+            internal.sampler_destroy(&*self.state);
+        }
+    }
+}
+
+impl Drop for Sampler {
+    void function drop() {
+        if (self.state != nullptr) {
+            self.destroy();
+        }
+    }
+}

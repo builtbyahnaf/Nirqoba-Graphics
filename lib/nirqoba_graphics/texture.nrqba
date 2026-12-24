@@ -6,7 +6,29 @@ import nirqoba_graphics as gfx;
 
 public type GraphicsError = gfx.GraphicsError;
 public type ErrorKind = gfx.ErrorKind;
+public type ImageFormat = gfx.ImageFormat;
+public type ImageDesc = gfx.ImageDesc;
+public type Image = gfx.Image;
+public type ImageView = gfx.ImageView;
+public type Filter = gfx.Filter;
+public type AddressMode = gfx.AddressMode;
+public type SamplerDesc = gfx.SamplerDesc;
+public type Sampler = gfx.Sampler;
+public type ResourceStats = gfx.ResourceStats;
+
+public gfx.ImageDesc function image_desc(
+    int32 width,
+    int32 height,
+    int32 mip_levels,
+    gfx.ImageFormat format
+) {
+    return gfx.image_desc(width, height, mip_levels, format);
+}
+
+public gfx.SamplerDesc function default_sampler_desc() {
+    return gfx.default_sampler_desc();
+}
 
 public int32 function texture_module_version() {
-    return 1 as int32;
+    return 2 as int32;
 }

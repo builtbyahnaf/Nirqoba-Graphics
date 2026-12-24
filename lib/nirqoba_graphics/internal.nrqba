@@ -2309,6 +2309,779 @@ void function raw_image_barrier(
 }
 
 // ---------------------------------------------------------------------------
+// Image resources
+// ---------------------------------------------------------------------------
+
+void function image_clear_error(borrow mut ptr GfxImageState state) {
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+int32 function image_fail(borrow mut ptr GfxImageState state, int32 kind, int32 code) {
+    (*state).error_kind = kind;
+    (*state).error_code = code;
+    return kind;
+}
+
+public void function image_init(
+    borrow mut ptr GfxImageState state,
+    borrow mut ptr GfxDeviceState device,
+    int32 width,
+    int32 height,
+    int32 mip_levels,
+    int32 format
+) {
+    (*state).device_owner = nullptr;
+    (*state).device = nullptr;
+    (*state).dispatch = empty_device_dispatch();
+    (*state).ext = empty_device_ext();
+    (*state).image = nullptr;
+    (*state).memory = nullptr;
+    (*state).width = width;
+    (*state).height = height;
+    (*state).mip_levels = mip_levels;
+    (*state).format = format;
+    (*state).allocation_size = 0 as uint64;
+    (*state).memory_type_index = (0 - 1) as int32;
+    (*state).layout = vk_ext.GFX_VK_IMAGE_LAYOUT_UNDEFINED;
+    (*state).alive = false;
+    (*state).destroyed = false;
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+
+    if (!device_is_valid(device)) {
+        image_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    let int32 format_vk = image_format_vk(format);
+    if (format_vk < (0 as int32)) {
+        image_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    if (width <= (0 as int32) || height <= (0 as int32) || mip_levels <= (0 as int32)) {
+        image_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    if (width > (*device).max_image_dimension_2d || height > (*device).max_image_dimension_2d) {
+        image_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+        return;
+    }
+    if (mip_levels > max_mip_levels_for(width, height)) {
+        image_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    if (image_format_is_depth(format) && !(*device).supports_depth) {
+        image_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+        return;
+    }
+
+    let uint32 usage = image_format_usage(format);
+    var GfxRawAllocation raw = empty_raw_allocation();
+    let int32 err = raw_allocate_image(
+        device, width, height, mip_levels, format_vk, usage, &raw
+    );
+    if (err != GFX_ERR_NONE) {
+        image_fail(state, err, raw.error_code);
+        return;
+    }
+
+    (*state).device_owner = (&*device) as ptr void;
+    (*state).device = (*device).device;
+    (*state).dispatch = (*device).dispatch;
+    (*state).ext = (*device).ext;
+    (*state).image = raw.image;
+    (*state).memory = raw.memory;
+    (*state).allocation_size = raw.size;
+    (*state).memory_type_index = raw.memory_type_index;
+    (*state).layout = vk_ext.GFX_VK_IMAGE_LAYOUT_UNDEFINED;
+    (*state).alive = true;
+
+    (*device).live_images = (*device).live_images + (1 as int64);
+    (*device).allocation_count = (*device).allocation_count + (1 as int64);
+    (*device).allocated_bytes = (*device).allocated_bytes + raw.size;
+    (*device).total_allocated_bytes = (*device).total_allocated_bytes + raw.size;
+}
+
+public void function image_init_invalid(borrow mut ptr GfxImageState state) {
+    (*state).device_owner = nullptr;
+    (*state).device = nullptr;
+    (*state).dispatch = empty_device_dispatch();
+    (*state).ext = empty_device_ext();
+    (*state).image = nullptr;
+    (*state).memory = nullptr;
+    (*state).width = 0 as int32;
+    (*state).height = 0 as int32;
+    (*state).mip_levels = 0 as int32;
+    (*state).format = 0 as int32;
+    (*state).allocation_size = 0 as uint64;
+    (*state).memory_type_index = (0 - 1) as int32;
+    (*state).layout = vk_ext.GFX_VK_IMAGE_LAYOUT_UNDEFINED;
+    (*state).alive = false;
+    (*state).destroyed = true;
+    (*state).error_kind = GFX_ERR_INVALID_STATE;
+    (*state).error_code = 0 as int32;
+}
+
+public void function image_destroy(borrow mut ptr GfxImageState state) {
+    if ((*state).destroyed) {
+        return;
+    }
+    (*state).destroyed = true;
+    (*state).alive = false;
+    let vt.VkImage image = (*state).image;
+    let vt.VkDeviceMemory memory = (*state).memory;
+    let uint64 bytes = (*state).allocation_size;
+    let ptr void owner = (*state).device_owner;
+    (*state).image = nullptr;
+    (*state).memory = nullptr;
+    (*state).device_owner = nullptr;
+    image_retire_owner(owner, image, memory, bytes);
+}
+
+public bool function image_is_valid(borrow ptr GfxImageState state) {
+    return (*state).alive && !(*state).destroyed && (*state).image != nullptr;
+}
+
+public int32 function image_error_kind(borrow ptr GfxImageState state) {
+    return (*state).error_kind;
+}
+
+public int32 function image_error_code(borrow ptr GfxImageState state) {
+    return (*state).error_code;
+}
+
+public int32 function image_width(borrow ptr GfxImageState state) {
+    return (*state).width;
+}
+
+public int32 function image_height(borrow ptr GfxImageState state) {
+    return (*state).height;
+}
+
+public int32 function image_mip_levels(borrow ptr GfxImageState state) {
+    return (*state).mip_levels;
+}
+
+public int32 function image_format(borrow ptr GfxImageState state) {
+    return (*state).format;
+}
+
+public int32 function image_memory_type_index(borrow ptr GfxImageState state) {
+    return (*state).memory_type_index;
+}
+
+public uint64 function image_allocation_size(borrow ptr GfxImageState state) {
+    return (*state).allocation_size;
+}
+
+public void function image_view_init_from_image(
+    borrow mut ptr GfxImageViewState view,
+    borrow mut ptr GfxImageState image
+) {
+    (*view).device_owner = nullptr;
+    (*view).device = nullptr;
+    (*view).dispatch = empty_device_dispatch();
+    (*view).ext = empty_device_ext();
+    (*view).view = nullptr;
+    (*view).width = 0 as int32;
+    (*view).height = 0 as int32;
+    (*view).format = 0 as int32;
+    (*view).alive = false;
+    (*view).destroyed = false;
+    (*view).error_kind = GFX_ERR_NONE;
+    (*view).error_code = 0 as int32;
+
+    if (!image_is_valid(image)) {
+        (*view).destroyed = true;
+        (*view).error_kind = GFX_ERR_INVALID_STATE;
+        return;
+    }
+    let int32 format_vk = image_format_vk((*image).format);
+    var ptr vk_ext.GfxVkImageViewCreateInfo info =
+        memory.allocate<vk_ext.GfxVkImageViewCreateInfo>(
+            sizeof(vk_ext.GfxVkImageViewCreateInfo)
+        );
+    if (info == nullptr) {
+        (*view).error_kind = GFX_ERR_OUT_OF_MEMORY;
+        return;
+    }
+    info[0] = vk_ext.GfxVkImageViewCreateInfo {
+        sType: vk_ext.GFX_VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        pNext: nullptr,
+        flags: 0 as uint32,
+        image: (*image).image,
+        viewType: vk_ext.GFX_VK_IMAGE_VIEW_TYPE_2D,
+        format: format_vk,
+        components: vk_ext.GfxVkComponentMapping {
+            r: 0 as int32,
+            g: 0 as int32,
+            b: 0 as int32,
+            a: 0 as int32
+        },
+        subresourceRange: vk_ext.GfxVkImageSubresourceRange {
+            aspectMask: image_format_aspect((*image).format),
+            baseMipLevel: 0 as uint32,
+            levelCount: (*image).mip_levels as uint32,
+            baseArrayLayer: 0 as uint32,
+            layerCount: 1 as uint32
+        }
+    };
+    let vk_ext.GfxPfnCreateImageView fn_create = (*image).ext.pfn_create_image_view;
+    @Nullable var vt.VkImageView created = nullptr;
+    let int32 create_result = fn_create((*image).device, info, nullptr, &created);
+    memory.deallocate(info);
+    if (create_result != vt.VK_SUCCESS || created == nullptr) {
+        let int32 err = map_creation_error(create_result);
+        if (err == GFX_ERR_UNKNOWN) {
+            (*view).error_kind = GFX_ERR_OUT_OF_MEMORY;
+        } else {
+            (*view).error_kind = err;
+        }
+        (*view).error_code = create_result;
+        return;
+    }
+    (*view).device_owner = (*image).device_owner;
+    (*view).device = (*image).device;
+    (*view).dispatch = (*image).dispatch;
+    (*view).ext = (*image).ext;
+    (*view).view = created;
+    (*view).width = (*image).width;
+    (*view).height = (*image).height;
+    (*view).format = (*image).format;
+    (*view).alive = true;
+
+    let ptr void view_owner = (*view).device_owner;
+    device_note_view_created(view_owner);
+}
+
+public void function image_view_init_invalid(borrow mut ptr GfxImageViewState view) {
+    (*view).device_owner = nullptr;
+    (*view).device = nullptr;
+    (*view).dispatch = empty_device_dispatch();
+    (*view).ext = empty_device_ext();
+    (*view).view = nullptr;
+    (*view).width = 0 as int32;
+    (*view).height = 0 as int32;
+    (*view).format = 0 as int32;
+    (*view).alive = false;
+    (*view).destroyed = true;
+    (*view).error_kind = GFX_ERR_INVALID_STATE;
+    (*view).error_code = 0 as int32;
+}
+
+public void function image_view_destroy(borrow mut ptr GfxImageViewState view) {
+    if ((*view).destroyed) {
+        return;
+    }
+    (*view).destroyed = true;
+    (*view).alive = false;
+    let vt.VkImageView native = (*view).view;
+    let ptr void owner = (*view).device_owner;
+    (*view).view = nullptr;
+    (*view).device_owner = nullptr;
+    image_view_retire_owner(owner, native);
+}
+
+public bool function image_view_is_valid(borrow ptr GfxImageViewState view) {
+    return (*view).alive && !(*view).destroyed && (*view).view != nullptr;
+}
+
+public int32 function image_view_error_kind(borrow ptr GfxImageViewState view) {
+    return (*view).error_kind;
+}
+
+public int32 function image_view_error_code(borrow ptr GfxImageViewState view) {
+    return (*view).error_code;
+}
+
+public int32 function image_view_width(borrow ptr GfxImageViewState view) {
+    return (*view).width;
+}
+
+public int32 function image_view_height(borrow ptr GfxImageViewState view) {
+    return (*view).height;
+}
+
+public int32 function image_view_format(borrow ptr GfxImageViewState view) {
+    return (*view).format;
+}
+
+// Records the upload of the base mip level from a mapped staging buffer.
+int32 function image_record_upload(
+    borrow mut ptr GfxDeviceState dev,
+    borrow mut ptr GfxImageState image,
+    vt.VkBuffer staging,
+    uint64 buffer_size
+) {
+    @Nullable var vt.VkCommandBuffer cmd = nullptr;
+    let int32 cmd_err = raw_alloc_command(dev, &cmd);
+    if (cmd_err != GFX_ERR_NONE) {
+        return cmd_err;
+    }
+    let uint32 aspect = image_format_aspect((*image).format);
+    var uint32 src_access = 0 as uint32;
+    var uint32 src_stage = vk_ext.GFX_VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    if ((*image).layout != vk_ext.GFX_VK_IMAGE_LAYOUT_UNDEFINED) {
+        src_access = vk_ext.GFX_VK_ACCESS_MEMORY_WRITE_BIT;
+        src_stage = vk_ext.GFX_VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    }
+    raw_image_barrier(
+        dev,
+        cmd,
+        (*image).image,
+        aspect,
+        (*image).layout,
+        vk_ext.GFX_VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        src_access,
+        vk_ext.GFX_VK_ACCESS_TRANSFER_WRITE_BIT,
+        src_stage,
+        vk_ext.GFX_VK_PIPELINE_STAGE_TRANSFER_BIT
+    );
+    raw_buffer_barrier(
+        dev,
+        cmd,
+        staging,
+        vk_ext.GFX_VK_ACCESS_HOST_WRITE_BIT,
+        vk_ext.GFX_VK_ACCESS_TRANSFER_READ_BIT,
+        vk_ext.GFX_VK_PIPELINE_STAGE_HOST_BIT,
+        vk_ext.GFX_VK_PIPELINE_STAGE_TRANSFER_BIT
+    );
+    var ptr vk_ext.GfxVkBufferImageCopy region =
+        memory.allocate<vk_ext.GfxVkBufferImageCopy>(sizeof(vk_ext.GfxVkBufferImageCopy));
+    if (region == nullptr) {
+        raw_free_command(dev, cmd);
+        return GFX_ERR_OUT_OF_MEMORY;
+    }
+    region[0] = vk_ext.GfxVkBufferImageCopy {
+        bufferOffset: 0 as uint64,
+        bufferRowLength: 0 as uint32,
+        bufferImageHeight: 0 as uint32,
+        imageSubresource: vk_ext.GfxVkImageSubresourceLayers {
+            aspectMask: aspect,
+            mipLevel: 0 as uint32,
+            baseArrayLayer: 0 as uint32,
+            layerCount: 1 as uint32
+        },
+        imageOffset: vk_ext.GfxVkOffset3D {
+            x: 0 as int32,
+            y: 0 as int32,
+            z: 0 as int32
+        },
+        imageExtent: vk_ext.GfxVkExtent3D {
+            width: (*image).width as uint32,
+            height: (*image).height as uint32,
+            depth: 1 as uint32
+        }
+    };
+    let vk_ext.GfxPfnCmdCopyBufferToImage fn_copy = dev.ext.pfn_cmd_copy_buffer_to_image;
+    fn_copy(
+        cmd,
+        staging,
+        (*image).image,
+        vk_ext.GFX_VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        1 as uint32,
+        region
+    );
+    memory.deallocate(region);
+    raw_image_barrier(
+        dev,
+        cmd,
+        (*image).image,
+        aspect,
+        vk_ext.GFX_VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        vk_ext.GFX_VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        vk_ext.GFX_VK_ACCESS_TRANSFER_WRITE_BIT,
+        vk_ext.GFX_VK_ACCESS_SHADER_READ_BIT,
+        vk_ext.GFX_VK_PIPELINE_STAGE_TRANSFER_BIT,
+        vk_ext.GFX_VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
+    );
+    let vk_ext.GfxPfnEndCommandBuffer fn_end = dev.ext.pfn_end_command_buffer;
+    let int32 end_result = fn_end(cmd);
+    if (end_result != vt.VK_SUCCESS) {
+        raw_free_command(dev, cmd);
+        let int32 err = map_creation_error(end_result);
+        if (err == GFX_ERR_UNKNOWN) { return GFX_ERR_DEVICE_LOST; }
+        return err;
+    }
+    @Nullable var vt.VkFence fence = nullptr;
+    let int32 fence_err = raw_create_fence(dev, &fence);
+    if (fence_err != GFX_ERR_NONE) {
+        raw_free_command(dev, cmd);
+        return fence_err;
+    }
+    let int32 submit_err = raw_submit_command(dev, cmd, fence);
+    if (submit_err != GFX_ERR_NONE) {
+        raw_destroy_fence(dev, fence);
+        raw_free_command(dev, cmd);
+        return submit_err;
+    }
+    let int32 wait_err = raw_wait_fence(dev, fence, 0xFFFFFFFFFFFFFFFF as uint64);
+    raw_destroy_fence(dev, fence);
+    raw_free_command(dev, cmd);
+    if (wait_err != GFX_ERR_NONE) {
+        return wait_err;
+    }
+    (*image).layout = vk_ext.GFX_VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    return GFX_ERR_NONE;
+}
+
+void function copy_bytes(borrow mut ptr uint8 dst, borrow ptr uint8 src, uint64 count) {
+    var uint64 i = 0 as uint64;
+    while (i < count) {
+        dst[i as int] = src[i as int];
+        i = i + (1 as uint64);
+    }
+}
+
+void function copy_bytes_at(
+    borrow mut ptr uint8 dst,
+    uint64 dst_offset,
+    borrow ptr uint8 src,
+    uint64 count
+) {
+    var uint64 i = 0 as uint64;
+    while (i < count) {
+        dst[(dst_offset + i) as int] = src[i as int];
+        i = i + (1 as uint64);
+    }
+}
+
+public int32 function image_upload(
+    borrow mut ptr GfxImageState state,
+    borrow ptr uint8 data,
+    uint64 size
+) {
+    if (!image_is_valid(state)) {
+        return image_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if (data == nullptr) {
+        return image_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    let uint64 width = (*state).width as uint64;
+    let uint64 height = (*state).height as uint64;
+    let uint64 bpp = image_format_bytes_per_pixel((*state).format) as uint64;
+    let uint64 required = width * height * bpp;
+    if (size != required) {
+        return image_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    let ptr void state_owner = (*state).device_owner;
+    var ptr GfxDeviceState dev = state_owner as ptr GfxDeviceState;
+    var GfxRawAllocation stage = empty_raw_allocation();
+    let int32 stage_err = raw_allocate_staging(dev, size, &stage);
+    if (stage_err != GFX_ERR_NONE) {
+        return image_fail(state, stage_err, stage.error_code);
+    }
+    var ptr uint8 stage_raw = stage.mapped as ptr uint8;
+    copy_bytes(stage_raw, data, size);
+    let int32 upload_err = image_record_upload(dev, state, stage.buffer, stage.size);
+    raw_destroy_buffer(dev, stage.buffer, stage.memory);
+    if (upload_err != GFX_ERR_NONE) {
+        return image_fail(state, upload_err, 0 as int32);
+    }
+    image_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+public int32 function image_readback(
+    borrow mut ptr GfxImageState state,
+    borrow mut ptr uint8 out_data,
+    uint64 size
+) {
+    if (!image_is_valid(state)) {
+        return image_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if (out_data == nullptr) {
+        return image_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    let uint64 width = (*state).width as uint64;
+    let uint64 height = (*state).height as uint64;
+    let uint64 bpp = image_format_bytes_per_pixel((*state).format) as uint64;
+    let uint64 required = width * height * bpp;
+    if (size != required) {
+        return image_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    let ptr void state_owner = (*state).device_owner;
+    var ptr GfxDeviceState dev = state_owner as ptr GfxDeviceState;
+    var GfxRawAllocation stage = empty_raw_allocation();
+    let int32 stage_err = raw_allocate_staging(dev, required, &stage);
+    if (stage_err != GFX_ERR_NONE) {
+        return image_fail(state, stage_err, stage.error_code);
+    }
+    @Nullable var vt.VkCommandBuffer cmd = nullptr;
+    let int32 cmd_err = raw_alloc_command(dev, &cmd);
+    if (cmd_err != GFX_ERR_NONE) {
+        raw_destroy_buffer(dev, stage.buffer, stage.memory);
+        return image_fail(state, cmd_err, 0 as int32);
+    }
+    let uint32 aspect = image_format_aspect((*state).format);
+    var uint32 src_access = 0 as uint32;
+    var uint32 src_stage = vk_ext.GFX_VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    if ((*state).layout != vk_ext.GFX_VK_IMAGE_LAYOUT_UNDEFINED) {
+        src_access = vk_ext.GFX_VK_ACCESS_MEMORY_WRITE_BIT;
+        src_stage = vk_ext.GFX_VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    }
+    raw_image_barrier(
+        dev,
+        cmd,
+        (*state).image,
+        aspect,
+        (*state).layout,
+        vk_ext.GFX_VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        src_access,
+        vk_ext.GFX_VK_ACCESS_TRANSFER_READ_BIT,
+        src_stage,
+        vk_ext.GFX_VK_PIPELINE_STAGE_TRANSFER_BIT
+    );
+    var ptr vk_ext.GfxVkBufferImageCopy region =
+        memory.allocate<vk_ext.GfxVkBufferImageCopy>(sizeof(vk_ext.GfxVkBufferImageCopy));
+    if (region == nullptr) {
+        raw_free_command(dev, cmd);
+        raw_destroy_buffer(dev, stage.buffer, stage.memory);
+        return image_fail(state, GFX_ERR_OUT_OF_MEMORY, 0 as int32);
+    }
+    region[0] = vk_ext.GfxVkBufferImageCopy {
+        bufferOffset: 0 as uint64,
+        bufferRowLength: 0 as uint32,
+        bufferImageHeight: 0 as uint32,
+        imageSubresource: vk_ext.GfxVkImageSubresourceLayers {
+            aspectMask: aspect,
+            mipLevel: 0 as uint32,
+            baseArrayLayer: 0 as uint32,
+            layerCount: 1 as uint32
+        },
+        imageOffset: vk_ext.GfxVkOffset3D {
+            x: 0 as int32,
+            y: 0 as int32,
+            z: 0 as int32
+        },
+        imageExtent: vk_ext.GfxVkExtent3D {
+            width: (*state).width as uint32,
+            height: (*state).height as uint32,
+            depth: 1 as uint32
+        }
+    };
+    let vk_ext.GfxPfnCmdCopyImageToBuffer fn_copy = dev.ext.pfn_cmd_copy_image_to_buffer;
+    fn_copy(
+        cmd,
+        (*state).image,
+        vk_ext.GFX_VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        stage.buffer,
+        1 as uint32,
+        region
+    );
+    memory.deallocate(region);
+    raw_image_barrier(
+        dev,
+        cmd,
+        (*state).image,
+        aspect,
+        vk_ext.GFX_VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        vk_ext.GFX_VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        vk_ext.GFX_VK_ACCESS_TRANSFER_READ_BIT,
+        vk_ext.GFX_VK_ACCESS_SHADER_READ_BIT,
+        vk_ext.GFX_VK_PIPELINE_STAGE_TRANSFER_BIT,
+        vk_ext.GFX_VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
+    );
+    raw_buffer_barrier(
+        dev,
+        cmd,
+        stage.buffer,
+        vk_ext.GFX_VK_ACCESS_TRANSFER_WRITE_BIT,
+        vk_ext.GFX_VK_ACCESS_HOST_READ_BIT,
+        vk_ext.GFX_VK_PIPELINE_STAGE_TRANSFER_BIT,
+        vk_ext.GFX_VK_PIPELINE_STAGE_HOST_BIT
+    );
+    let int32 wait_err = raw_submit_and_wait(dev, cmd);
+    if (wait_err == GFX_ERR_NONE) {
+        var ptr uint8 stage_raw = stage.mapped as ptr uint8;
+        read_bytes_at(out_data, stage_raw, 0 as uint64, required);
+        (*state).layout = vk_ext.GFX_VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+    raw_destroy_buffer(dev, stage.buffer, stage.memory);
+    if (wait_err != GFX_ERR_NONE) {
+        return image_fail(state, wait_err, 0 as int32);
+    }
+    image_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+// ---------------------------------------------------------------------------
+// Samplers
+// ---------------------------------------------------------------------------
+
+void function sampler_clear_error(borrow mut ptr GfxSamplerState state) {
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+int32 function sampler_fail(borrow mut ptr GfxSamplerState state, int32 kind, int32 code) {
+    (*state).error_kind = kind;
+    (*state).error_code = code;
+    return kind;
+}
+
+int32 function sampler_address_mode_vk(int32 mode) {
+    if (mode == GFX_ADDRESS_REPEAT) {
+        return vk_ext.GFX_VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    }
+    if (mode == GFX_ADDRESS_MIRRORED_REPEAT) {
+        return vk_ext.GFX_VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+    }
+    if (mode == GFX_ADDRESS_CLAMP_TO_EDGE) {
+        return vk_ext.GFX_VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    }
+    if (mode == GFX_ADDRESS_CLAMP_TO_BORDER) {
+        return vk_ext.GFX_VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+    }
+    return (0 - 1) as int32;
+}
+
+void function sampler_init_state_defaults(borrow mut ptr GfxSamplerState state, float max_anisotropy) {
+    (*state).device_owner = nullptr;
+    (*state).device = nullptr;
+    (*state).dispatch = empty_device_dispatch();
+    (*state).ext = empty_device_ext();
+    (*state).sampler = nullptr;
+    (*state).max_anisotropy = max_anisotropy;
+    (*state).alive = false;
+    (*state).destroyed = false;
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+public void function sampler_init(
+    borrow mut ptr GfxSamplerState state,
+    borrow mut ptr GfxDeviceState device,
+    int32 min_filter,
+    int32 mag_filter,
+    int32 address_u,
+    int32 address_v,
+    int32 address_w,
+    bool anisotropy_enable,
+    float max_anisotropy
+) {
+    sampler_init_state_defaults(state, 1.0 as float);
+    if (!device_is_valid(device)) {
+        sampler_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    if (min_filter < GFX_FILTER_NEAREST || min_filter > GFX_FILTER_LINEAR ||
+        mag_filter < GFX_FILTER_NEAREST || mag_filter > GFX_FILTER_LINEAR) {
+        sampler_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    let int32 mode_u = sampler_address_mode_vk(address_u);
+    let int32 mode_v = sampler_address_mode_vk(address_v);
+    let int32 mode_w = sampler_address_mode_vk(address_w);
+    if (mode_u < (0 as int32) || mode_v < (0 as int32) || mode_w < (0 as int32)) {
+        sampler_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    if (max_anisotropy <= (0.0 as float)) {
+        sampler_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    // Sampler anisotropy requires the optional samplerAnisotropy feature,
+    // which this backend has not enabled yet. Report it instead of silently
+    // ignoring the request.
+    if (anisotropy_enable) {
+        sampler_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+        return;
+    }
+
+    var ptr vk_ext.GfxVkSamplerCreateInfo info =
+        memory.allocate<vk_ext.GfxVkSamplerCreateInfo>(
+            sizeof(vk_ext.GfxVkSamplerCreateInfo)
+        );
+    if (info == nullptr) {
+        sampler_fail(state, GFX_ERR_OUT_OF_MEMORY, 0 as int32);
+        return;
+    }
+    var int32 mip_mode = vk_ext.GFX_VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    if (min_filter == GFX_FILTER_LINEAR) {
+        mip_mode = vk_ext.GFX_VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    }
+    info[0] = vk_ext.GfxVkSamplerCreateInfo {
+        sType: vk_ext.GFX_VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        pNext: nullptr,
+        flags: 0 as uint32,
+        magFilter: mag_filter,
+        minFilter: min_filter,
+        mipmapMode: mip_mode,
+        addressModeU: mode_u,
+        addressModeV: mode_v,
+        addressModeW: mode_w,
+        mipLodBias: 0.0 as float,
+        anisotropyEnable: 0 as uint32,
+        maxAnisotropy: 1.0 as float,
+        compareEnable: 0 as uint32,
+        compareOp: 0 as int32,
+        minLod: 0.0 as float,
+        maxLod: 1000.0 as float,
+        borderColor: vk_ext.GFX_VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+        unnormalizedCoordinates: 0 as uint32
+    };
+    let vk_ext.GfxPfnCreateSampler fn_create = (*device).ext.pfn_create_sampler;
+    @Nullable var vk_ext.GfxVkSampler sampler = nullptr;
+    let int32 create_result = fn_create((*device).device, info, nullptr, &sampler);
+    memory.deallocate(info);
+    if (create_result != vt.VK_SUCCESS || sampler == nullptr) {
+        let int32 err = map_creation_error(create_result);
+        if (err == GFX_ERR_UNKNOWN) {
+            sampler_fail(state, GFX_ERR_OUT_OF_MEMORY, create_result);
+        } else {
+            sampler_fail(state, err, create_result);
+        }
+        return;
+    }
+
+    (*state).device_owner = (&*device) as ptr void;
+    (*state).device = (*device).device;
+    (*state).dispatch = (*device).dispatch;
+    (*state).ext = (*device).ext;
+    (*state).sampler = sampler;
+    (*state).max_anisotropy = 1.0 as float;
+    (*state).alive = true;
+
+    (*device).live_samplers = (*device).live_samplers + (1 as int64);
+}
+
+public void function sampler_init_invalid(borrow mut ptr GfxSamplerState state) {
+    sampler_init_state_defaults(state, 1.0 as float);
+    (*state).destroyed = true;
+    (*state).error_kind = GFX_ERR_INVALID_STATE;
+}
+
+public void function sampler_destroy(borrow mut ptr GfxSamplerState state) {
+    if ((*state).destroyed) {
+        return;
+    }
+    (*state).destroyed = true;
+    (*state).alive = false;
+    let vk_ext.GfxVkSampler sampler = (*state).sampler;
+    let ptr void owner = (*state).device_owner;
+    (*state).sampler = nullptr;
+    (*state).device_owner = nullptr;
+    sampler_retire_owner(owner, sampler);
+}
+
+public bool function sampler_is_valid(borrow ptr GfxSamplerState state) {
+    return (*state).alive && !(*state).destroyed && (*state).sampler != nullptr;
+}
+
+public int32 function sampler_error_kind(borrow ptr GfxSamplerState state) {
+    return (*state).error_kind;
+}
+
+public int32 function sampler_error_code(borrow ptr GfxSamplerState state) {
+    return (*state).error_code;
+}
+
+public float function sampler_max_anisotropy(borrow ptr GfxSamplerState state) {
+    return (*state).max_anisotropy;
+}
+
+// ---------------------------------------------------------------------------
 // Byte copy helpers
 // ---------------------------------------------------------------------------
 
