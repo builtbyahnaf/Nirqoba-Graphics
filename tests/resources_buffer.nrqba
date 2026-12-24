@@ -1,0 +1,215 @@
+import nirqoba_graphics as gfx;
+
+// Buffer creation, memory-type reporting, mapping, direct host access, synced
+// uploads/downloads, staging buffers, and resource accounting.
+int function main() {
+    var int failures = 0;
+
+    var gfx.Instance instance = gfx.Instance.create();
+    var gfx.Adapter adapter = instance.request_adapter();
+    var gfx.Device device = adapter.request_device();
+    if (!device.is_valid()) {
+        print("device-invalid");
+        return 1;
+    }
+
+    let gfx.ResourceStats base = device.resource_stats();
+    if (base.live_buffers != (0 as int64)) { failures = failures + 1; }
+    if (base.live_images != (0 as int64)) { failures = failures + 1; }
+    if (base.allocated_bytes != (0 as uint64)) { failures = failures + 1; }
+    print(base.live_buffers == (0 as int64));
+    print(base.allocated_bytes == (0 as uint64));
+
+    var ptr uint8 src = memory.allocate<uint8>(64);
+    var ptr uint8 dst = memory.allocate<uint8>(64);
+    var int i = 0;
+    while (i < 64) {
+        src[i as int] = ((i * 7 + 3) % 251) as uint8;
+        dst[i as int] = 0 as uint8;
+        i = i + 1;
+    }
+
+    // Host-visible vertex buffer: explicit map/write/read and unmap.
+    let gfx.BufferDesc hv_desc =
+        gfx.buffer_desc(64 as uint64, gfx.BufferKind.Vertex, true);
+    var gfx.Buffer hv = device.create_buffer(hv_desc);
+    if (!hv.is_valid()) { failures = failures + 1; }
+    print(hv.is_valid());
+    print(hv.size() == (64 as uint64));
+    print(hv.kind() == gfx.BufferKind.Vertex);
+    print(hv.is_host_visible());
+    print(hv.memory_type_index() >= (0 as int32));
+    print(hv.memory_alignment() > (0 as uint64));
+    print(!hv.is_mapped());
+
+    if (!gfx.graphics_failed(hv.write(0 as uint64, src, 8 as uint64))) {
+        failures = failures + 1;
+    }
+    print(gfx.error_kind_name(hv.last_error().kind) == "invalid-state");
+    print(gfx.graphics_failed(hv.map()));
+    print(hv.is_valid());
+    print(hv.is_mapped());
+    print(gfx.graphics_failed(hv.map()));
+    print(gfx.graphics_failed(hv.write(0 as uint64, src, 64 as uint64)));
+    print(gfx.graphics_failed(hv.read(0 as uint64, dst, 64 as uint64)));
+    var bool eq = true;
+    i = 0;
+    while (i < 64) {
+        if (dst[i as int] != src[i as int]) { eq = false; }
+        i = i + 1;
+    }
+    print(eq);
+    if (!eq) { failures = failures + 1; }
+    print(gfx.graphics_failed(hv.write(4 as uint64, src, 16 as uint64)));
+    i = 0;
+    while (i < 64) { dst[i as int] = 0 as uint8; i = i + 1; }
+    print(gfx.graphics_failed(hv.read(4 as uint64, dst, 16 as uint64)));
+    eq = true;
+    i = 0;
+    while (i < 16) {
+        if (dst[i as int] != src[i as int]) { eq = false; }
+        i = i + 1;
+    }
+    print(eq);
+    if (!eq) { failures = failures + 1; }
+    hv.unmap();
+    print(!hv.is_mapped());
+    hv.unmap();
+    print(gfx.error_kind_name(hv.last_error().kind) == "none");
+
+    // Synced upload/download on a host-visible buffer keeps it unmapped.
+    i = 0;
+    while (i < 64) { dst[i as int] = 0 as uint8; i = i + 1; }
+    if (gfx.graphics_failed(hv.upload(src, 64 as uint64))) { failures = failures + 1; }
+    if (hv.is_mapped()) { failures = failures + 1; }
+    if (gfx.graphics_failed(hv.download(dst, 64 as uint64))) { failures = failures + 1; }
+    eq = true;
+    i = 0;
+    while (i < 64) {
+        if (dst[i as int] != src[i as int]) { eq = false; }
+        i = i + 1;
+    }
+    print(eq);
+    if (!eq) { failures = failures + 1; }
+
+    // Mapping before upload keeps the mapping alive across the copy.
+    print(gfx.graphics_failed(hv.map()));
+    if (gfx.graphics_failed(hv.write(0 as uint64, src, 64 as uint64))) {
+        failures = failures + 1;
+    }
+    if (gfx.graphics_failed(hv.upload(src, 64 as uint64))) { failures = failures + 1; }
+    print(hv.is_mapped());
+    hv.unmap();
+
+    // Device-local uniform buffer: synced staging round-trip.
+    var ptr uint8 src128 = memory.allocate<uint8>(128);
+    var ptr uint8 dst128 = memory.allocate<uint8>(128);
+    i = 0;
+    while (i < 128) {
+        src128[i as int] = ((i * 11 + 5) % 253) as uint8;
+        dst128[i as int] = 0 as uint8;
+        i = i + 1;
+    }
+    let gfx.BufferDesc dl_desc =
+        gfx.buffer_desc(128 as uint64, gfx.BufferKind.Uniform, false);
+    var gfx.Buffer dl = device.create_buffer(dl_desc);
+    if (!dl.is_valid()) { failures = failures + 1; }
+    print(dl.is_valid());
+    print(dl.kind() == gfx.BufferKind.Uniform);
+    print(dl.size() == (128 as uint64));
+    print(dl.is_device_local());
+    print(dl.memory_type_index() >= (0 as int32));
+    if (gfx.graphics_failed(dl.upload(src128, 128 as uint64))) { failures = failures + 1; }
+    if (gfx.graphics_failed(dl.download(dst128, 128 as uint64))) { failures = failures + 1; }
+    eq = true;
+    i = 0;
+    while (i < 128) {
+        if (dst128[i as int] != src128[i as int]) { eq = false; }
+        i = i + 1;
+    }
+    print(eq);
+    if (!eq) { failures = failures + 1; }
+
+    // Staging buffers are always host-visible.
+    let gfx.BufferDesc stage_desc =
+        gfx.buffer_desc(32 as uint64, gfx.BufferKind.Staging, false);
+    var gfx.Buffer stage = device.create_buffer(stage_desc);
+    if (!stage.is_valid()) { failures = failures + 1; }
+    print(stage.is_valid());
+    print(stage.kind() == gfx.BufferKind.Staging);
+    print(stage.is_host_visible());
+    print(gfx.graphics_failed(stage.map()));
+    if (gfx.graphics_failed(stage.write(0 as uint64, src, 32 as uint64))) {
+        failures = failures + 1;
+    }
+    i = 0;
+    while (i < 32) { dst[i as int] = 0 as uint8; i = i + 1; }
+    if (gfx.graphics_failed(stage.read(0 as uint64, dst, 32 as uint64))) {
+        failures = failures + 1;
+    }
+    eq = true;
+    i = 0;
+    while (i < 32) {
+        if (dst[i as int] != src[i as int]) { eq = false; }
+        i = i + 1;
+    }
+    print(eq);
+    if (!eq) { failures = failures + 1; }
+    stage.unmap();
+
+    // Stats while three buffers are alive.
+    let gfx.ResourceStats live = device.resource_stats();
+    print(live.live_buffers == (3 as int64));
+    print(live.allocation_count == (3 as int64));
+    print(live.allocated_bytes >= (224 as uint64));
+    print(live.total_allocated_bytes == live.allocated_bytes);
+    print(live.deferred_bytes == (0 as uint64));
+    if (live.live_buffers != (3 as int64)) { failures = failures + 1; }
+
+    // Explicit destroy is idempotent and frees accounting immediately.
+    let uint64 before_destroy = live.allocated_bytes;
+    hv.destroy();
+    hv.destroy();
+    print(!hv.is_valid());
+    let gfx.ResourceStats after_destroy = device.resource_stats();
+    print(after_destroy.live_buffers == (2 as int64));
+    print(after_destroy.allocated_bytes < before_destroy);
+    print(after_destroy.deferred_bytes == (0 as uint64));
+    if (!gfx.graphics_failed(hv.map())) { failures = failures + 1; }
+    print(gfx.error_kind_name(hv.last_error().kind) == "invalid-state");
+
+    dl.destroy();
+    stage.destroy();
+    let gfx.ResourceStats empty = device.resource_stats();
+    print(empty.live_buffers == (0 as int64));
+    print(empty.allocated_bytes == (0 as uint64));
+    print(empty.allocation_count == (3 as int64));
+    print(empty.total_allocated_bytes == live.total_allocated_bytes);
+    if (empty.live_buffers != (0 as int64)) { failures = failures + 1; }
+    if (empty.allocation_count != (3 as int64)) { failures = failures + 1; }
+
+    // Scope cleanup through Drop returns the live count to zero.
+    {
+        var gfx.Buffer scoped = device.create_buffer(hv_desc);
+        print(scoped.is_valid());
+        let gfx.ResourceStats scoped_stats = device.resource_stats();
+        print(scoped_stats.live_buffers == (1 as int64));
+    }
+    let gfx.ResourceStats post_scope = device.resource_stats();
+    print(post_scope.live_buffers == (0 as int64));
+    if (post_scope.live_buffers != (0 as int64)) { failures = failures + 1; }
+    print(post_scope.allocation_count == (4 as int64));
+    print(post_scope.total_allocated_bytes > empty.total_allocated_bytes);
+
+    memory.deallocate(src);
+    memory.deallocate(dst);
+    memory.deallocate(src128);
+    memory.deallocate(dst128);
+
+    device.destroy();
+    adapter.destroy();
+    instance.destroy();
+
+    print(failures == 0);
+    return failures;
+}

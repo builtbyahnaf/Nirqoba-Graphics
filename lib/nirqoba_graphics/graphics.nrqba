@@ -751,6 +751,25 @@ public class Device {
         return Queue { state: queue_state };
     }
 
+    public function create_buffer(BufferDesc desc) -> Buffer {
+        var ptr internal.GfxBufferState buffer_state =
+            memory.allocate<internal.GfxBufferState>(sizeof(internal.GfxBufferState));
+        if (buffer_state != nullptr) {
+            if (self.state != nullptr) {
+                internal.buffer_init(
+                    buffer_state,
+                    &*self.state,
+                    desc.size,
+                    desc.kind as int32,
+                    desc.host_visible
+                );
+            } else {
+                internal.buffer_init_invalid(buffer_state, desc.kind as int32);
+            }
+        }
+        return Buffer { state: buffer_state };
+    }
+
     public function wait_idle() -> GraphicsError {
         if (self.state == nullptr) {
             return invalid_state_error();
@@ -850,3 +869,130 @@ impl Drop for Surface {
         }
     }
 }
+
+public class Buffer {
+    private owned ptr internal.GfxBufferState state;
+
+    public function is_valid() -> bool {
+        return self.state != nullptr && internal.buffer_is_valid(&*self.state);
+    }
+
+    public function last_error() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        return error_from_internal(
+            internal.buffer_error_kind(&*self.state),
+            internal.buffer_error_code(&*self.state)
+        );
+    }
+
+    public function size() -> uint64 {
+        if (self.state == nullptr) {
+            return 0 as uint64;
+        }
+        return internal.buffer_size(&*self.state);
+    }
+
+    public function kind() -> BufferKind {
+        if (self.state == nullptr) {
+            return BufferKind.Vertex;
+        }
+        return buffer_kind_from_internal(internal.buffer_kind(&*self.state));
+    }
+
+    public function is_host_visible() -> bool {
+        return self.state != nullptr && internal.buffer_is_host_visible(&*self.state);
+    }
+
+    public function is_device_local() -> bool {
+        return self.state != nullptr && internal.buffer_is_device_local(&*self.state);
+    }
+
+    public function is_mapped() -> bool {
+        return self.state != nullptr && internal.buffer_is_mapped(&*self.state);
+    }
+
+    public function memory_type_index() -> int32 {
+        if (self.state == nullptr) {
+            return (0 - 1) as int32;
+        }
+        return internal.buffer_memory_type_index(&*self.state);
+    }
+
+    public function memory_alignment() -> uint64 {
+        if (self.state == nullptr) {
+            return 0 as uint64;
+        }
+        return internal.buffer_memory_alignment(&*self.state);
+    }
+
+    public function map() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.buffer_map(&*self.state);
+        return error_from_internal(kind, internal.buffer_error_code(&*self.state));
+    }
+
+    public function unmap() -> void {
+        if (self.state != nullptr) {
+            internal.buffer_unmap(&*self.state);
+        }
+    }
+
+    public function write(uint64 offset, borrow ptr uint8 data, uint64 size) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.buffer_write(&*self.state, offset, data, size);
+        return error_from_internal(kind, internal.buffer_error_code(&*self.state));
+    }
+
+    public function read(uint64 offset, borrow mut ptr uint8 out_data, uint64 size) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.buffer_read(&*self.state, offset, out_data, size);
+        return error_from_internal(kind, internal.buffer_error_code(&*self.state));
+    }
+
+    public function upload(borrow ptr uint8 data, uint64 size) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.buffer_upload(&*self.state, data, size);
+        return error_from_internal(kind, internal.buffer_error_code(&*self.state));
+    }
+
+    public function download(borrow mut ptr uint8 out_data, uint64 size) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.buffer_download(&*self.state, out_data, size);
+        return error_from_internal(kind, internal.buffer_error_code(&*self.state));
+    }
+
+    public function upload_async(borrow ptr uint8 data, uint64 size) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.buffer_upload_async(&*self.state, data, size);
+        return error_from_internal(kind, internal.buffer_error_code(&*self.state));
+    }
+
+    public function destroy() -> void {
+        if (self.state != nullptr) {
+            internal.buffer_destroy(&*self.state);
+        }
+    }
+}
+
+impl Drop for Buffer {
+    void function drop() {
+        if (self.state != nullptr) {
+            self.destroy();
+        }
+    }
+}
+

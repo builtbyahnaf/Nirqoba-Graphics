@@ -2428,3 +2428,556 @@ uint32 function buffer_usage_for_kind(int32 kind) {
     return transfer;
 }
 
+// ---------------------------------------------------------------------------
+// Buffer resources
+// ---------------------------------------------------------------------------
+
+void function buffer_set_error(borrow mut ptr GfxBufferState state, int32 kind, int32 code) {
+    (*state).error_kind = kind;
+    (*state).error_code = code;
+}
+
+void function buffer_clear_error(borrow mut ptr GfxBufferState state) {
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+int32 function buffer_fail(borrow mut ptr GfxBufferState state, int32 kind, int32 code) {
+    buffer_set_error(state, kind, code);
+    return kind;
+}
+
+public void function buffer_init(
+    borrow mut ptr GfxBufferState state,
+    borrow mut ptr GfxDeviceState device,
+    uint64 size,
+    int32 kind,
+    bool host_visible
+) {
+    (*state).device_owner = nullptr;
+    (*state).device = nullptr;
+    (*state).dispatch = empty_device_dispatch();
+    (*state).ext = empty_device_ext();
+    (*state).buffer = nullptr;
+    (*state).memory = nullptr;
+    (*state).size = size;
+    (*state).allocation_size = 0 as uint64;
+    (*state).alignment = 0 as uint64;
+    (*state).kind = kind;
+    (*state).memory_type_index = (0 - 1) as int32;
+    (*state).host_visible = false;
+    (*state).device_local = false;
+    (*state).requested_host_visible = false;
+    (*state).is_mapped = false;
+    (*state).mapped_ptr = nullptr;
+    (*state).alive = false;
+    (*state).destroyed = false;
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+
+    if (!device_is_valid(device)) {
+        buffer_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    if (kind < GFX_BUFFER_KIND_VERTEX || kind > GFX_BUFFER_KIND_STAGING) {
+        buffer_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    if (size == (0 as uint64)) {
+        buffer_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+
+    let bool want_host = host_visible || kind == GFX_BUFFER_KIND_STAGING;
+    (*state).requested_host_visible = want_host;
+    let bool want_local = !want_host;
+    let uint32 usage = buffer_usage_for_kind(kind);
+    var GfxRawAllocation raw = empty_raw_allocation();
+    let int32 err = raw_allocate_buffer(
+        device, size, usage, want_local, want_host, false, &raw
+    );
+    if (err != GFX_ERR_NONE) {
+        buffer_fail(state, err, raw.error_code);
+        return;
+    }
+
+    let uint32 flags =
+        (*device).memory_properties.memoryTypes[raw.memory_type_index].propertyFlags;
+    (*state).device_owner = (&*device) as ptr void;
+    (*state).device = (*device).device;
+    (*state).dispatch = (*device).dispatch;
+    (*state).ext = (*device).ext;
+    (*state).buffer = raw.buffer;
+    (*state).memory = raw.memory;
+    (*state).allocation_size = raw.size;
+    (*state).alignment = raw.alignment;
+    (*state).memory_type_index = raw.memory_type_index;
+    (*state).host_visible =
+        (flags & vk_ext.GFX_VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != (0 as uint32);
+    (*state).device_local =
+        (flags & vk_ext.GFX_VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != (0 as uint32);
+    (*state).alive = true;
+    (*state).is_mapped = false;
+    (*state).mapped_ptr = nullptr;
+
+    (*device).live_buffers = (*device).live_buffers + (1 as int64);
+    (*device).allocation_count = (*device).allocation_count + (1 as int64);
+    (*device).allocated_bytes = (*device).allocated_bytes + raw.size;
+    (*device).total_allocated_bytes = (*device).total_allocated_bytes + raw.size;
+}
+
+public void function buffer_init_invalid(borrow mut ptr GfxBufferState state, int32 kind) {
+    (*state).device_owner = nullptr;
+    (*state).device = nullptr;
+    (*state).dispatch = empty_device_dispatch();
+    (*state).ext = empty_device_ext();
+    (*state).buffer = nullptr;
+    (*state).memory = nullptr;
+    (*state).size = 0 as uint64;
+    (*state).allocation_size = 0 as uint64;
+    (*state).alignment = 0 as uint64;
+    (*state).kind = kind;
+    (*state).memory_type_index = (0 - 1) as int32;
+    (*state).host_visible = false;
+    (*state).device_local = false;
+    (*state).requested_host_visible = false;
+    (*state).is_mapped = false;
+    (*state).mapped_ptr = nullptr;
+    (*state).alive = false;
+    (*state).destroyed = true;
+    (*state).error_kind = GFX_ERR_INVALID_STATE;
+    (*state).error_code = 0 as int32;
+}
+
+public void function buffer_destroy(borrow mut ptr GfxBufferState state) {
+    if ((*state).destroyed) {
+        return;
+    }
+    (*state).destroyed = true;
+    (*state).alive = false;
+    let vt.VkBuffer buffer = (*state).buffer;
+    let vt.VkDeviceMemory memory = (*state).memory;
+    let uint64 bytes = (*state).allocation_size;
+    let ptr void owner = (*state).device_owner;
+    if ((*state).is_mapped && memory != nullptr && (*state).ext.pfn_unmap_memory != nullptr) {
+        let vk_ext.GfxPfnUnmapMemory fn_unmap = (*state).ext.pfn_unmap_memory;
+        fn_unmap((*state).device, memory);
+    }
+    (*state).is_mapped = false;
+    (*state).mapped_ptr = nullptr;
+    (*state).buffer = nullptr;
+    (*state).memory = nullptr;
+    (*state).device_owner = nullptr;
+
+    buffer_retire_owner(owner, buffer, memory, bytes);
+}
+
+public bool function buffer_is_valid(borrow ptr GfxBufferState state) {
+    return (*state).alive && !(*state).destroyed && (*state).buffer != nullptr;
+}
+
+public int32 function buffer_error_kind(borrow ptr GfxBufferState state) {
+    return (*state).error_kind;
+}
+
+public int32 function buffer_error_code(borrow ptr GfxBufferState state) {
+    return (*state).error_code;
+}
+
+public uint64 function buffer_size(borrow ptr GfxBufferState state) {
+    return (*state).size;
+}
+
+public int32 function buffer_kind(borrow ptr GfxBufferState state) {
+    return (*state).kind;
+}
+
+public bool function buffer_is_host_visible(borrow ptr GfxBufferState state) {
+    return (*state).host_visible;
+}
+
+public bool function buffer_is_device_local(borrow ptr GfxBufferState state) {
+    return (*state).device_local;
+}
+
+public bool function buffer_is_mapped(borrow ptr GfxBufferState state) {
+    return (*state).is_mapped;
+}
+
+public int32 function buffer_memory_type_index(borrow ptr GfxBufferState state) {
+    return (*state).memory_type_index;
+}
+
+public uint64 function buffer_memory_alignment(borrow ptr GfxBufferState state) {
+    return (*state).alignment;
+}
+
+public int32 function buffer_map(borrow mut ptr GfxBufferState state) {
+    if (!buffer_is_valid(state)) {
+        return buffer_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if (!(*state).host_visible) {
+        return buffer_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+    }
+    if ((*state).is_mapped) {
+        buffer_clear_error(state);
+        return GFX_ERR_NONE;
+    }
+    @Nullable var ptr void mapped = nullptr;
+    let vk_ext.GfxPfnMapMemory fn_map = (*state).ext.pfn_map_memory;
+    let int32 map_result = fn_map(
+        (*state).device,
+        (*state).memory,
+        0 as uint64,
+        (*state).allocation_size,
+        0 as uint32,
+        (&mapped) as ptr void
+    );
+    if (map_result != vt.VK_SUCCESS || mapped == nullptr) {
+        let int32 err = map_creation_error(map_result);
+        if (err == GFX_ERR_UNKNOWN) {
+            buffer_fail(state, GFX_ERR_OUT_OF_MEMORY, map_result);
+            return GFX_ERR_OUT_OF_MEMORY;
+        }
+        return buffer_fail(state, err, map_result);
+    }
+    (*state).mapped_ptr = mapped;
+    (*state).is_mapped = true;
+    buffer_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+public void function buffer_unmap(borrow mut ptr GfxBufferState state) {
+    if (!buffer_is_valid(state)) {
+        return;
+    }
+    if (!(*state).is_mapped) {
+        return;
+    }
+    let vk_ext.GfxPfnUnmapMemory fn_unmap = (*state).ext.pfn_unmap_memory;
+    fn_unmap((*state).device, (*state).memory);
+    (*state).is_mapped = false;
+    (*state).mapped_ptr = nullptr;
+    buffer_clear_error(state);
+}
+
+int32 function buffer_validate_range(
+    borrow mut ptr GfxBufferState state,
+    uint64 offset,
+    uint64 size,
+    borrow ptr uint8 data
+) {
+    if (!buffer_is_valid(state)) {
+        return buffer_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if (data == nullptr || size == (0 as uint64)) {
+        return buffer_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if (offset > (*state).size || size > (*state).size - offset) {
+        return buffer_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    return GFX_ERR_NONE;
+}
+
+public int32 function buffer_write(
+    borrow mut ptr GfxBufferState state,
+    uint64 offset,
+    borrow ptr uint8 data,
+    uint64 size
+) {
+    let int32 range_err = buffer_validate_range(state, offset, size, data);
+    if (range_err != GFX_ERR_NONE) {
+        return range_err;
+    }
+    if (!(*state).host_visible) {
+        return buffer_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+    }
+    if (!(*state).is_mapped) {
+        return buffer_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    var ptr uint8 base = (*state).mapped_ptr as ptr uint8;
+    copy_bytes_at(base, offset, data, size);
+    buffer_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+public int32 function buffer_read(
+    borrow mut ptr GfxBufferState state,
+    uint64 offset,
+    borrow mut ptr uint8 out_data,
+    uint64 size
+) {
+    if (!buffer_is_valid(state)) {
+        return buffer_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if (out_data == nullptr || size == (0 as uint64)) {
+        return buffer_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if (offset > (*state).size || size > (*state).size - offset) {
+        return buffer_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if (!(*state).host_visible) {
+        return buffer_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+    }
+    if (!(*state).is_mapped) {
+        return buffer_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    var ptr uint8 base = (*state).mapped_ptr as ptr uint8;
+    read_bytes_at(out_data, base, offset, size);
+    buffer_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+// Copies host data into a mapped staging allocation and records a buffer copy.
+// On success `cmd` is ended and ready to submit; the caller owns cleanup.
+int32 function buffer_record_staging_copy(
+    borrow mut ptr GfxDeviceState dev,
+    vt.VkBuffer staging,
+    uint64 staging_offset,
+    vt.VkBuffer dst,
+    uint64 dst_offset,
+    uint64 size,
+    borrow mut ptr vt.VkCommandBuffer out_cmd
+) {
+    @Nullable var vt.VkCommandBuffer cmd = nullptr;
+    let int32 cmd_err = raw_alloc_command(dev, &cmd);
+    if (cmd_err != GFX_ERR_NONE) {
+        return cmd_err;
+    }
+    raw_buffer_barrier(
+        dev,
+        cmd,
+        staging,
+        vk_ext.GFX_VK_ACCESS_HOST_WRITE_BIT,
+        vk_ext.GFX_VK_ACCESS_TRANSFER_READ_BIT,
+        vk_ext.GFX_VK_PIPELINE_STAGE_HOST_BIT,
+        vk_ext.GFX_VK_PIPELINE_STAGE_TRANSFER_BIT
+    );
+    var ptr vk_ext.GfxVkBufferCopy region =
+        memory.allocate<vk_ext.GfxVkBufferCopy>(sizeof(vk_ext.GfxVkBufferCopy));
+    if (region == nullptr) {
+        raw_free_command(dev, cmd);
+        return GFX_ERR_OUT_OF_MEMORY;
+    }
+    region[0] = vk_ext.GfxVkBufferCopy {
+        srcOffset: staging_offset,
+        dstOffset: dst_offset,
+        size: size
+    };
+    let vk_ext.GfxPfnCmdCopyBuffer fn_copy = (*dev).ext.pfn_cmd_copy_buffer;
+    fn_copy(cmd, staging, dst, 1 as uint32, region);
+    memory.deallocate(region);
+    raw_buffer_barrier(
+        dev,
+        cmd,
+        dst,
+        vk_ext.GFX_VK_ACCESS_TRANSFER_WRITE_BIT,
+        vk_ext.GFX_VK_ACCESS_MEMORY_READ_BIT,
+        vk_ext.GFX_VK_PIPELINE_STAGE_TRANSFER_BIT,
+        vk_ext.GFX_VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
+    );
+    out_cmd[0] = cmd;
+    return GFX_ERR_NONE;
+}
+
+public int32 function buffer_upload(
+    borrow mut ptr GfxBufferState state,
+    borrow ptr uint8 data,
+    uint64 size
+) {
+    let int32 range_err = buffer_validate_range(state, 0 as uint64, size, data);
+    if (range_err != GFX_ERR_NONE) {
+        return range_err;
+    }
+    if ((*state).host_visible) {
+        var bool temporary_map = false;
+        if (!(*state).is_mapped) {
+            let int32 map_err = buffer_map(state);
+            if (map_err != GFX_ERR_NONE) {
+                return map_err;
+            }
+            temporary_map = true;
+        }
+        var ptr uint8 base = (*state).mapped_ptr as ptr uint8;
+        copy_bytes_at(base, 0 as uint64, data, size);
+        if (temporary_map) {
+            buffer_unmap(state);
+        }
+        buffer_clear_error(state);
+        return GFX_ERR_NONE;
+    }
+
+    let ptr void state_owner = (*state).device_owner;
+    var ptr GfxDeviceState dev = state_owner as ptr GfxDeviceState;
+    var GfxRawAllocation stage = empty_raw_allocation();
+    let int32 stage_err = raw_allocate_staging(dev, size, &stage);
+    if (stage_err != GFX_ERR_NONE) {
+        return buffer_fail(state, stage_err, stage.error_code);
+    }
+    var ptr uint8 stage_raw = stage.mapped as ptr uint8;
+    copy_bytes(stage_raw, data, size);
+    @Nullable var vt.VkCommandBuffer cmd = nullptr;
+    let int32 rec_err = buffer_record_staging_copy(
+        dev, stage.buffer, 0 as uint64, (*state).buffer, 0 as uint64, size, &cmd
+    );
+    if (rec_err != GFX_ERR_NONE) {
+        raw_destroy_buffer(dev, stage.buffer, stage.memory);
+        return buffer_fail(state, rec_err, 0 as int32);
+    }
+    let int32 wait_err = raw_submit_and_wait(dev, cmd);
+    raw_destroy_buffer(dev, stage.buffer, stage.memory);
+    if (wait_err != GFX_ERR_NONE) {
+        return buffer_fail(state, wait_err, 0 as int32);
+    }
+    buffer_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+public int32 function buffer_upload_async(
+    borrow mut ptr GfxBufferState state,
+    borrow ptr uint8 data,
+    uint64 size
+) {
+    let int32 range_err = buffer_validate_range(state, 0 as uint64, size, data);
+    if (range_err != GFX_ERR_NONE) {
+        return range_err;
+    }
+    // A buffer requested as device-local uses a real staged GPU transfer even
+    // when the selected memory type happens to be host-visible (integrated
+    // GPUs), so completion is always fence-tracked. Explicitly host-visible
+    // buffers (including Staging) complete synchronously through the mapping.
+    if ((*state).host_visible && (*state).requested_host_visible) {
+        var bool temporary_map = false;
+        if (!(*state).is_mapped) {
+            let int32 map_err = buffer_map(state);
+            if (map_err != GFX_ERR_NONE) {
+                return map_err;
+            }
+            temporary_map = true;
+        }
+        var ptr uint8 base = (*state).mapped_ptr as ptr uint8;
+        copy_bytes_at(base, 0 as uint64, data, size);
+        if (temporary_map) {
+            buffer_unmap(state);
+        }
+        buffer_clear_error(state);
+        return GFX_ERR_NONE;
+    }
+
+    let ptr void state_owner = (*state).device_owner;
+    var ptr GfxDeviceState dev = state_owner as ptr GfxDeviceState;
+    var GfxRawAllocation stage = empty_raw_allocation();
+    let int32 stage_err = raw_allocate_staging(dev, size, &stage);
+    if (stage_err != GFX_ERR_NONE) {
+        return buffer_fail(state, stage_err, stage.error_code);
+    }
+    var ptr uint8 stage_raw = stage.mapped as ptr uint8;
+    copy_bytes(stage_raw, data, size);
+    @Nullable var vt.VkCommandBuffer cmd = nullptr;
+    let int32 rec_err = buffer_record_staging_copy(
+        dev, stage.buffer, 0 as uint64, (*state).buffer, 0 as uint64, size, &cmd
+    );
+    if (rec_err != GFX_ERR_NONE) {
+        raw_destroy_buffer(dev, stage.buffer, stage.memory);
+        return buffer_fail(state, rec_err, 0 as int32);
+    }
+    let int32 enqueue_err = raw_submit_and_enqueue(
+        dev, cmd, stage.buffer, stage.memory
+    );
+    if (enqueue_err != GFX_ERR_NONE) {
+        return buffer_fail(state, enqueue_err, 0 as int32);
+    }
+    buffer_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+public int32 function buffer_download(
+    borrow mut ptr GfxBufferState state,
+    borrow mut ptr uint8 out_data,
+    uint64 size
+) {
+    if (!buffer_is_valid(state)) {
+        return buffer_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if (out_data == nullptr || size == (0 as uint64)) {
+        return buffer_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if (size > (*state).size) {
+        return buffer_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if ((*state).host_visible) {
+        var bool temporary_map = false;
+        if (!(*state).is_mapped) {
+            let int32 map_err = buffer_map(state);
+            if (map_err != GFX_ERR_NONE) {
+                return map_err;
+            }
+            temporary_map = true;
+        }
+        var ptr uint8 base = (*state).mapped_ptr as ptr uint8;
+        read_bytes_at(out_data, base, 0 as uint64, size);
+        if (temporary_map) {
+            buffer_unmap(state);
+        }
+        buffer_clear_error(state);
+        return GFX_ERR_NONE;
+    }
+
+    let ptr void state_owner = (*state).device_owner;
+    var ptr GfxDeviceState dev = state_owner as ptr GfxDeviceState;
+    var GfxRawAllocation stage = empty_raw_allocation();
+    let int32 stage_err = raw_allocate_staging(dev, size, &stage);
+    if (stage_err != GFX_ERR_NONE) {
+        return buffer_fail(state, stage_err, stage.error_code);
+    }
+    @Nullable var vt.VkCommandBuffer cmd = nullptr;
+    let int32 cmd_err = raw_alloc_command(dev, &cmd);
+    if (cmd_err != GFX_ERR_NONE) {
+        raw_destroy_buffer(dev, stage.buffer, stage.memory);
+        return buffer_fail(state, cmd_err, 0 as int32);
+    }
+    raw_buffer_barrier(
+        dev,
+        cmd,
+        (*state).buffer,
+        vk_ext.GFX_VK_ACCESS_MEMORY_WRITE_BIT,
+        vk_ext.GFX_VK_ACCESS_TRANSFER_READ_BIT,
+        vk_ext.GFX_VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        vk_ext.GFX_VK_PIPELINE_STAGE_TRANSFER_BIT
+    );
+    var ptr vk_ext.GfxVkBufferCopy region =
+        memory.allocate<vk_ext.GfxVkBufferCopy>(sizeof(vk_ext.GfxVkBufferCopy));
+    if (region == nullptr) {
+        raw_free_command(dev, cmd);
+        raw_destroy_buffer(dev, stage.buffer, stage.memory);
+        return buffer_fail(state, GFX_ERR_OUT_OF_MEMORY, 0 as int32);
+    }
+    region[0] = vk_ext.GfxVkBufferCopy {
+        srcOffset: 0 as uint64,
+        dstOffset: 0 as uint64,
+        size: size
+    };
+    let vk_ext.GfxPfnCmdCopyBuffer fn_copy = (*dev).ext.pfn_cmd_copy_buffer;
+    fn_copy(cmd, (*state).buffer, stage.buffer, 1 as uint32, region);
+    memory.deallocate(region);
+    raw_buffer_barrier(
+        dev,
+        cmd,
+        stage.buffer,
+        vk_ext.GFX_VK_ACCESS_TRANSFER_WRITE_BIT,
+        vk_ext.GFX_VK_ACCESS_HOST_READ_BIT,
+        vk_ext.GFX_VK_PIPELINE_STAGE_TRANSFER_BIT,
+        vk_ext.GFX_VK_PIPELINE_STAGE_HOST_BIT
+    );
+    let int32 wait_err = raw_submit_and_wait(dev, cmd);
+    if (wait_err == GFX_ERR_NONE) {
+        var ptr uint8 stage_raw = stage.mapped as ptr uint8;
+        read_bytes_at(out_data, stage_raw, 0 as uint64, size);
+    }
+    raw_destroy_buffer(dev, stage.buffer, stage.memory);
+    if (wait_err != GFX_ERR_NONE) {
+        return buffer_fail(state, wait_err, 0 as int32);
+    }
+    buffer_clear_error(state);
+    return GFX_ERR_NONE;
+}
