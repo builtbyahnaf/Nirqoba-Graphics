@@ -1,12 +1,100 @@
 module mesh;
 
 // nirqoba_graphics.mesh - vertex/index data and mesh upload helpers.
+// A Mesh owns host-visible vertex and (optionally) index buffers created
+// from caller data; vertex layout descriptions describe how the buffers are
+// read by pipelines.
 
 import nirqoba_graphics as gfx;
 
 public type GraphicsError = gfx.GraphicsError;
 public type ErrorKind = gfx.ErrorKind;
+public type Mesh = gfx.Mesh;
+public type VertexLayoutDesc = gfx.VertexLayoutDesc;
+public type VertexAttributeDesc = gfx.VertexAttributeDesc;
+public type VertexBindingDesc = gfx.VertexBindingDesc;
+public type VertexFormat = gfx.VertexFormat;
+public type PrimitiveTopology = gfx.PrimitiveTopology;
+public type IndexType = gfx.IndexType;
+public type CullMode = gfx.CullMode;
+public type FrontFace = gfx.FrontFace;
 
 public int32 function mesh_module_version() {
-    return 1 as int32;
+    return 2 as int32;
+}
+
+public VertexLayoutDesc function default_vertex_layout_desc() {
+    return gfx.default_vertex_layout_desc();
+}
+
+// Size in bytes of one attribute in the given format, or 0 when invalid.
+public uint32 function vertex_format_size(VertexFormat format) {
+    return gfx.vertex_format_size(format);
+}
+
+public void function vertex_layout_add_attribute(
+    borrow mut ptr VertexLayoutDesc desc,
+    uint32 location,
+    VertexFormat format,
+    uint32 offset
+) {
+    gfx.vertex_layout_add_attribute(desc, location, format, offset);
+}
+
+public bool function vertex_layout_is_valid(VertexLayoutDesc desc) {
+    return gfx.vertex_layout_is_valid(desc);
+}
+
+public VertexLayoutDesc function vertex_layout_position() {
+    return gfx.vertex_layout_position();
+}
+
+public VertexLayoutDesc function vertex_layout_position_color() {
+    return gfx.vertex_layout_position_color();
+}
+
+public VertexLayoutDesc function vertex_layout_position_uv() {
+    return gfx.vertex_layout_position_uv();
+}
+
+public VertexLayoutDesc function vertex_layout_position_uv_normal() {
+    return gfx.vertex_layout_position_uv_normal();
+}
+
+public Mesh function create_mesh(
+    borrow ptr gfx.Device device,
+    borrow ptr uint8 vertex_data,
+    uint32 vertex_count,
+    uint32 vertex_stride,
+    PrimitiveTopology topology
+) {
+    return gfx.Mesh.create(
+        device, vertex_data, vertex_count, vertex_stride, topology
+    );
+}
+
+public Mesh function create_indexed_mesh(
+    borrow ptr gfx.Device device,
+    borrow ptr uint8 vertex_data,
+    uint32 vertex_count,
+    uint32 vertex_stride,
+    borrow ptr uint8 index_data,
+    uint32 index_count,
+    IndexType index_type,
+    PrimitiveTopology topology
+) {
+    return gfx.Mesh.create_indexed(
+        device,
+        vertex_data,
+        vertex_count,
+        vertex_stride,
+        index_data,
+        index_count,
+        index_type,
+        topology
+    );
+}
+
+public Mesh function create_quad_mesh(borrow ptr gfx.Device device) {
+    return gfx.create_quad_mesh(device);
 }

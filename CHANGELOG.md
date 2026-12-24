@@ -232,6 +232,51 @@ uses its own release version, independent of the Nirqoba compiler version.
   hazards, cycles, duplicate collapsing, deterministic ordering, transition
   planning and ordering, invalidation/recompilation, failure handling, and
   teardown.
+- Vertex layout descriptions: `VertexLayoutDesc`,
+  `default_vertex_layout_desc`, `vertex_format_size`,
+  `vertex_layout_add_attribute`, and `vertex_layout_is_valid`, with presets
+  `vertex_layout_position`, `vertex_layout_position_color`,
+  `vertex_layout_position_uv`, and `vertex_layout_position_uv_normal`.
+  `pipeline_desc_apply_vertex_layout` copies a layout's binding and
+  attributes into a `PipelineDesc`.
+- Mesh abstraction: `Mesh` (`Mesh.create` for non-indexed and
+  `Mesh.create_indexed` for Uint16/Uint32 indexed geometry) owns host-visible
+  vertex and index buffers, validates its inputs before allocating, rolls back
+  on partial failure, and exposes `bind`, `draw`, `draw_instanced`, and
+  geometry queries. `create_quad_mesh(device)` builds a unit-quad mesh.
+- Material abstraction: `Material` (`Material.create` and
+  `Material.create_textured`) owns a 32-byte uniform buffer, an RGBA8 albedo
+  texture, sampler, bind group layout, pipeline layout (128-byte push constant
+  range), and bind group. `Material.set_params` rewrites the uniform buffer
+  and `Material.set_albedo` uploads new pixels; `Material.bind` binds the
+  material's group at set 0, and `Material.create_pipeline` builds a
+  graphics pipeline against that material's layout. Each material owns its
+  layout, so a pipeline is only bindable with the material that created it.
+- Material parameter packing: `MaterialParams` (`base_color`, `roughness`,
+  `metallic`, `emissive`), `default_material_params`,
+  `material_params_write`, `mat4_write`, and `vec4_write`.
+- Scene and sprite draw helpers: `scene_mvp`,
+  `scene_write_push_constants`, `scene_write_camera_model`,
+  `quad_2d_matrix`, `sprite_write_push_constants`, and
+  `draw_scene_mesh(encoder, pipeline, mesh, material, camera, model)`, which
+  binds the material, mesh, and push constants and draws one instance.
+- Built-in SPIR-V shaders assembled by `tools/make_spirv.py`:
+  `tests/shaders/material.frag.spv` (albedo x base color, ambient 0.25 plus
+  0.75 Lambert against a fixed light at +Z, additive emissive),
+  `tests/shaders/sprite.vert.spv`, and `tests/shaders/sprite.frag.spv`
+  (albedo x tint). Roughness and metallic are stored in the uniform buffer for
+  custom shaders; the built-in shader does not use them.
+- `nirqoba_graphics.mesh` and `nirqoba_graphics.material` are now module
+  version 2 and re-export `Mesh`, `Material`, `MaterialParams`, the vertex
+  layout helpers, and wrappers `create_quad_mesh`, `create_textured_material`,
+  and `draw_scene_mesh`.
+- Phase 6 mesh/material validation: `tests/mesh_material.nrqba` runs 199
+  checks covering vertex layout helpers and pipeline application, parameter
+  and matrix packing, mesh validation, rollback, and destruction, material
+  validation, rollback, parameter and albedo updates, pipeline creation with
+  shader-stage checks, offscreen scene rendering with lit, textured,
+  emissive, indexed, instanced, and sprite draws, cross-material binding
+  rejection, destroyed-handle behavior, and resource statistics.
 
 ### Fixed
 

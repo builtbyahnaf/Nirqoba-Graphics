@@ -82,6 +82,27 @@ int function main() {
     ngr.graph_pass_desc_set_color(&pass_desc, 0 as int32);
     print(pass_desc.color_attachment);
 
+    let gmesh.VertexLayoutDesc layout = gmesh.vertex_layout_position();
+    print(layout.stride);
+    print(layout.attribute_count);
+    print(gmesh.vertex_format_size(gfx.VertexFormat.Float32x3));
+    print(gmesh.vertex_layout_is_valid(layout));
+    let gmesh.VertexLayoutDesc uv_normal_layout =
+        gmesh.vertex_layout_position_uv_normal();
+    print(uv_normal_layout.stride);
+    print(uv_normal_layout.attribute_count);
+    let gmesh.VertexLayoutDesc empty_layout = gmesh.default_vertex_layout_desc();
+    print(empty_layout.attribute_count);
+    let gmesh.VertexLayoutDesc uv_layout = gmesh.vertex_layout_position_uv();
+    print(uv_layout.stride);
+    let gmesh.VertexLayoutDesc color_layout = gmesh.vertex_layout_position_color();
+    print(color_layout.stride);
+
+    let gmat.MaterialParams mp = gmat.default_material_params();
+    print(mp.metallic);
+    print(mp.roughness);
+    print(mp.base_color.w);
+
     print(vk.is_compiled_in());
     print(vk.backend_name());
     return 0;
@@ -103,4 +124,16 @@ bool function render_target_alias_is_valid(ngr.RenderTarget target) {
 // type; no device is created in this test.
 bool function render_graph_alias_is_valid(ngr.RenderGraph graph) {
     return graph.is_valid();
+}
+
+// Compile-time check that the mesh module re-exports the Mesh handle type;
+// no device is created in this test.
+bool function mesh_alias_is_valid(gmesh.Mesh mesh) {
+    return mesh.is_valid();
+}
+
+// Compile-time check that the material module re-exports the Material handle
+// type; no device is created in this test.
+bool function material_alias_is_valid(gmat.Material material) {
+    return material.is_valid();
 }

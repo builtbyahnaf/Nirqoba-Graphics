@@ -678,6 +678,297 @@ def build_mesh_fragment():
     return b.finish(w)
 
 
+def build_material_fragment():
+    """Fragment shader for the Material uniform layout.
+
+    Set 0 binding 0 is a combined image sampler (albedo), set 0 binding 1 is a
+    uniform block holding two vec4s: `base_color` at byte offset 0 and
+    `extras` (roughness, metallic, emissive, 1.0 packed as x, y, z, w) at byte
+    offset 16. Inputs are location 0 uv and location 1 normal.
+
+    Lighting uses the constant direction (0, 0, 1):
+    base = albedo.rgb * base_color.rgb
+    shaded = base * (0.25 + 0.75 * max(dot(n, l), 0))
+    rgb = shaded + base * extras.z
+    alpha = albedo.a * base_color.a
+    """
+    b = Builder()
+    void_t = b.add_type(OP_TYPE_VOID)
+    uint_t = b.add_type(OP_TYPE_INT, 32, 0)
+    float_t = b.add_type(OP_TYPE_FLOAT, 32)
+    vec2_t = b.add_type(OP_TYPE_VECTOR, float_t, 2)
+    vec3_t = b.add_type(OP_TYPE_VECTOR, float_t, 3)
+    vec4_t = b.add_type(OP_TYPE_VECTOR, float_t, 4)
+    image_t = b.add_type(OP_TYPE_IMAGE, float_t, 1, 0, 0, 0, 1, 1)
+    sampled_t = b.add_type(OP_TYPE_SAMPLED_IMAGE, image_t)
+    ptr_uc_sampled = b.add_type(OP_TYPE_POINTER, SC_UNIFORM_CONSTANT, sampled_t)
+    block_t = b.add_type(OP_TYPE_STRUCT, vec4_t, vec4_t)
+    ptr_ub_block = b.add_type(OP_TYPE_POINTER, SC_UNIFORM, block_t)
+    ptr_ub_vec4 = b.add_type(OP_TYPE_POINTER, SC_UNIFORM, vec4_t)
+    ptr_in_vec2 = b.add_type(OP_TYPE_POINTER, SC_INPUT, vec2_t)
+    ptr_in_vec3 = b.add_type(OP_TYPE_POINTER, SC_INPUT, vec3_t)
+    ptr_out_vec4 = b.add_type(OP_TYPE_POINTER, SC_OUTPUT, vec4_t)
+    fn_t = b.add_type(OP_TYPE_FUNCTION, void_t)
+
+    c_zero_u = b.add_const(uint_t, 0)
+    c_one_u = b.add_const(uint_t, 1)
+    c_zero = b.add_const(float_t, f32(0.0))
+    c_ambient = b.add_const(float_t, f32(0.25))
+    c_diffuse = b.add_const(float_t, f32(0.75))
+    c_lz = b.add_const(float_t, f32(1.0))
+    light_dir = b.add_const_composite(vec3_t, c_zero, c_zero, c_lz)
+
+    tex = b.add_variable(ptr_uc_sampled, SC_UNIFORM_CONSTANT)
+    b.decorate(tex, DEC_DESCRIPTOR_SET, 0)
+    b.decorate(tex, DEC_BINDING, 0)
+    params = b.add_variable(ptr_ub_block, SC_UNIFORM)
+    b.decorate(params, DEC_DESCRIPTOR_SET, 0)
+    b.decorate(params, DEC_BINDING, 1)
+    b.decorate(block_t, DEC_BLOCK)
+    b.member_decorate(block_t, 0, DEC_OFFSET, 0)
+    b.member_decorate(block_t, 1, DEC_OFFSET, 16)
+    in_uv = b.add_variable(ptr_in_vec2, SC_INPUT)
+    b.decorate(in_uv, DEC_LOCATION, 0)
+    in_normal = b.add_variable(ptr_in_vec3, SC_INPUT)
+    b.decorate(in_normal, DEC_LOCATION, 1)
+    out_color = b.add_variable(ptr_out_vec4, SC_OUTPUT)
+    b.decorate(out_color, DEC_LOCATION, 0)
+
+    glsl = b.import_ext_inst("GLSL.std.450")
+
+    fn_id = b.new_id()
+    b.entry_point(
+        EM_FRAGMENT, fn_id, "main",
+        [tex, params, in_uv, in_normal, out_color],
+    )
+    b.execution_mode(fn_id, EXEC_ORIGIN_UPPER_LEFT)
+
+    w = []
+    w += inst(OP_FUNCTION, void_t, fn_id, 0, fn_t)
+    w += inst(OP_LABEL, b.new_id())
+
+    uv = b.new_id()
+    emit_load(w, vec2_t, uv, in_uv)
+    combined = b.new_id()
+    emit_load(w, sampled_t, combined, tex)
+    albedo = b.new_id()
+    w += inst(OP_IMAGE_SAMPLE_IMPLICIT_LOD, vec4_t, albedo, combined, uv)
+
+    normal = b.new_id()
+    emit_load(w, vec3_t, normal, in_normal)
+    ndl = b.new_id()
+    w += inst(OP_DOT, float_t, ndl, normal, light_dir)
+    lit = b.new_id()
+    w += inst(OP_EXT_INST, float_t, lit, glsl, GLSL_FMAX, ndl, c_zero)
+    scaled = b.new_id()
+    w += inst(OP_FMUL, float_t, scaled, lit, c_diffuse)
+    shade = b.new_id()
+    w += inst(OP_FADD, float_t, shade, scaled, c_ambient)
+
+    ar = b.new_id()
+    emit_extract(w, float_t, ar, albedo, 0)
+    ag = b.new_id()
+    emit_extract(w, float_t, ag, albedo, 1)
+    ab = b.new_id()
+    emit_extract(w, float_t, ab, albedo, 2)
+    aa = b.new_id()
+    emit_extract(w, float_t, aa, albedo, 3)
+    albedo_rgb = b.new_id()
+    w += inst(OP_COMPOSITE_CONSTRUCT, vec3_t, albedo_rgb, ar, ag, ab)
+
+    base_ptr = b.new_id()
+    w += inst(OP_ACCESS_CHAIN, ptr_ub_vec4, base_ptr, params, c_zero_u)
+    base_color = b.new_id()
+    emit_load(w, vec4_t, base_color, base_ptr)
+    br = b.new_id()
+    emit_extract(w, float_t, br, base_color, 0)
+    bg = b.new_id()
+    emit_extract(w, float_t, bg, base_color, 1)
+    bb = b.new_id()
+    emit_extract(w, float_t, bb, base_color, 2)
+    ba = b.new_id()
+    emit_extract(w, float_t, ba, base_color, 3)
+    base_rgb = b.new_id()
+    w += inst(OP_COMPOSITE_CONSTRUCT, vec3_t, base_rgb, br, bg, bb)
+
+    base = b.new_id()
+    w += inst(OP_FMUL, vec3_t, base, albedo_rgb, base_rgb)
+    shaded = b.new_id()
+    w += inst(OP_VECTOR_TIMES_SCALAR, vec3_t, shaded, base, shade)
+
+    extras_ptr = b.new_id()
+    w += inst(OP_ACCESS_CHAIN, ptr_ub_vec4, extras_ptr, params, c_one_u)
+    extras = b.new_id()
+    emit_load(w, vec4_t, extras, extras_ptr)
+    emissive = b.new_id()
+    emit_extract(w, float_t, emissive, extras, 2)
+    em = b.new_id()
+    w += inst(OP_VECTOR_TIMES_SCALAR, vec3_t, em, base, emissive)
+    rgb = b.new_id()
+    w += inst(OP_FADD, vec3_t, rgb, shaded, em)
+
+    cr = b.new_id()
+    emit_extract(w, float_t, cr, rgb, 0)
+    cg = b.new_id()
+    emit_extract(w, float_t, cg, rgb, 1)
+    cb = b.new_id()
+    emit_extract(w, float_t, cb, rgb, 2)
+    alpha = b.new_id()
+    w += inst(OP_FMUL, float_t, alpha, aa, ba)
+    color = b.new_id()
+    w += inst(OP_COMPOSITE_CONSTRUCT, vec4_t, color, cr, cg, cb, alpha)
+    w += inst(OP_STORE, out_color, color)
+    w += inst(OP_RETURN)
+    w += inst(OP_FUNCTION_END)
+    return b.finish(w)
+
+
+def build_sprite_vertex():
+    """Vertex shader for 2D sprites.
+
+    Inputs: location 0 vec3 position, location 1 vec2 uv. Push constants: a
+    column-major `mat4 transform` at offset 0 and `vec4 tint` at offset 64.
+    Outputs: location 0 vec2 uv and the built-in clip position
+    `transform * vec4(pos, 1)` (the transform maps positions straight into
+    clip space, so no projection is applied).
+    """
+    b = Builder()
+    void_t = b.add_type(OP_TYPE_VOID)
+    uint_t = b.add_type(OP_TYPE_INT, 32, 0)
+    float_t = b.add_type(OP_TYPE_FLOAT, 32)
+    vec2_t = b.add_type(OP_TYPE_VECTOR, float_t, 2)
+    vec3_t = b.add_type(OP_TYPE_VECTOR, float_t, 3)
+    vec4_t = b.add_type(OP_TYPE_VECTOR, float_t, 4)
+    mat4_t = b.add_type(OP_TYPE_MATRIX, vec4_t, 4)
+    block_t = b.add_type(OP_TYPE_STRUCT, mat4_t, vec4_t)
+    ptr_pc_block = b.add_type(OP_TYPE_POINTER, SC_PUSH_CONSTANT, block_t)
+    ptr_pc_mat4 = b.add_type(OP_TYPE_POINTER, SC_PUSH_CONSTANT, mat4_t)
+    ptr_in_vec3 = b.add_type(OP_TYPE_POINTER, SC_INPUT, vec3_t)
+    ptr_in_vec2 = b.add_type(OP_TYPE_POINTER, SC_INPUT, vec2_t)
+    ptr_out_vec2 = b.add_type(OP_TYPE_POINTER, SC_OUTPUT, vec2_t)
+    ptr_out_vec4 = b.add_type(OP_TYPE_POINTER, SC_OUTPUT, vec4_t)
+    fn_t = b.add_type(OP_TYPE_FUNCTION, void_t)
+
+    c_zero_u = b.add_const(uint_t, 0)
+    c_one_f = b.add_const(float_t, f32(1.0))
+
+    block = b.add_variable(ptr_pc_block, SC_PUSH_CONSTANT)
+    b.decorate(block_t, DEC_BLOCK)
+    b.member_decorate(block_t, 0, DEC_COL_MAJOR)
+    b.member_decorate(block_t, 0, DEC_MATRIX_STRIDE, 16)
+    b.member_decorate(block_t, 0, DEC_OFFSET, 0)
+    b.member_decorate(block_t, 1, DEC_OFFSET, 64)
+
+    in_pos = b.add_variable(ptr_in_vec3, SC_INPUT)
+    b.decorate(in_pos, DEC_LOCATION, 0)
+    in_uv = b.add_variable(ptr_in_vec2, SC_INPUT)
+    b.decorate(in_uv, DEC_LOCATION, 1)
+    out_uv = b.add_variable(ptr_out_vec2, SC_OUTPUT)
+    b.decorate(out_uv, DEC_LOCATION, 0)
+    gl_pos = b.add_variable(ptr_out_vec4, SC_OUTPUT)
+    b.decorate(gl_pos, DEC_BUILTIN, BI_POSITION)
+
+    fn_id = b.new_id()
+    b.entry_point(
+        EM_VERTEX, fn_id, "main",
+        [block, in_pos, in_uv, out_uv, gl_pos],
+    )
+
+    w = []
+    w += inst(OP_FUNCTION, void_t, fn_id, 0, fn_t)
+    w += inst(OP_LABEL, b.new_id())
+    pos = b.new_id()
+    emit_load(w, vec3_t, pos, in_pos)
+    uv = b.new_id()
+    emit_load(w, vec2_t, uv, in_uv)
+    px = b.new_id()
+    emit_extract(w, float_t, px, pos, 0)
+    py = b.new_id()
+    emit_extract(w, float_t, py, pos, 1)
+    pz = b.new_id()
+    emit_extract(w, float_t, pz, pos, 2)
+    pos4 = b.new_id()
+    w += inst(OP_COMPOSITE_CONSTRUCT, vec4_t, pos4, px, py, pz, c_one_f)
+    xform_ptr = b.new_id()
+    w += inst(OP_ACCESS_CHAIN, ptr_pc_mat4, xform_ptr, block, c_zero_u)
+    xform = b.new_id()
+    emit_load(w, mat4_t, xform, xform_ptr)
+    clip = b.new_id()
+    w += inst(OP_MATRIX_TIMES_VECTOR, vec4_t, clip, xform, pos4)
+    w += inst(OP_STORE, gl_pos, clip)
+    w += inst(OP_STORE, out_uv, uv)
+    w += inst(OP_RETURN)
+    w += inst(OP_FUNCTION_END)
+    return b.finish(w)
+
+
+def build_sprite_fragment():
+    """Fragment shader for 2D sprites.
+
+    Samples a combined image sampler (set 0, binding 0) at input location 0 uv
+    and multiplies it componentwise by the push-constant `vec4 tint` at byte
+    offset 64 (push constant block: mat4 transform at 0, vec4 tint at 64).
+    """
+    b = Builder()
+    void_t = b.add_type(OP_TYPE_VOID)
+    uint_t = b.add_type(OP_TYPE_INT, 32, 0)
+    float_t = b.add_type(OP_TYPE_FLOAT, 32)
+    vec2_t = b.add_type(OP_TYPE_VECTOR, float_t, 2)
+    vec4_t = b.add_type(OP_TYPE_VECTOR, float_t, 4)
+    mat4_t = b.add_type(OP_TYPE_MATRIX, vec4_t, 4)
+    image_t = b.add_type(OP_TYPE_IMAGE, float_t, 1, 0, 0, 0, 1, 1)
+    sampled_t = b.add_type(OP_TYPE_SAMPLED_IMAGE, image_t)
+    ptr_uc_sampled = b.add_type(OP_TYPE_POINTER, SC_UNIFORM_CONSTANT, sampled_t)
+    block_t = b.add_type(OP_TYPE_STRUCT, mat4_t, vec4_t)
+    ptr_pc_block = b.add_type(OP_TYPE_POINTER, SC_PUSH_CONSTANT, block_t)
+    ptr_pc_vec4 = b.add_type(OP_TYPE_POINTER, SC_PUSH_CONSTANT, vec4_t)
+    ptr_in_vec2 = b.add_type(OP_TYPE_POINTER, SC_INPUT, vec2_t)
+    ptr_out_vec4 = b.add_type(OP_TYPE_POINTER, SC_OUTPUT, vec4_t)
+    fn_t = b.add_type(OP_TYPE_FUNCTION, void_t)
+
+    c_one_u = b.add_const(uint_t, 1)
+
+    tex = b.add_variable(ptr_uc_sampled, SC_UNIFORM_CONSTANT)
+    b.decorate(tex, DEC_DESCRIPTOR_SET, 0)
+    b.decorate(tex, DEC_BINDING, 0)
+    block = b.add_variable(ptr_pc_block, SC_PUSH_CONSTANT)
+    b.decorate(block_t, DEC_BLOCK)
+    b.member_decorate(block_t, 0, DEC_COL_MAJOR)
+    b.member_decorate(block_t, 0, DEC_MATRIX_STRIDE, 16)
+    b.member_decorate(block_t, 0, DEC_OFFSET, 0)
+    b.member_decorate(block_t, 1, DEC_OFFSET, 64)
+    in_uv = b.add_variable(ptr_in_vec2, SC_INPUT)
+    b.decorate(in_uv, DEC_LOCATION, 0)
+    out_color = b.add_variable(ptr_out_vec4, SC_OUTPUT)
+    b.decorate(out_color, DEC_LOCATION, 0)
+
+    fn_id = b.new_id()
+    b.entry_point(
+        EM_FRAGMENT, fn_id, "main", [tex, block, in_uv, out_color]
+    )
+    b.execution_mode(fn_id, EXEC_ORIGIN_UPPER_LEFT)
+
+    w = []
+    w += inst(OP_FUNCTION, void_t, fn_id, 0, fn_t)
+    w += inst(OP_LABEL, b.new_id())
+    uv = b.new_id()
+    emit_load(w, vec2_t, uv, in_uv)
+    combined = b.new_id()
+    emit_load(w, sampled_t, combined, tex)
+    albedo = b.new_id()
+    w += inst(OP_IMAGE_SAMPLE_IMPLICIT_LOD, vec4_t, albedo, combined, uv)
+    tint_ptr = b.new_id()
+    w += inst(OP_ACCESS_CHAIN, ptr_pc_vec4, tint_ptr, block, c_one_u)
+    tint = b.new_id()
+    emit_load(w, vec4_t, tint, tint_ptr)
+    color = b.new_id()
+    w += inst(OP_FMUL, vec4_t, color, albedo, tint)
+    w += inst(OP_STORE, out_color, color)
+    w += inst(OP_RETURN)
+    w += inst(OP_FUNCTION_END)
+    return b.finish(w)
+
+
 def to_bytes(words):
     return b"".join(struct.pack("<I", w & 0xFFFFFFFF) for w in words)
 
@@ -697,6 +988,9 @@ def main():
         "uniform.frag.spv": build_block_fragment(SC_UNIFORM, 0, 0),
         "push.frag.spv": build_block_fragment(SC_PUSH_CONSTANT, 0, 0),
         "texture.frag.spv": build_texture_fragment(),
+        "material.frag.spv": build_material_fragment(),
+        "sprite.vert.spv": build_sprite_vertex(),
+        "sprite.frag.spv": build_sprite_fragment(),
         "unsupported_stage.spv": build_fullscreen_vertex(False, 3),
     }
     for name, words in modules.items():

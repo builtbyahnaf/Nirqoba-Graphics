@@ -1,12 +1,44 @@
 module material;
 
 // nirqoba_graphics.material - material descriptions and parameter binding.
+// A Material owns an albedo texture and sampler, a uniform buffer holding the
+// packed parameters, and a bound descriptor set at set 0.
 
 import nirqoba_graphics as gfx;
 
 public type GraphicsError = gfx.GraphicsError;
 public type ErrorKind = gfx.ErrorKind;
+public type Material = gfx.Material;
+public type MaterialParams = gfx.MaterialParams;
 
 public int32 function material_module_version() {
-    return 1 as int32;
+    return 2 as int32;
+}
+
+public MaterialParams function default_material_params() {
+    return gfx.default_material_params();
+}
+
+// Creates a material with a 1x1 white albedo texture and the default sampler.
+public Material function create_material(
+    borrow ptr gfx.Device device,
+    MaterialParams params
+) {
+    return gfx.Material.create(device, params);
+}
+
+// Creates a material backed by caller-supplied RGBA8 pixels; byte_count must
+// equal width * height * 4.
+public Material function create_textured_material(
+    borrow ptr gfx.Device device,
+    MaterialParams params,
+    borrow ptr uint8 pixels,
+    uint64 byte_count,
+    int32 width,
+    int32 height,
+    gfx.SamplerDesc sampler
+) {
+    return gfx.Material.create_textured(
+        device, params, pixels, byte_count, width, height, sampler
+    );
 }

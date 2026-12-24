@@ -10999,3 +10999,834 @@ public GfxGraphTransition function render_graph_transition(
     }
     return (*state).transitions[index as int];
 }
+
+
+// ---------------------------------------------------------------------------
+// Meshes and materials
+// ---------------------------------------------------------------------------
+// A Mesh owns a host-visible vertex buffer and, when indexed, an index buffer.
+// A Material owns a 32-byte uniform buffer, a 1x1 or caller-supplied albedo
+// texture, a bind group layout, a pipeline layout, and a bound descriptor set.
+// Both combine all native state in one block so a handle owns a single
+// root-owned allocation.
+
+public const uint64 GFX_MATERIAL_UNIFORM_BYTES = 32;
+public const uint32 GFX_MATERIAL_PUSH_CONSTANT_BYTES = 128;
+
+public struct GfxMaterialParamsOut {
+    public float base_r;
+    public float base_g;
+    public float base_b;
+    public float base_a;
+    public float metallic;
+    public float roughness;
+    public float emissive;
+}
+
+// --- Mesh state ---
+
+public struct GfxMeshState {
+    public ptr void device_owner;
+    public vt.VkDevice device;
+    public GfxBufferState vertex_buffer;
+    public GfxBufferState index_buffer;
+    public uint32 vertex_count;
+    public uint32 index_count;
+    public uint32 vertex_stride;
+    public int32 index_type;
+    public int32 topology;
+    public bool indexed;
+    public bool alive;
+    public bool destroyed;
+    public int32 error_kind;
+    public int32 error_code;
+}
+
+int32 function mesh_fail(borrow mut ptr GfxMeshState state, int32 kind, int32 code) {
+    (*state).error_kind = kind;
+    (*state).error_code = code;
+    return kind;
+}
+
+void function mesh_clear_error(borrow mut ptr GfxMeshState state) {
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+void function mesh_reset_fields(borrow mut ptr GfxMeshState state) {
+    (*state).device_owner = nullptr;
+    (*state).device = nullptr;
+    (*state).vertex_count = 0 as uint32;
+    (*state).index_count = 0 as uint32;
+    (*state).vertex_stride = 0 as uint32;
+    (*state).index_type = GFX_VK_INDEX_TYPE_UINT16;
+    (*state).topology = GFX_TOPOLOGY_TRIANGLE_LIST;
+    (*state).indexed = false;
+    (*state).alive = false;
+    (*state).destroyed = false;
+    mesh_clear_error(state);
+    // Mark embedded buffer states destroyed until an initializer takes them
+    // over, so destroy() after a failed create is a no-op.
+    (*state).vertex_buffer.device_owner = nullptr;
+    (*state).vertex_buffer.device = nullptr;
+    (*state).vertex_buffer.buffer = nullptr;
+    (*state).vertex_buffer.memory = nullptr;
+    (*state).vertex_buffer.alive = false;
+    (*state).vertex_buffer.destroyed = true;
+    (*state).vertex_buffer.is_mapped = false;
+    (*state).vertex_buffer.mapped_ptr = nullptr;
+    (*state).index_buffer.device_owner = nullptr;
+    (*state).index_buffer.device = nullptr;
+    (*state).index_buffer.buffer = nullptr;
+    (*state).index_buffer.memory = nullptr;
+    (*state).index_buffer.alive = false;
+    (*state).index_buffer.destroyed = true;
+    (*state).index_buffer.is_mapped = false;
+    (*state).index_buffer.mapped_ptr = nullptr;
+}
+
+public void function mesh_init_invalid(borrow mut ptr GfxMeshState state) {
+    mesh_reset_fields(state);
+    (*state).destroyed = true;
+    (*state).error_kind = GFX_ERR_INVALID_STATE;
+}
+
+void function mesh_release_buffers(borrow mut ptr GfxMeshState state) {
+    var ptr GfxBufferState vbuf = &(*state).vertex_buffer;
+    var ptr GfxBufferState ibuf = &(*state).index_buffer;
+    buffer_destroy(vbuf);
+    buffer_destroy(ibuf);
+}
+
+void function mesh_rollback(borrow mut ptr GfxMeshState state, int32 kind, int32 code) {
+    mesh_release_buffers(state);
+    (*state).alive = false;
+    (*state).destroyed = true;
+    mesh_fail(state, kind, code);
+}
+
+bool function mesh_topology_is_valid(int32 topology) {
+    return topology >= GFX_TOPOLOGY_TRIANGLE_LIST &&
+        topology <= GFX_TOPOLOGY_POINT_LIST;
+}
+
+bool function mesh_index_type_is_valid(int32 index_type) {
+    return index_type == GFX_VK_INDEX_TYPE_UINT16 ||
+        index_type == GFX_VK_INDEX_TYPE_UINT32;
+}
+
+void function mesh_init(
+    borrow mut ptr GfxMeshState state,
+    borrow mut ptr GfxDeviceState device,
+    borrow ptr uint8 vertex_data,
+    uint32 vertex_count,
+    uint32 vertex_stride,
+    int32 topology
+) {
+    mesh_reset_fields(state);
+    if (!device_is_valid(device)) {
+        mesh_rollback(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    if (vertex_data == nullptr || vertex_count == (0 as uint32) ||
+        vertex_stride == (0 as uint32) || !mesh_topology_is_valid(topology)) {
+        mesh_rollback(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    let uint64 vertex_bytes =
+        (vertex_count as uint64) * (vertex_stride as uint64);
+    var ptr GfxBufferState vbuf = &(*state).vertex_buffer;
+    buffer_init(vbuf, device, vertex_bytes, GFX_BUFFER_KIND_VERTEX, true);
+    if (!buffer_is_valid(vbuf)) {
+        mesh_rollback(state, buffer_error_kind(vbuf), buffer_error_code(vbuf));
+        return;
+    }
+    let int32 upload_err = buffer_upload(vbuf, vertex_data, vertex_bytes);
+    if (upload_err != GFX_ERR_NONE) {
+        mesh_rollback(state, upload_err, buffer_error_code(vbuf));
+        return;
+    }
+    (*state).device_owner = (&*device) as ptr void;
+    (*state).device = (*device).device;
+    (*state).vertex_count = vertex_count;
+    (*state).index_count = 0 as uint32;
+    (*state).vertex_stride = vertex_stride;
+    (*state).index_type = GFX_VK_INDEX_TYPE_UINT16;
+    (*state).topology = topology;
+    (*state).indexed = false;
+    (*state).alive = true;
+    (*state).destroyed = false;
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+void function mesh_init_indexed(
+    borrow mut ptr GfxMeshState state,
+    borrow mut ptr GfxDeviceState device,
+    borrow ptr uint8 vertex_data,
+    uint32 vertex_count,
+    uint32 vertex_stride,
+    borrow ptr uint8 index_data,
+    uint32 index_count,
+    int32 index_type,
+    int32 topology
+) {
+    mesh_reset_fields(state);
+    if (!device_is_valid(device)) {
+        mesh_rollback(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    if (vertex_data == nullptr || vertex_count == (0 as uint32) ||
+        vertex_stride == (0 as uint32) || index_data == nullptr ||
+        index_count == (0 as uint32) || !mesh_index_type_is_valid(index_type) ||
+        !mesh_topology_is_valid(topology)) {
+        mesh_rollback(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    let uint64 vertex_bytes =
+        (vertex_count as uint64) * (vertex_stride as uint64);
+    var uint64 index_stride = 2 as uint64;
+    if (index_type == GFX_VK_INDEX_TYPE_UINT32) {
+        index_stride = 4 as uint64;
+    }
+    let uint64 index_bytes = (index_count as uint64) * index_stride;
+
+    var ptr GfxBufferState vbuf = &(*state).vertex_buffer;
+    buffer_init(vbuf, device, vertex_bytes, GFX_BUFFER_KIND_VERTEX, true);
+    if (!buffer_is_valid(vbuf)) {
+        mesh_rollback(state, buffer_error_kind(vbuf), buffer_error_code(vbuf));
+        return;
+    }
+    let int32 v_upload = buffer_upload(vbuf, vertex_data, vertex_bytes);
+    if (v_upload != GFX_ERR_NONE) {
+        mesh_rollback(state, v_upload, buffer_error_code(vbuf));
+        return;
+    }
+    var ptr GfxBufferState ibuf = &(*state).index_buffer;
+    buffer_init(ibuf, device, index_bytes, GFX_BUFFER_KIND_INDEX, true);
+    if (!buffer_is_valid(ibuf)) {
+        mesh_rollback(state, buffer_error_kind(ibuf), buffer_error_code(ibuf));
+        return;
+    }
+    let int32 i_upload = buffer_upload(ibuf, index_data, index_bytes);
+    if (i_upload != GFX_ERR_NONE) {
+        mesh_rollback(state, i_upload, buffer_error_code(ibuf));
+        return;
+    }
+    (*state).device_owner = (&*device) as ptr void;
+    (*state).device = (*device).device;
+    (*state).vertex_count = vertex_count;
+    (*state).index_count = index_count;
+    (*state).vertex_stride = vertex_stride;
+    (*state).index_type = index_type;
+    (*state).topology = topology;
+    (*state).indexed = true;
+    (*state).alive = true;
+    (*state).destroyed = false;
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+public void function mesh_destroy(borrow mut ptr GfxMeshState state) {
+    if ((*state).destroyed) {
+        return;
+    }
+    mesh_release_buffers(state);
+    (*state).alive = false;
+    (*state).destroyed = true;
+    mesh_clear_error(state);
+}
+
+public bool function mesh_is_valid(borrow ptr GfxMeshState state) {
+    var ptr GfxBufferState vbuf = &(*state).vertex_buffer;
+    if (!(*state).alive || (*state).destroyed || !buffer_is_valid(vbuf)) {
+        return false;
+    }
+    if ((*state).indexed) {
+        var ptr GfxBufferState ibuf = &(*state).index_buffer;
+        if (!buffer_is_valid(ibuf)) {
+            return false;
+        }
+    }
+    return handle_device_live((*state).device_owner, (*state).device);
+}
+
+public int32 function mesh_error_kind(borrow ptr GfxMeshState state) {
+    return (*state).error_kind;
+}
+
+public int32 function mesh_error_code(borrow ptr GfxMeshState state) {
+    return (*state).error_code;
+}
+
+public uint32 function mesh_vertex_count(borrow ptr GfxMeshState state) {
+    return (*state).vertex_count;
+}
+
+public uint32 function mesh_index_count(borrow ptr GfxMeshState state) {
+    return (*state).index_count;
+}
+
+public uint32 function mesh_vertex_stride(borrow ptr GfxMeshState state) {
+    return (*state).vertex_stride;
+}
+
+public int32 function mesh_topology(borrow ptr GfxMeshState state) {
+    return (*state).topology;
+}
+
+public int32 function mesh_index_type(borrow ptr GfxMeshState state) {
+    return (*state).index_type;
+}
+
+public bool function mesh_indexed(borrow ptr GfxMeshState state) {
+    return (*state).indexed;
+}
+
+public int32 function mesh_bind(
+    borrow mut ptr GfxMeshState state,
+    borrow mut ptr GfxCommandEncoderState encoder,
+    uint32 vertex_binding
+) {
+    if (encoder == nullptr) {
+        return GFX_ERR_INVALID_STATE;
+    }
+    if (!mesh_is_valid(state)) {
+        return command_encoder_fail(encoder, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*state).device != (*encoder).device ||
+        (*state).device_owner != (*encoder).device_owner) {
+        return command_encoder_fail(encoder, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    var ptr GfxBufferState vbuf = &(*state).vertex_buffer;
+    let int32 v_err = command_encoder_bind_vertex_buffer(
+        encoder, vertex_binding, vbuf, 0 as uint64
+    );
+    if (v_err != GFX_ERR_NONE) {
+        return v_err;
+    }
+    if ((*state).indexed) {
+        var ptr GfxBufferState ibuf = &(*state).index_buffer;
+        let int32 i_err = command_encoder_bind_index_buffer(
+            encoder, ibuf, 0 as uint64, (*state).index_type
+        );
+        if (i_err != GFX_ERR_NONE) {
+            return i_err;
+        }
+    }
+    return GFX_ERR_NONE;
+}
+
+public int32 function mesh_draw(
+    borrow mut ptr GfxMeshState state,
+    borrow mut ptr GfxCommandEncoderState encoder,
+    uint32 vertex_binding,
+    uint32 instance_count
+) {
+    if (encoder == nullptr) {
+        return GFX_ERR_INVALID_STATE;
+    }
+    if (instance_count == (0 as uint32)) {
+        return command_encoder_fail(encoder, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    let int32 bind_err = mesh_bind(state, encoder, vertex_binding);
+    if (bind_err != GFX_ERR_NONE) {
+        return bind_err;
+    }
+    if ((*state).indexed) {
+        return command_encoder_draw_indexed(
+            encoder,
+            (*state).index_count,
+            instance_count,
+            0 as uint32,
+            0 as int32,
+            0 as uint32
+        );
+    }
+    return command_encoder_draw(
+        encoder,
+        (*state).vertex_count,
+        instance_count,
+        0 as uint32,
+        0 as uint32
+    );
+}
+
+// --- Material state ---
+
+public struct GfxMaterialState {
+    public ptr void device_owner;
+    public vt.VkDevice device;
+    public GfxBufferState uniform_buffer;
+    public GfxTextureState albedo;
+    public GfxBindGroupLayoutState bind_group_layout;
+    public GfxPipelineLayoutState pipeline_layout;
+    public GfxBindGroupState bind_group;
+    public float[8] params;
+    public int32 width;
+    public int32 height;
+    public bool alive;
+    public bool destroyed;
+    public int32 error_kind;
+    public int32 error_code;
+}
+
+int32 function material_fail(
+    borrow mut ptr GfxMaterialState state,
+    int32 kind,
+    int32 code
+) {
+    (*state).error_kind = kind;
+    (*state).error_code = code;
+    return kind;
+}
+
+void function material_clear_error(borrow mut ptr GfxMaterialState state) {
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+void function material_reset_fields(borrow mut ptr GfxMaterialState state) {
+    (*state).device_owner = nullptr;
+    (*state).device = nullptr;
+    var int i = 0;
+    while (i < 8) {
+        (*state).params[i] = 0.0 as float;
+        i = i + 1;
+    }
+    (*state).width = 0 as int32;
+    (*state).height = 0 as int32;
+    (*state).alive = false;
+    (*state).destroyed = false;
+    material_clear_error(state);
+
+    // Embedded sub-states are marked destroyed until an initializer takes each
+    // one over, so release after a partial failure only touches live objects.
+    (*state).uniform_buffer.device_owner = nullptr;
+    (*state).uniform_buffer.device = nullptr;
+    (*state).uniform_buffer.buffer = nullptr;
+    (*state).uniform_buffer.memory = nullptr;
+    (*state).uniform_buffer.alive = false;
+    (*state).uniform_buffer.destroyed = true;
+    (*state).uniform_buffer.is_mapped = false;
+    (*state).uniform_buffer.mapped_ptr = nullptr;
+
+    var ptr GfxTextureState tex = &(*state).albedo;
+    texture_reset_fields(tex);
+    (*tex).destroyed = true;
+
+    var ptr GfxBindGroupLayoutState bgl = &(*state).bind_group_layout;
+    bind_group_layout_reset(bgl);
+    (*bgl).destroyed = true;
+
+    var ptr GfxPipelineLayoutState pl = &(*state).pipeline_layout;
+    pipeline_layout_reset(pl);
+    (*pl).destroyed = true;
+
+    var ptr GfxBindGroupState bg = &(*state).bind_group;
+    bind_group_reset(bg);
+    (*bg).destroyed = true;
+}
+
+public void function material_init_invalid(borrow mut ptr GfxMaterialState state) {
+    material_reset_fields(state);
+    (*state).destroyed = true;
+    (*state).error_kind = GFX_ERR_INVALID_STATE;
+}
+
+void function material_release_objects(borrow mut ptr GfxMaterialState state) {
+    var ptr GfxBindGroupState bg = &(*state).bind_group;
+    var ptr GfxPipelineLayoutState pl = &(*state).pipeline_layout;
+    var ptr GfxBindGroupLayoutState bgl = &(*state).bind_group_layout;
+    var ptr GfxTextureState tex = &(*state).albedo;
+    var ptr GfxBufferState ubuf = &(*state).uniform_buffer;
+    bind_group_destroy(bg);
+    pipeline_layout_destroy(pl);
+    bind_group_layout_destroy(bgl);
+    texture_destroy(tex);
+    buffer_destroy(ubuf);
+}
+
+void function material_rollback(
+    borrow mut ptr GfxMaterialState state,
+    int32 kind,
+    int32 code
+) {
+    material_release_objects(state);
+    (*state).alive = false;
+    (*state).destroyed = true;
+    material_fail(state, kind, code);
+}
+
+int32 function material_write_uniform(borrow mut ptr GfxMaterialState state) {
+    var ptr GfxBufferState ubuf = &(*state).uniform_buffer;
+    var ptr float tmp = memory.allocate<float>(GFX_MATERIAL_UNIFORM_BYTES);
+    if (tmp == nullptr) {
+        return GFX_ERR_OUT_OF_MEMORY;
+    }
+    var int i = 0;
+    while (i < 8) {
+        tmp[i] = (*state).params[i];
+        i = i + 1;
+    }
+    var ptr uint8 bytes = tmp as ptr uint8;
+    let int32 err = buffer_upload(ubuf, bytes, GFX_MATERIAL_UNIFORM_BYTES);
+    if (err != GFX_ERR_NONE) {
+        return err;
+    }
+    return GFX_ERR_NONE;
+}
+
+public void function material_init(
+    borrow mut ptr GfxMaterialState state,
+    borrow mut ptr GfxDeviceState device,
+    float base_r,
+    float base_g,
+    float base_b,
+    float base_a,
+    float metallic,
+    float roughness,
+    float emissive,
+    borrow ptr uint8 pixels,
+    uint64 byte_count,
+    int32 width,
+    int32 height,
+    int32 min_filter,
+    int32 mag_filter,
+    int32 address_u,
+    int32 address_v,
+    int32 address_w,
+    bool anisotropy_enable,
+    float max_anisotropy
+) {
+    material_reset_fields(state);
+    if (!device_is_valid(device)) {
+        material_rollback(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    let uint64 expected_bytes =
+        (width as uint64) * (height as uint64) * (4 as uint64);
+    if (pixels == nullptr || width < (1 as int32) || height < (1 as int32) ||
+        byte_count != expected_bytes) {
+        material_rollback(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+
+    (*state).params[0] = base_r;
+    (*state).params[1] = base_g;
+    (*state).params[2] = base_b;
+    (*state).params[3] = base_a;
+    (*state).params[4] = roughness;
+    (*state).params[5] = metallic;
+    (*state).params[6] = emissive;
+    (*state).params[7] = 1.0 as float;
+    (*state).width = width;
+    (*state).height = height;
+
+    var ptr GfxBufferState ubuf = &(*state).uniform_buffer;
+    buffer_init(
+        ubuf, device, GFX_MATERIAL_UNIFORM_BYTES, GFX_BUFFER_KIND_UNIFORM, true
+    );
+    if (!buffer_is_valid(ubuf)) {
+        material_rollback(state, buffer_error_kind(ubuf), buffer_error_code(ubuf));
+        return;
+    }
+    let int32 u_err = material_write_uniform(state);
+    if (u_err != GFX_ERR_NONE) {
+        material_rollback(state, u_err, buffer_error_code(ubuf));
+        return;
+    }
+
+    var ptr GfxTextureState tex = &(*state).albedo;
+    texture_init(
+        tex,
+        device,
+        width,
+        height,
+        1 as int32,
+        GFX_IMAGE_FORMAT_RGBA8_UNORM,
+        pixels,
+        byte_count,
+        min_filter,
+        mag_filter,
+        address_u,
+        address_v,
+        address_w,
+        anisotropy_enable,
+        max_anisotropy
+    );
+    if (!texture_is_valid(tex)) {
+        material_rollback(state, texture_error_kind(tex), texture_error_code(tex));
+        return;
+    }
+
+    var GfxBindGroupLayoutIn input = empty_bind_group_layout_in();
+    input.binding_count = 2 as int32;
+    input.bindings[0] = GfxBindingIn {
+        binding: 0 as uint32,
+        kind: GFX_DESCRIPTOR_KIND_COMBINED_IMAGE_SAMPLER,
+        stage: GFX_SHADER_STAGE_FRAGMENT
+    };
+    input.bindings[1] = GfxBindingIn {
+        binding: 1 as uint32,
+        kind: GFX_DESCRIPTOR_KIND_UNIFORM_BUFFER,
+        stage: GFX_SHADER_STAGE_FRAGMENT
+    };
+    var ptr GfxBindGroupLayoutState bgl = &(*state).bind_group_layout;
+    bind_group_layout_init(bgl, device, &input);
+    if (!bind_group_layout_is_valid(bgl)) {
+        material_rollback(
+            state, bind_group_layout_error_kind(bgl), bind_group_layout_error_code(bgl)
+        );
+        return;
+    }
+
+    var ptr GfxPipelineLayoutState pl = &(*state).pipeline_layout;
+    pipeline_layout_init_1(pl, device, bgl, GFX_MATERIAL_PUSH_CONSTANT_BYTES);
+    if (!pipeline_layout_is_valid(pl)) {
+        material_rollback(
+            state, pipeline_layout_error_kind(pl), pipeline_layout_error_code(pl)
+        );
+        return;
+    }
+
+    var ptr GfxBindGroupState bg = &(*state).bind_group;
+    bind_group_init(bg, device, pl, 0 as uint32);
+    if (!bind_group_is_valid(bg)) {
+        material_rollback(
+            state, bind_group_error_kind(bg), bind_group_error_code(bg)
+        );
+        return;
+    }
+
+    var ptr GfxImageViewState view = &(*tex).view;
+    var ptr GfxSamplerState samp = &(*tex).sampler;
+    let int32 img_err = bind_group_update_image_sampler(
+        bg, 0 as uint32, view, samp
+    );
+    if (img_err != GFX_ERR_NONE) {
+        material_rollback(state, img_err, bind_group_error_code(bg));
+        return;
+    }
+    let int32 buf_err = bind_group_update_buffer(
+        bg, 1 as uint32, ubuf, 0 as uint64, GFX_MATERIAL_UNIFORM_BYTES
+    );
+    if (buf_err != GFX_ERR_NONE) {
+        material_rollback(state, buf_err, bind_group_error_code(bg));
+        return;
+    }
+
+    (*state).device_owner = (&*device) as ptr void;
+    (*state).device = (*device).device;
+    (*state).alive = true;
+    (*state).destroyed = false;
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+public void function material_destroy(borrow mut ptr GfxMaterialState state) {
+    if ((*state).destroyed) {
+        return;
+    }
+    material_release_objects(state);
+    (*state).alive = false;
+    (*state).destroyed = true;
+    material_clear_error(state);
+}
+
+public bool function material_is_valid(borrow ptr GfxMaterialState state) {
+    if (!(*state).alive || (*state).destroyed) {
+        return false;
+    }
+    var ptr GfxBufferState ubuf = &(*state).uniform_buffer;
+    var ptr GfxTextureState tex = &(*state).albedo;
+    var ptr GfxBindGroupLayoutState bgl = &(*state).bind_group_layout;
+    var ptr GfxPipelineLayoutState pl = &(*state).pipeline_layout;
+    var ptr GfxBindGroupState bg = &(*state).bind_group;
+    if (!buffer_is_valid(ubuf) || !texture_is_valid(tex) ||
+        !bind_group_layout_is_valid(bgl) || !pipeline_layout_is_valid(pl) ||
+        !bind_group_is_valid(bg)) {
+        return false;
+    }
+    return handle_device_live((*state).device_owner, (*state).device);
+}
+
+public int32 function material_error_kind(borrow ptr GfxMaterialState state) {
+    return (*state).error_kind;
+}
+
+public int32 function material_error_code(borrow ptr GfxMaterialState state) {
+    return (*state).error_code;
+}
+
+public GfxMaterialParamsOut function material_params(borrow ptr GfxMaterialState state) {
+    return GfxMaterialParamsOut {
+        base_r: (*state).params[0],
+        base_g: (*state).params[1],
+        base_b: (*state).params[2],
+        base_a: (*state).params[3],
+        metallic: (*state).params[5],
+        roughness: (*state).params[4],
+        emissive: (*state).params[6]
+    };
+}
+
+public int32 function material_width(borrow ptr GfxMaterialState state) {
+    return (*state).width;
+}
+
+public int32 function material_height(borrow ptr GfxMaterialState state) {
+    return (*state).height;
+}
+
+public int32 function material_set_params(
+    borrow mut ptr GfxMaterialState state,
+    float base_r,
+    float base_g,
+    float base_b,
+    float base_a,
+    float metallic,
+    float roughness,
+    float emissive
+) {
+    if (!material_is_valid(state)) {
+        return material_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    (*state).params[0] = base_r;
+    (*state).params[1] = base_g;
+    (*state).params[2] = base_b;
+    (*state).params[3] = base_a;
+    (*state).params[4] = roughness;
+    (*state).params[5] = metallic;
+    (*state).params[6] = emissive;
+    (*state).params[7] = 1.0 as float;
+    let int32 err = material_write_uniform(state);
+    if (err != GFX_ERR_NONE) {
+        var ptr GfxBufferState ubuf = &(*state).uniform_buffer;
+        return material_fail(state, err, buffer_error_code(ubuf));
+    }
+    material_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+public int32 function material_set_albedo(
+    borrow mut ptr GfxMaterialState state,
+    borrow ptr uint8 pixels,
+    uint64 byte_count
+) {
+    if (!material_is_valid(state)) {
+        return material_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    var ptr GfxImageState img = &(*state).albedo.image;
+    let int32 err = image_upload(img, pixels, byte_count);
+    if (err != GFX_ERR_NONE) {
+        return material_fail(state, err, image_error_code(img));
+    }
+    material_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+public int32 function material_bind(
+    borrow mut ptr GfxMaterialState state,
+    borrow mut ptr GfxCommandEncoderState encoder
+) {
+    if (encoder == nullptr) {
+        return GFX_ERR_INVALID_STATE;
+    }
+    if (!material_is_valid(state)) {
+        return command_encoder_fail(encoder, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*state).device != (*encoder).device ||
+        (*state).device_owner != (*encoder).device_owner) {
+        return command_encoder_fail(encoder, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    var ptr GfxBindGroupState bg = &(*state).bind_group;
+    return command_encoder_bind_group(encoder, 0 as uint32, bg);
+}
+
+public void function material_pipeline_init(
+    borrow mut ptr GfxPipelineState state,
+    borrow mut ptr GfxDeviceState device,
+    borrow ptr GfxMaterialState material,
+    borrow ptr GfxShaderState vertex_shader,
+    borrow ptr GfxShaderState fragment_shader,
+    borrow ptr GfxPipelineDescIn desc
+) {
+    pipeline_reset(state);
+    if (!device_is_valid(device) || !material_is_valid(material)) {
+        pipeline_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    if ((*material).device != (*device).device) {
+        pipeline_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    var GfxPipelineCacheState transient_cache = GfxPipelineCacheState {
+        device_owner: nullptr,
+        device: nullptr,
+        dispatch: empty_device_dispatch(),
+        ext: empty_device_ext(),
+        cache: nullptr,
+        alive: false,
+        destroyed: false,
+        error_kind: GFX_ERR_NONE,
+        error_code: 0 as int32
+    };
+    pipeline_cache_init(&transient_cache, device);
+    if (!pipeline_cache_is_valid(&transient_cache)) {
+        let int32 kind = pipeline_cache_error_kind(&transient_cache);
+        let int32 code = pipeline_cache_error_code(&transient_cache);
+        pipeline_cache_destroy(&transient_cache);
+        pipeline_fail(state, kind, code);
+        return;
+    }
+    var ptr GfxPipelineLayoutState pl = &(*material).pipeline_layout;
+    pipeline_build(
+        state, device, pl, vertex_shader, fragment_shader,
+        transient_cache.cache, false, desc
+    );
+    pipeline_cache_destroy(&transient_cache);
+}
+
+// Binds the material's set 0, binds the pipeline, binds mesh buffers at vertex
+// binding 0, pushes the caller-supplied constant block at offset 0, and draws
+// one instance. Returns the first error and leaves it recorded on the encoder.
+public int32 function scene_draw_mesh(
+    borrow mut ptr GfxCommandEncoderState encoder,
+    borrow mut ptr GfxPipelineState pipeline,
+    borrow mut ptr GfxMeshState mesh,
+    borrow mut ptr GfxMaterialState material,
+    borrow ptr uint8 push_data,
+    uint32 push_size
+) {
+    if (encoder == nullptr) {
+        return GFX_ERR_INVALID_STATE;
+    }
+    if (!material_is_valid(material) || !mesh_is_valid(mesh) ||
+        !pipeline_is_valid(pipeline)) {
+        return command_encoder_fail(encoder, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    var ptr GfxBindGroupState bg = &(*material).bind_group;
+    let int32 group_err = command_encoder_bind_group(encoder, 0 as uint32, bg);
+    if (group_err != GFX_ERR_NONE) {
+        return group_err;
+    }
+    let int32 pipe_err = command_encoder_bind_pipeline(encoder, pipeline);
+    if (pipe_err != GFX_ERR_NONE) {
+        return pipe_err;
+    }
+    let int32 bind_err = mesh_bind(mesh, encoder, 0 as uint32);
+    if (bind_err != GFX_ERR_NONE) {
+        return bind_err;
+    }
+    if (push_data == nullptr || push_size == (0 as uint32)) {
+        return command_encoder_fail(encoder, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    let int32 push_err = command_encoder_push_constants(
+        encoder, 0 as uint32, push_size, push_data
+    );
+    if (push_err != GFX_ERR_NONE) {
+        return push_err;
+    }
+    return mesh_draw(mesh, encoder, 0 as uint32, 1 as uint32);
+}

@@ -1,0 +1,1699 @@
+import math3d;
+import nirqoba_graphics as gfx;
+
+// Meshes and materials on real hardware: vertex layout helpers and packing
+// functions on the CPU, Mesh and Material validation and rollback, pipelines
+// built through Material.create_pipeline(), draw_scene_mesh() and a manual
+// bind/push/draw path, parameter and albedo updates between draws, the
+// built-in material shader's lighting and texture tint, sprite rendering
+// with create_quad_mesh() and quad_2d_matrix(), dead-handle rejection, and
+// full teardown with resource statistics restored.
+
+bool function near(float a, float b, float eps) {
+    let float d = a - b;
+    return d < eps && d > ((0.0 as float) - eps);
+}
+
+bool function mat_near(math3d.Mat4 a, math3d.Mat4 b, float eps) {
+    var int i = 0;
+    while (i < 16) {
+        if (!near(a.data[i], b.data[i], eps)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+bool function pixel_is(
+    borrow ptr uint8 data,
+    int index,
+    uint8 r,
+    uint8 g,
+    uint8 b,
+    uint8 a
+) {
+    let int o = index * 4;
+    if (data[o] != r) { return false; }
+    if (data[o + 1] != g) { return false; }
+    if (data[o + 2] != b) { return false; }
+    if (data[o + 3] != a) { return false; }
+    return true;
+}
+
+bool function byte_close(uint8 a, uint8 b, int tolerance) {
+    let int diff = (a as int) - (b as int);
+    if (diff < 0) { return (0 - diff) <= tolerance; }
+    return diff <= tolerance;
+}
+
+bool function pixel_close(
+    borrow ptr uint8 data,
+    int index,
+    uint8 r,
+    uint8 g,
+    uint8 b,
+    uint8 a,
+    int tolerance
+) {
+    let int o = index * 4;
+    return byte_close(data[o], r, tolerance) &&
+        byte_close(data[o + 1], g, tolerance) &&
+        byte_close(data[o + 2], b, tolerance) &&
+        byte_close(data[o + 3], a, tolerance);
+}
+
+bool function all_pixels_are(
+    borrow ptr uint8 data,
+    int count,
+    uint8 r,
+    uint8 g,
+    uint8 b,
+    uint8 a
+) {
+    var int i = 0;
+    while (i < count) {
+        if (!pixel_is(data, i, r, g, b, a)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+bool function all_pixels_close(
+    borrow ptr uint8 data,
+    int count,
+    uint8 r,
+    uint8 g,
+    uint8 b,
+    uint8 a,
+    int tolerance
+) {
+    var int i = 0;
+    while (i < count) {
+        if (!pixel_close(data, i, r, g, b, a, tolerance)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+// A 16x16 sprite target: the top-left 8x8 block is tinted to r/g/b/a and
+// every other pixel stays at the opaque black clear color.
+bool function sprite_quadrant_ok(
+    borrow ptr uint8 data,
+    uint8 r,
+    uint8 g,
+    uint8 b,
+    uint8 a,
+    int tolerance
+) {
+    var int row = 0;
+    while (row < 16) {
+        var int col = 0;
+        while (col < 16) {
+            let int index = row * 16 + col;
+            if (row < 8 && col < 8) {
+                if (!pixel_close(data, index, r, g, b, a, tolerance)) {
+                    return false;
+                }
+            } else {
+                if (!pixel_is(
+                    data, index,
+                    0 as uint8, 0 as uint8, 0 as uint8, 255 as uint8
+                )) {
+                    return false;
+                }
+            }
+            col = col + 1;
+        }
+        row = row + 1;
+    }
+    return true;
+}
+
+// Live handles and bytes return to the snapshot; cumulative counters may
+// have moved.
+bool function same_live(gfx.ResourceStats a, gfx.ResourceStats b) {
+    return a.live_buffers == b.live_buffers &&
+        a.live_images == b.live_images &&
+        a.live_image_views == b.live_image_views &&
+        a.live_samplers == b.live_samplers &&
+        a.allocated_bytes == b.allocated_bytes &&
+        a.deferred_bytes == b.deferred_bytes;
+}
+
+// Nothing at all changed, including the cumulative counters.
+bool function same_exact(gfx.ResourceStats a, gfx.ResourceStats b) {
+    return same_live(a, b) &&
+        a.allocation_count == b.allocation_count &&
+        a.total_allocated_bytes == b.total_allocated_bytes;
+}
+
+// The cumulative counters are unchanged, regardless of live handles.
+bool function same_cumulative(gfx.ResourceStats a, gfx.ResourceStats b) {
+    return a.allocation_count == b.allocation_count &&
+        a.total_allocated_bytes == b.total_allocated_bytes;
+}
+
+bool function failed_with(gfx.GraphicsError error, gfx.ErrorKind kind) {
+    return gfx.graphics_failed(error) && error.kind == kind;
+}
+
+int function check(bool condition, int failures) {
+    print(condition);
+    if (!condition) { return failures + 1; }
+    return failures;
+}
+
+// Writes four vertices of eight floats each (position xyz, uv, normal xyz)
+// covering the world-space unit square [0, 1] x [0, 1] at z = 0 with the
+// given normal z. The winding matches the Uint16/Uint32 quad index list
+// [0, 1, 2, 0, 2, 3].
+void function fill_quad(borrow mut ptr float d, float nz) {
+    let float zero = 0.0 as float;
+    let float one = 1.0 as float;
+    // Vertex 0: position (0, 0, 0), uv (0, 0), normal (0, 0, nz).
+    d[0] = zero; d[1] = zero; d[2] = zero;
+    d[3] = zero; d[4] = zero;
+    d[5] = zero; d[6] = zero; d[7] = nz;
+    // Vertex 1: position (1, 0, 0), uv (1, 0), normal (0, 0, nz).
+    d[8] = one; d[9] = zero; d[10] = zero;
+    d[11] = one; d[12] = zero;
+    d[13] = zero; d[14] = zero; d[15] = nz;
+    // Vertex 2: position (1, 1, 0), uv (1, 1), normal (0, 0, nz).
+    d[16] = one; d[17] = one; d[18] = zero;
+    d[19] = one; d[20] = one;
+    d[21] = zero; d[22] = zero; d[23] = nz;
+    // Vertex 3: position (0, 1, 0), uv (0, 1), normal (0, 0, nz).
+    d[24] = zero; d[25] = one; d[26] = zero;
+    d[27] = zero; d[28] = one;
+    d[29] = zero; d[30] = zero; d[31] = nz;
+}
+
+gfx.RenderPassDesc function default_color_only_pass() {
+    var gfx.RenderPassDesc rp = gfx.default_render_pass_desc();
+    rp.use_depth = false;
+    rp.clear_r = 0.0 as float;
+    rp.clear_g = 0.0 as float;
+    rp.clear_b = 0.0 as float;
+    rp.clear_a = 1.0 as float;
+    return rp;
+}
+
+// One target pass that draws the mesh with draw_scene_mesh(), submits and
+// waits, and reads the color attachment back.
+gfx.GraphicsError function render_scene_with_helper(
+    borrow ptr gfx.Device device,
+    borrow mut ptr gfx.RenderTarget target,
+    borrow ptr gfx.Pipeline pipeline,
+    borrow ptr gfx.Mesh mesh,
+    borrow ptr gfx.Material material,
+    gfx.Camera camera,
+    math3d.Mat4 model,
+    borrow mut ptr uint8 dst,
+    uint64 dst_bytes
+) {
+    var gfx.CommandEncoder enc = device.create_command_encoder();
+    var gfx.RenderPassDesc rp = default_color_only_pass();
+    var gfx.GraphicsError err = enc.begin_render_target_pass(target, rp);
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = gfx.draw_scene_mesh(&enc, pipeline, mesh, material, camera, model);
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = enc.end_render_pass();
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = enc.end();
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = enc.submit_and_wait();
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    enc.destroy();
+    return target.read_color(dst, dst_bytes);
+}
+
+// The same scene draw spelled out with the public building blocks:
+// material.bind(), encoder.bind_pipeline(), a manual push-constant block and
+// mesh.draw().
+gfx.GraphicsError function render_scene_manual(
+    borrow ptr gfx.Device device,
+    borrow mut ptr gfx.RenderTarget target,
+    borrow ptr gfx.Pipeline pipeline,
+    borrow ptr gfx.Mesh mesh,
+    borrow ptr gfx.Material material,
+    gfx.Camera camera,
+    math3d.Mat4 model,
+    borrow mut ptr uint8 dst,
+    uint64 dst_bytes
+) {
+    var gfx.CommandEncoder enc = device.create_command_encoder();
+    var gfx.RenderPassDesc rp = default_color_only_pass();
+    var gfx.GraphicsError err = enc.begin_render_target_pass(target, rp);
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = material.bind(&enc);
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = enc.bind_pipeline(pipeline);
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    var ptr float pc = memory.allocate<float>(128);
+    if (pc == nullptr) {
+        enc.destroy();
+        return gfx.graphics_error(gfx.ErrorKind.OutOfMemory, 0 as int32);
+    }
+    gfx.scene_write_camera_model(camera, model, pc);
+    var ptr uint8 pc_bytes = pc as ptr uint8;
+    err = enc.push_constants(0 as uint32, 128 as uint32, pc_bytes);
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = mesh.draw(&enc);
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = enc.end_render_pass();
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = enc.end();
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = enc.submit_and_wait();
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    enc.destroy();
+    return target.read_color(dst, dst_bytes);
+}
+
+// One target pass that draws the unit quad with a 2D clip-space transform
+// and tint through the sprite shaders, then reads the color back.
+gfx.GraphicsError function render_sprite(
+    borrow ptr gfx.Device device,
+    borrow mut ptr gfx.RenderTarget target,
+    borrow ptr gfx.Pipeline pipeline,
+    borrow ptr gfx.Mesh mesh,
+    borrow ptr gfx.Material material,
+    float x,
+    float y,
+    float width,
+    float height,
+    math3d.Vec4 tint,
+    borrow mut ptr uint8 dst,
+    uint64 dst_bytes
+) {
+    var gfx.CommandEncoder enc = device.create_command_encoder();
+    var gfx.RenderPassDesc rp = default_color_only_pass();
+    var gfx.GraphicsError err = enc.begin_render_target_pass(target, rp);
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = material.bind(&enc);
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = enc.bind_pipeline(pipeline);
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    var ptr float pc = memory.allocate<float>(80);
+    if (pc == nullptr) {
+        enc.destroy();
+        return gfx.graphics_error(gfx.ErrorKind.OutOfMemory, 0 as int32);
+    }
+    gfx.sprite_write_push_constants(
+        gfx.quad_2d_matrix(x, y, width, height), tint, pc
+    );
+    var ptr uint8 pc_bytes = pc as ptr uint8;
+    err = enc.push_constants(0 as uint32, 80 as uint32, pc_bytes);
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = mesh.draw(&enc);
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = enc.end_render_pass();
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = enc.end();
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    err = enc.submit_and_wait();
+    if (gfx.graphics_failed(err)) { enc.destroy(); return err; }
+    enc.destroy();
+    return target.read_color(dst, dst_bytes);
+}
+
+int function main() {
+    var int failures = 0;
+
+    var gfx.Instance instance = gfx.Instance.create();
+    var gfx.Adapter adapter = instance.request_adapter();
+    var gfx.Device device = adapter.request_device();
+    if (!device.is_valid()) {
+        print("device-invalid");
+        return 1;
+    }
+
+    let gfx.ResourceStats base = device.resource_stats();
+    failures = check(
+        base.live_buffers == (0 as int64) &&
+        base.live_images == (0 as int64) &&
+        base.live_image_views == (0 as int64) &&
+        base.live_samplers == (0 as int64) &&
+        base.allocated_bytes == (0 as uint64), failures
+    );
+
+    @Nullable var ptr uint8 null_bytes = nullptr;
+    let float f_zero = 0.0 as float;
+    let float f_one = 1.0 as float;
+    let float neg_one = (0.0 as float) - (1.0 as float);
+    let float eps = 0.0001 as float;
+    let float clip_eps = 0.001 as float;
+    let float f_0909 = 0.0909 as float;
+    let int tolerance = 1;
+    let uint8 zero_u8 = 0 as uint8;
+    let uint8 full_u8 = 255 as uint8;
+    let int pixel_count = 256;
+    let uint64 readback_bytes = 1024 as uint64;
+
+    // -----------------------------------------------------------------
+    // A. Vertex layouts (CPU only)
+    // -----------------------------------------------------------------
+    {
+        let gfx.VertexLayoutDesc empty_layout = gfx.default_vertex_layout_desc();
+        failures = check(empty_layout.stride == (0 as uint32), failures);
+        failures = check(empty_layout.attribute_count == (0 as int32), failures);
+        failures = check(!gfx.vertex_layout_is_valid(empty_layout), failures);
+
+        failures = check(
+            gfx.vertex_format_size(gfx.VertexFormat.Float32) == (4 as uint32),
+            failures
+        );
+        failures = check(
+            gfx.vertex_format_size(gfx.VertexFormat.Float32x2) == (8 as uint32),
+            failures
+        );
+        failures = check(
+            gfx.vertex_format_size(gfx.VertexFormat.Float32x3) == (12 as uint32),
+            failures
+        );
+        failures = check(
+            gfx.vertex_format_size(gfx.VertexFormat.Float32x4) == (16 as uint32),
+            failures
+        );
+        failures = check(
+            gfx.vertex_format_size(gfx.VertexFormat.Uint32) == (4 as uint32),
+            failures
+        );
+        let gfx.VertexFormat bad_format = 42 as gfx.VertexFormat;
+        failures = check(gfx.vertex_format_size(bad_format) == (0 as uint32), failures);
+
+        // Custom stride 20 layout: position at 0, uv at 12.
+        var gfx.VertexLayoutDesc custom = gfx.default_vertex_layout_desc();
+        custom.stride = 20 as uint32;
+        gfx.vertex_layout_add_attribute(
+            &custom, 0 as uint32, gfx.VertexFormat.Float32x3, 0 as uint32
+        );
+        gfx.vertex_layout_add_attribute(
+            &custom, 1 as uint32, gfx.VertexFormat.Float32x2, 12 as uint32
+        );
+        failures = check(custom.attribute_count == (2 as int32), failures);
+        failures = check(custom.attributes[0].binding == (0 as uint32), failures);
+        failures = check(
+            custom.attributes[1].location == (1 as uint32) &&
+            custom.attributes[1].format == gfx.VertexFormat.Float32x2 &&
+            custom.attributes[1].offset == (12 as uint32), failures
+        );
+        failures = check(gfx.vertex_layout_is_valid(custom), failures);
+
+        // Attribute wider than the stride.
+        var gfx.VertexLayoutDesc exceeds = gfx.default_vertex_layout_desc();
+        exceeds.stride = 8 as uint32;
+        gfx.vertex_layout_add_attribute(
+            &exceeds, 0 as uint32, gfx.VertexFormat.Float32x3, 0 as uint32
+        );
+        failures = check(!gfx.vertex_layout_is_valid(exceeds), failures);
+
+        // Duplicate location.
+        var gfx.VertexLayoutDesc dup = gfx.default_vertex_layout_desc();
+        dup.stride = 24 as uint32;
+        gfx.vertex_layout_add_attribute(
+            &dup, 0 as uint32, gfx.VertexFormat.Float32, 0 as uint32
+        );
+        gfx.vertex_layout_add_attribute(
+            &dup, 0 as uint32, gfx.VertexFormat.Float32, 4 as uint32
+        );
+        failures = check(!gfx.vertex_layout_is_valid(dup), failures);
+
+        // Unknown format.
+        var gfx.VertexLayoutDesc unknown_fmt = gfx.default_vertex_layout_desc();
+        unknown_fmt.stride = 16 as uint32;
+        gfx.vertex_layout_add_attribute(
+            &unknown_fmt, 0 as uint32, bad_format, 0 as uint32
+        );
+        failures = check(!gfx.vertex_layout_is_valid(unknown_fmt), failures);
+
+        // Offset plus size computed in 64 bits: the wrap-around must not pass.
+        var gfx.VertexLayoutDesc overflow = gfx.default_vertex_layout_desc();
+        overflow.stride = 4294967295 as uint32;
+        gfx.vertex_layout_add_attribute(
+            &overflow, 0 as uint32, gfx.VertexFormat.Float32x3,
+            4294967295 as uint32
+        );
+        failures = check(!gfx.vertex_layout_is_valid(overflow), failures);
+
+        // Zero stride and zero attributes.
+        var gfx.VertexLayoutDesc zero_stride = gfx.default_vertex_layout_desc();
+        zero_stride.stride = 0 as uint32;
+        gfx.vertex_layout_add_attribute(
+            &zero_stride, 0 as uint32, gfx.VertexFormat.Float32, 0 as uint32
+        );
+        failures = check(!gfx.vertex_layout_is_valid(zero_stride), failures);
+        var gfx.VertexLayoutDesc no_attrs = gfx.default_vertex_layout_desc();
+        no_attrs.stride = 16 as uint32;
+        failures = check(!gfx.vertex_layout_is_valid(no_attrs), failures);
+
+        // The eighth attribute fits; later additions are ignored.
+        var gfx.VertexLayoutDesc cap = gfx.default_vertex_layout_desc();
+        cap.stride = 64 as uint32;
+        var int ai = 0;
+        while (ai < 10) {
+            gfx.vertex_layout_add_attribute(
+                &cap, ai as uint32, gfx.VertexFormat.Float32, (ai * 4) as uint32
+            );
+            ai = ai + 1;
+        }
+        failures = check(cap.attribute_count == (8 as int32), failures);
+        failures = check(
+            cap.attributes[7].location == (7 as uint32) &&
+            cap.attributes[7].offset == (28 as uint32), failures
+        );
+        failures = check(gfx.vertex_layout_is_valid(cap), failures);
+
+        // Prebuilt layouts.
+        let gfx.VertexLayoutDesc pos = gfx.vertex_layout_position();
+        failures = check(
+            pos.stride == (12 as uint32) &&
+            pos.attribute_count == (1 as int32) &&
+            gfx.vertex_layout_is_valid(pos), failures
+        );
+        let gfx.VertexLayoutDesc pos_col = gfx.vertex_layout_position_color();
+        failures = check(
+            pos_col.stride == (24 as uint32) &&
+            pos_col.attribute_count == (2 as int32) &&
+            pos_col.attributes[1].offset == (12 as uint32) &&
+            gfx.vertex_layout_is_valid(pos_col), failures
+        );
+        let gfx.VertexLayoutDesc pos_uv = gfx.vertex_layout_position_uv();
+        failures = check(
+            pos_uv.stride == (20 as uint32) &&
+            pos_uv.attribute_count == (2 as int32) &&
+            pos_uv.attributes[1].format == gfx.VertexFormat.Float32x2 &&
+            gfx.vertex_layout_is_valid(pos_uv), failures
+        );
+        let gfx.VertexLayoutDesc puvn = gfx.vertex_layout_position_uv_normal();
+        failures = check(
+            puvn.stride == (32 as uint32) &&
+            puvn.attribute_count == (3 as int32) &&
+            puvn.attributes[2].location == (2 as uint32) &&
+            puvn.attributes[2].format == gfx.VertexFormat.Float32x3 &&
+            puvn.attributes[2].offset == (20 as uint32) &&
+            gfx.vertex_layout_is_valid(puvn), failures
+        );
+
+        // Applying a layout copies binding 0 and every attribute.
+        var gfx.PipelineDesc applied = gfx.default_pipeline_desc();
+        gfx.pipeline_desc_apply_vertex_layout(&applied, pos_uv);
+        failures = check(applied.vertex_binding_count == (1 as int32), failures);
+        failures = check(
+            applied.vertex_bindings[0].binding == (0 as uint32) &&
+            applied.vertex_bindings[0].stride == (20 as uint32) &&
+            !applied.vertex_bindings[0].instanced, failures
+        );
+        failures = check(applied.vertex_attribute_count == (2 as int32), failures);
+        failures = check(
+            applied.vertex_attributes[0].location == (0 as uint32) &&
+            applied.vertex_attributes[0].binding == (0 as uint32) &&
+            applied.vertex_attributes[0].format == gfx.VertexFormat.Float32x3 &&
+            applied.vertex_attributes[0].offset == (0 as uint32), failures
+        );
+        failures = check(
+            applied.vertex_attributes[1].location == (1 as uint32) &&
+            applied.vertex_attributes[1].binding == (0 as uint32) &&
+            applied.vertex_attributes[1].format == gfx.VertexFormat.Float32x2 &&
+            applied.vertex_attributes[1].offset == (12 as uint32), failures
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // B. Packing and matrix helpers (CPU only)
+    // -----------------------------------------------------------------
+    {
+        let gfx.MaterialParams defaults = gfx.default_material_params();
+        failures = check(
+            near(defaults.base_color.x, f_one, eps) &&
+            near(defaults.base_color.y, f_one, eps) &&
+            near(defaults.base_color.z, f_one, eps) &&
+            near(defaults.base_color.w, f_one, eps) &&
+            near(defaults.metallic, f_zero, eps) &&
+            near(defaults.roughness, 0.5 as float, eps) &&
+            near(defaults.emissive, f_zero, eps), failures
+        );
+
+        // material_params_write packs r,g,b,a,roughness,metallic,emissive,1
+        // at the requested float offset and leaves neighbours alone.
+        var gfx.MaterialParams mp = gfx.default_material_params();
+        mp.base_color = math3d.vec4_new(0.25 as float, 0.5 as float, 0.75 as float, 1.0 as float);
+        mp.metallic = 0.125 as float;
+        mp.roughness = 0.625 as float;
+        mp.emissive = 0.375 as float;
+        var ptr float packed = memory.allocate<float>(48);
+        var int pi = 0;
+        while (pi < 12) {
+            packed[pi] = 9.0 as float;
+            pi = pi + 1;
+        }
+        gfx.material_params_write(mp, packed, 2 as int32);
+        failures = check(
+            near(packed[0], 9.0 as float, eps) && near(packed[1], 9.0 as float, eps) &&
+            near(packed[10], 9.0 as float, eps) && near(packed[11], 9.0 as float, eps), failures
+        );
+        failures = check(
+            near(packed[2], 0.25 as float, eps) && near(packed[3], 0.5 as float, eps) &&
+            near(packed[4], 0.75 as float, eps) && near(packed[5], 1.0 as float, eps), failures
+        );
+        failures = check(
+            near(packed[6], 0.625 as float, eps) && near(packed[7], 0.125 as float, eps) &&
+            near(packed[8], 0.375 as float, eps) && near(packed[9], 1.0 as float, eps), failures
+        );
+        gfx.material_params_write(mp, packed, (0 - 1) as int32);
+        failures = check(
+            near(packed[2], 0.25 as float, eps) && near(packed[7], 0.125 as float, eps), failures
+        );
+
+        // mat4_write and vec4_write.
+        var math3d.Mat4 mw = math3d.mat4_identity();
+        mw.data[0] = 3.0 as float;
+        mw.data[5] = 4.0 as float;
+        mw.data[12] = 7.0 as float;
+        var ptr float mbuf = memory.allocate<float>(80);
+        var int mi = 0;
+        while (mi < 20) {
+            mbuf[mi] = 5.0 as float;
+            mi = mi + 1;
+        }
+        gfx.mat4_write(mw, mbuf, 3 as int32);
+        failures = check(
+            near(mbuf[2], 5.0 as float, eps) && near(mbuf[3], 3.0 as float, eps) &&
+            near(mbuf[8], 4.0 as float, eps) && near(mbuf[15], 7.0 as float, eps) &&
+            near(mbuf[19], 5.0 as float, eps), failures
+        );
+        failures = check(
+            near(mbuf[13], f_one, eps) && near(mbuf[18], f_one, eps), failures
+        );
+        gfx.mat4_write(mw, mbuf, (0 - 1) as int32);
+        failures = check(near(mbuf[3], 3.0 as float, eps), failures);
+
+        var ptr float vbuf = memory.allocate<float>(32);
+        var int vi = 0;
+        while (vi < 8) {
+            vbuf[vi] = 6.0 as float;
+            vi = vi + 1;
+        }
+        gfx.vec4_write(math3d.vec4_new(1.5 as float, 2.5 as float, 3.5 as float, 4.5 as float), vbuf, 2 as int32);
+        failures = check(
+            near(vbuf[1], 6.0 as float, eps) && near(vbuf[2], 1.5 as float, eps) &&
+            near(vbuf[5], 4.5 as float, eps) && near(vbuf[6], 6.0 as float, eps), failures
+        );
+
+        // quad_2d_matrix maps the unit quad to the clip-space rectangle.
+        let math3d.Mat4 full = gfx.quad_2d_matrix(neg_one, neg_one, 2.0 as float, 2.0 as float);
+        failures = check(
+            near(full.data[0], 2.0 as float, eps) && near(full.data[5], 2.0 as float, eps) &&
+            near(full.data[10], f_one, eps) &&
+            near(full.data[12], neg_one, eps) &&
+            near(full.data[13], neg_one, eps) &&
+            near(full.data[15], f_one, eps), failures
+        );
+        var int nonzero_outside = 0;
+        var int zi = 0;
+        while (zi < 16) {
+            if (zi != 0 && zi != 5 && zi != 10 && zi != 12 && zi != 13 &&
+                zi != 15) {
+                if (!near(full.data[zi], f_zero, eps)) {
+                    nonzero_outside = nonzero_outside + 1;
+                }
+            }
+            zi = zi + 1;
+        }
+        failures = check(nonzero_outside == 0, failures);
+        let math3d.Mat4 tl = gfx.quad_2d_matrix(neg_one, neg_one, f_one, f_one);
+        failures = check(
+            near(tl.data[0], f_one, eps) && near(tl.data[5], f_one, eps) &&
+            near(tl.data[10], f_one, eps) &&
+            near(tl.data[12], neg_one, eps) &&
+            near(tl.data[13], neg_one, eps) &&
+            near(tl.data[15], f_one, eps), failures
+        );
+        let math3d.Mat4 offs = gfx.quad_2d_matrix(0.25 as float, 0.5 as float, 3.0 as float, 4.0 as float);
+        failures = check(
+            near(offs.data[0], 3.0 as float, eps) && near(offs.data[5], 4.0 as float, eps) &&
+            near(offs.data[12], 0.25 as float, eps) && near(offs.data[13], 0.5 as float, eps),
+            failures
+        );
+
+        // Camera and scene_mvp: the orthographic camera looks straight down
+        // at the unit square, which spans the whole clip volume.
+        let math3d.Vec3 eye = math3d.vec3_new(0.5 as float, 0.5 as float, 1.0 as float);
+        let math3d.Vec3 center = math3d.vec3_new(0.5 as float, 0.5 as float, 0.0 as float);
+        let math3d.Vec3 up = math3d.vec3_new(0.0 as float, 1.0 as float, 0.0 as float);
+        let gfx.Camera cam = gfx.camera_orthographic_look_at(
+            eye, center, up, f_one, f_one, 0.1 as float, 10.0 as float
+        );
+        failures = check(gfx.camera_is_valid(cam), failures);
+        let math3d.Mat4 ident = math3d.mat4_identity();
+        failures = check(
+            mat_near(gfx.scene_mvp(cam, ident), gfx.camera_view_projection(cam), eps),
+            failures
+        );
+        let math3d.Vec4 center_clip = math3d.mat4_mul_vec4(
+            gfx.scene_mvp(cam, ident), math3d.vec4_new(0.5 as float, 0.5 as float, 0.0 as float, 1.0 as float)
+        );
+        failures = check(
+            near(center_clip.x, f_zero, clip_eps) &&
+            near(center_clip.y, f_zero, clip_eps) &&
+            near(center_clip.z, f_0909, clip_eps) &&
+            near(center_clip.w, f_one, clip_eps), failures
+        );
+        let math3d.Vec4 corner_clip = math3d.mat4_mul_vec4(
+            gfx.scene_mvp(cam, ident), math3d.vec4_new(1.0 as float, 1.0 as float, 0.0 as float, 1.0 as float)
+        );
+        failures = check(
+            near(corner_clip.x, f_one, clip_eps) &&
+            near(corner_clip.y, neg_one, clip_eps) &&
+            near(corner_clip.z, f_0909, clip_eps) &&
+            near(corner_clip.w, f_one, clip_eps), failures
+        );
+        let math3d.Vec4 origin_clip = math3d.mat4_mul_vec4(
+            gfx.scene_mvp(cam, ident), math3d.vec4_new(0.0 as float, 0.0 as float, 0.0 as float, 1.0 as float)
+        );
+        failures = check(
+            near(origin_clip.x, neg_one, clip_eps) &&
+            near(origin_clip.y, f_one, clip_eps), failures
+        );
+
+        // scene_write_push_constants: mvp at float 0, model at float 16,
+        // with sentinels before and after.
+        var ptr float pcs = memory.allocate<float>(136);
+        var int si = 0;
+        while (si < 34) {
+            pcs[si] = 8.0 as float;
+            si = si + 1;
+        }
+        gfx.scene_write_push_constants(tl, full, pcs);
+        failures = check(
+            near(pcs[0], f_one, eps) && near(pcs[12], neg_one, eps) &&
+            near(pcs[13], neg_one, eps) && near(pcs[15], f_one, eps), failures
+        );
+        failures = check(
+            near(pcs[16], 2.0 as float, eps) && near(pcs[21], 2.0 as float, eps) &&
+            near(pcs[28], neg_one, eps) && near(pcs[29], neg_one, eps) &&
+            near(pcs[31], f_one, eps), failures
+        );
+        failures = check(
+            near(pcs[32], 8.0 as float, eps) && near(pcs[33], 8.0 as float, eps), failures
+        );
+
+        // scene_write_camera_model: [0..15] = scene_mvp, [16..31] = model.
+        var math3d.Mat4 model = math3d.mat4_identity();
+        model.data[12] = 0.25 as float;
+        model.data[13] = 0.125 as float;
+        var ptr float cmp = memory.allocate<float>(128);
+        gfx.scene_write_camera_model(cam, model, cmp);
+        let math3d.Mat4 expect_mvp = gfx.scene_mvp(cam, model);
+        var int mvp_bad = 0;
+        var int k = 0;
+        while (k < 16) {
+            if (!near(cmp[k], expect_mvp.data[k], eps)) { mvp_bad = mvp_bad + 1; }
+            if (!near(cmp[16 + k], model.data[k], eps)) { mvp_bad = mvp_bad + 1; }
+            k = k + 1;
+        }
+        failures = check(mvp_bad == 0, failures);
+
+        // sprite_write_push_constants: transform at float 0, tint at 16.
+        var ptr float spc = memory.allocate<float>(88);
+        var int spi = 0;
+        while (spi < 22) {
+            spc[spi] = 7.0 as float;
+            spi = spi + 1;
+        }
+        gfx.sprite_write_push_constants(
+            tl, math3d.vec4_new(0.5 as float, f_one, 0.25 as float, f_one), spc
+        );
+        failures = check(
+            near(spc[0], f_one, eps) && near(spc[5], f_one, eps) &&
+            near(spc[12], neg_one, eps) && near(spc[13], neg_one, eps) &&
+            near(spc[15], f_one, eps), failures
+        );
+        failures = check(
+            near(spc[16], 0.5 as float, eps) && near(spc[17], f_one, eps) &&
+            near(spc[18], 0.25 as float, eps) && near(spc[19], f_one, eps), failures
+        );
+        failures = check(
+            near(spc[20], 7.0 as float, eps) && near(spc[21], 7.0 as float, eps), failures
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Shared CPU-side data for meshes and materials
+    // -----------------------------------------------------------------
+    var ptr float quad_front = memory.allocate<float>(128);
+    var ptr float quad_back = memory.allocate<float>(128);
+    fill_quad(quad_front, f_one);
+    fill_quad(quad_back, neg_one);
+    var ptr uint8 quad_front_bytes = quad_front as ptr uint8;
+    var ptr uint8 quad_back_bytes = quad_back as ptr uint8;
+
+    var ptr float tri = memory.allocate<float>(36);
+    tri[0] = f_zero; tri[1] = f_zero; tri[2] = f_zero;
+    tri[3] = f_one; tri[4] = f_zero; tri[5] = f_zero;
+    tri[6] = 0.5 as float; tri[7] = f_one; tri[8] = f_zero;
+    var ptr uint8 tri_bytes = tri as ptr uint8;
+
+    var ptr uint16 idx16 = memory.allocate<uint16>(12);
+    idx16[0] = 0 as uint16;
+    idx16[1] = 1 as uint16;
+    idx16[2] = 2 as uint16;
+    idx16[3] = 0 as uint16;
+    idx16[4] = 2 as uint16;
+    idx16[5] = 3 as uint16;
+    var ptr uint8 idx16_bytes = idx16 as ptr uint8;
+
+    var ptr uint32 idx32 = memory.allocate<uint32>(24);
+    idx32[0] = 0 as uint32;
+    idx32[1] = 1 as uint32;
+    idx32[2] = 2 as uint32;
+    idx32[3] = 0 as uint32;
+    idx32[4] = 2 as uint32;
+    idx32[5] = 3 as uint32;
+    var ptr uint8 idx32_bytes = idx32 as ptr uint8;
+
+    // -----------------------------------------------------------------
+    // C. Mesh validation and rollback
+    // -----------------------------------------------------------------
+    {
+        let gfx.ResourceStats before = device.resource_stats();
+
+        var gfx.Mesh m_null = gfx.Mesh.create(
+            &device, null_bytes, 3 as uint32, 12 as uint32,
+            gfx.PrimitiveTopology.TriangleList
+        );
+        failures = check(
+            !m_null.is_valid() &&
+            failed_with(m_null.last_error(), gfx.ErrorKind.InvalidArgument) &&
+            same_exact(before, device.resource_stats()), failures
+        );
+        var gfx.Mesh m_zero_count = gfx.Mesh.create(
+            &device, tri_bytes, 0 as uint32, 12 as uint32,
+            gfx.PrimitiveTopology.TriangleList
+        );
+        failures = check(
+            !m_zero_count.is_valid() &&
+            failed_with(m_zero_count.last_error(), gfx.ErrorKind.InvalidArgument) &&
+            same_exact(before, device.resource_stats()), failures
+        );
+        var gfx.Mesh m_zero_stride = gfx.Mesh.create(
+            &device, tri_bytes, 3 as uint32, 0 as uint32,
+            gfx.PrimitiveTopology.TriangleList
+        );
+        failures = check(
+            !m_zero_stride.is_valid() &&
+            failed_with(m_zero_stride.last_error(), gfx.ErrorKind.InvalidArgument) &&
+            same_exact(before, device.resource_stats()), failures
+        );
+        var gfx.Mesh m_bad_topo = gfx.Mesh.create(
+            &device, tri_bytes, 3 as uint32, 12 as uint32,
+            42 as gfx.PrimitiveTopology
+        );
+        failures = check(
+            !m_bad_topo.is_valid() &&
+            failed_with(m_bad_topo.last_error(), gfx.ErrorKind.InvalidArgument) &&
+            same_exact(before, device.resource_stats()), failures
+        );
+
+        let gfx.PrimitiveTopology tri_topo = gfx.PrimitiveTopology.TriangleList;
+        var gfx.Mesh mi_null_v = gfx.Mesh.create_indexed(
+            &device, null_bytes, 4 as uint32, 32 as uint32, idx16_bytes,
+            6 as uint32, gfx.IndexType.Uint16, tri_topo
+        );
+        failures = check(
+            !mi_null_v.is_valid() &&
+            failed_with(mi_null_v.last_error(), gfx.ErrorKind.InvalidArgument) &&
+            same_exact(before, device.resource_stats()), failures
+        );
+        var gfx.Mesh mi_null_i = gfx.Mesh.create_indexed(
+            &device, quad_front_bytes, 4 as uint32, 32 as uint32, null_bytes,
+            6 as uint32, gfx.IndexType.Uint16, tri_topo
+        );
+        failures = check(
+            !mi_null_i.is_valid() &&
+            failed_with(mi_null_i.last_error(), gfx.ErrorKind.InvalidArgument) &&
+            same_exact(before, device.resource_stats()), failures
+        );
+        var gfx.Mesh mi_zero_count = gfx.Mesh.create_indexed(
+            &device, quad_front_bytes, 4 as uint32, 32 as uint32, idx16_bytes,
+            0 as uint32, gfx.IndexType.Uint16, tri_topo
+        );
+        failures = check(
+            !mi_zero_count.is_valid() &&
+            failed_with(mi_zero_count.last_error(), gfx.ErrorKind.InvalidArgument) &&
+            same_exact(before, device.resource_stats()), failures
+        );
+        var gfx.Mesh mi_bad_type = gfx.Mesh.create_indexed(
+            &device, quad_front_bytes, 4 as uint32, 32 as uint32, idx16_bytes,
+            6 as uint32, 42 as gfx.IndexType, tri_topo
+        );
+        failures = check(
+            !mi_bad_type.is_valid() &&
+            failed_with(mi_bad_type.last_error(), gfx.ErrorKind.InvalidArgument) &&
+            same_exact(before, device.resource_stats()), failures
+        );
+        var gfx.Mesh mi_bad_topo = gfx.Mesh.create_indexed(
+            &device, quad_front_bytes, 4 as uint32, 32 as uint32, idx16_bytes,
+            6 as uint32, gfx.IndexType.Uint16, 42 as gfx.PrimitiveTopology
+        );
+        failures = check(
+            !mi_bad_topo.is_valid() &&
+            failed_with(mi_bad_topo.last_error(), gfx.ErrorKind.InvalidArgument) &&
+            same_exact(before, device.resource_stats()), failures
+        );
+
+        // A vertex buffer request larger than the device heap fails on
+        // allocation and leaves no live resource behind.
+        let gfx.ResourceStats before_huge = device.resource_stats();
+        var gfx.Mesh m_huge = gfx.Mesh.create(
+            &device, tri_bytes, 4000000000 as uint32, 32 as uint32,
+            tri_topo
+        );
+        failures = check(!m_huge.is_valid(), failures);
+        failures = check(
+            failed_with(m_huge.last_error(), gfx.ErrorKind.OutOfMemory), failures
+        );
+        failures = check(same_exact(before_huge, device.resource_stats()), failures);
+        m_huge.destroy();
+        failures = check(
+            failed_with(m_huge.last_error(), gfx.ErrorKind.OutOfMemory), failures
+        );
+
+        // Indexed rollback: the vertex buffer is really allocated, then the
+        // 16 GiB index buffer is rejected; rollback releases the vertex
+        // buffer while the cumulative counters record its allocation.
+        let gfx.ResourceStats before_rb = device.resource_stats();
+        var gfx.Mesh m_rb = gfx.Mesh.create_indexed(
+            &device, quad_front_bytes, 4 as uint32, 32 as uint32, idx32_bytes,
+            4294967295 as uint32, gfx.IndexType.Uint32, tri_topo
+        );
+        let gfx.ResourceStats after_rb = device.resource_stats();
+        failures = check(!m_rb.is_valid(), failures);
+        failures = check(
+            failed_with(m_rb.last_error(), gfx.ErrorKind.OutOfMemory), failures
+        );
+        failures = check(same_live(before_rb, after_rb), failures);
+        failures = check(
+            after_rb.allocation_count == before_rb.allocation_count + (1 as int64),
+            failures
+        );
+        failures = check(
+            after_rb.total_allocated_bytes > before_rb.total_allocated_bytes,
+            failures
+        );
+        // Releasing the rolled-back handle is a no-op that keeps its error.
+        m_rb.destroy();
+        m_rb.destroy();
+        failures = check(
+            failed_with(m_rb.last_error(), gfx.ErrorKind.OutOfMemory), failures
+        );
+        failures = check(same_exact(after_rb, device.resource_stats()), failures);
+    }
+
+    // Valid meshes.
+    let gfx.ResourceStats before_tri = device.resource_stats();
+    var gfx.Mesh mesh_tri = gfx.Mesh.create(
+        &device, tri_bytes, 3 as uint32, 12 as uint32,
+        gfx.PrimitiveTopology.TriangleList
+    );
+    let gfx.ResourceStats after_tri = device.resource_stats();
+    failures = check(mesh_tri.is_valid(), failures);
+    failures = check(mesh_tri.last_error().kind == gfx.ErrorKind.None, failures);
+    failures = check(
+        mesh_tri.vertex_count() == (3 as uint32) &&
+        mesh_tri.index_count() == (0 as uint32) &&
+        mesh_tri.vertex_stride() == (12 as uint32) &&
+        mesh_tri.topology() == gfx.PrimitiveTopology.TriangleList &&
+        mesh_tri.index_type() == gfx.IndexType.Uint16 &&
+        !mesh_tri.is_indexed(), failures
+    );
+    failures = check(
+        after_tri.live_buffers == before_tri.live_buffers + (1 as int64) &&
+        after_tri.allocation_count == before_tri.allocation_count + (1 as int64) &&
+        after_tri.allocated_bytes > before_tri.allocated_bytes &&
+        after_tri.live_images == before_tri.live_images &&
+        after_tri.deferred_bytes == before_tri.deferred_bytes, failures
+    );
+    mesh_tri.destroy();
+    mesh_tri.destroy();
+    failures = check(!mesh_tri.is_valid(), failures);
+    // Live handles and bytes return to the pre-creation snapshot; the
+    // cumulative counters record the allocation that was made and released.
+    let gfx.ResourceStats after_tri_destroy = device.resource_stats();
+    failures = check(
+        same_live(before_tri, after_tri_destroy) &&
+        same_cumulative(after_tri, after_tri_destroy), failures
+    );
+
+    let gfx.ResourceStats before_front = device.resource_stats();
+    var gfx.Mesh mesh_front = gfx.Mesh.create_indexed(
+        &device, quad_front_bytes, 4 as uint32, 32 as uint32, idx16_bytes,
+        6 as uint32, gfx.IndexType.Uint16, gfx.PrimitiveTopology.TriangleList
+    );
+    let gfx.ResourceStats after_front = device.resource_stats();
+    failures = check(mesh_front.is_valid(), failures);
+    failures = check(mesh_front.last_error().kind == gfx.ErrorKind.None, failures);
+    failures = check(
+        mesh_front.vertex_count() == (4 as uint32) &&
+        mesh_front.index_count() == (6 as uint32) &&
+        mesh_front.vertex_stride() == (32 as uint32) &&
+        mesh_front.topology() == gfx.PrimitiveTopology.TriangleList &&
+        mesh_front.index_type() == gfx.IndexType.Uint16 &&
+        mesh_front.is_indexed(), failures
+    );
+    failures = check(
+        after_front.live_buffers == before_front.live_buffers + (2 as int64) &&
+        after_front.allocation_count ==
+            before_front.allocation_count + (2 as int64) &&
+        after_front.allocated_bytes > before_front.allocated_bytes, failures
+    );
+
+    let gfx.ResourceStats before_back = device.resource_stats();
+    var gfx.Mesh mesh_back = gfx.Mesh.create_indexed(
+        &device, quad_back_bytes, 4 as uint32, 32 as uint32, idx16_bytes,
+        6 as uint32, gfx.IndexType.Uint16, gfx.PrimitiveTopology.TriangleList
+    );
+    let gfx.ResourceStats after_back = device.resource_stats();
+    failures = check(
+        mesh_back.is_valid() &&
+        after_back.live_buffers == before_back.live_buffers + (2 as int64) &&
+        after_back.allocation_count ==
+            before_back.allocation_count + (2 as int64), failures
+    );
+
+    let gfx.ResourceStats before_u32 = device.resource_stats();
+    var gfx.Mesh mesh_u32 = gfx.Mesh.create_indexed(
+        &device, quad_front_bytes, 4 as uint32, 32 as uint32, idx32_bytes,
+        6 as uint32, gfx.IndexType.Uint32, gfx.PrimitiveTopology.TriangleList
+    );
+    let gfx.ResourceStats after_u32 = device.resource_stats();
+    failures = check(mesh_u32.is_valid(), failures);
+    failures = check(
+        mesh_u32.is_indexed() &&
+        mesh_u32.index_type() == gfx.IndexType.Uint32 &&
+        mesh_u32.index_count() == (6 as uint32) &&
+        after_u32.live_buffers == before_u32.live_buffers + (2 as int64) &&
+        after_u32.allocation_count == before_u32.allocation_count + (2 as int64),
+        failures
+    );
+
+    let gfx.ResourceStats before_quad = device.resource_stats();
+    var gfx.Mesh mesh_quad = gfx.create_quad_mesh(&device);
+    let gfx.ResourceStats after_quad = device.resource_stats();
+    failures = check(mesh_quad.is_valid(), failures);
+    failures = check(mesh_quad.last_error().kind == gfx.ErrorKind.None, failures);
+    failures = check(
+        mesh_quad.vertex_count() == (4 as uint32) &&
+        mesh_quad.index_count() == (6 as uint32) &&
+        mesh_quad.vertex_stride() == (20 as uint32) &&
+        mesh_quad.topology() == gfx.PrimitiveTopology.TriangleList &&
+        mesh_quad.index_type() == gfx.IndexType.Uint16 &&
+        mesh_quad.is_indexed(), failures
+    );
+    failures = check(
+        after_quad.live_buffers == before_quad.live_buffers + (2 as int64) &&
+        after_quad.allocation_count == before_quad.allocation_count + (2 as int64),
+        failures
+    );
+
+    // Destroyed mesh: counters restored and the handle rejects use.
+    let gfx.ResourceStats before_dead_mesh = device.resource_stats();
+    var gfx.Mesh mesh_dead = gfx.Mesh.create(
+        &device, tri_bytes, 3 as uint32, 12 as uint32,
+        gfx.PrimitiveTopology.TriangleList
+    );
+    failures = check(mesh_dead.is_valid(), failures);
+    let gfx.ResourceStats after_dead_mesh_created = device.resource_stats();
+    mesh_dead.destroy();
+    mesh_dead.destroy();
+    let gfx.ResourceStats after_dead_mesh = device.resource_stats();
+    failures = check(!mesh_dead.is_valid(), failures);
+    failures = check(
+        same_live(before_dead_mesh, after_dead_mesh) &&
+        same_cumulative(after_dead_mesh_created, after_dead_mesh), failures
+    );
+    {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        failures = check(
+            failed_with(mesh_dead.bind(&enc), gfx.ErrorKind.InvalidState), failures
+        );
+        failures = check(enc.last_error().kind == gfx.ErrorKind.InvalidState, failures);
+        enc.destroy();
+    }
+    {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        failures = check(
+            failed_with(mesh_dead.draw(&enc), gfx.ErrorKind.InvalidState), failures
+        );
+        failures = check(enc.last_error().kind == gfx.ErrorKind.InvalidState, failures);
+        enc.destroy();
+    }
+    {
+        // A valid mesh drawn outside any render pass fails in the pass check.
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        failures = check(
+            failed_with(mesh_front.draw(&enc), gfx.ErrorKind.InvalidState), failures
+        );
+        failures = check(enc.last_error().kind == gfx.ErrorKind.InvalidState, failures);
+        enc.destroy();
+    }
+    {
+        // A zero instance count is rejected before any binding happens.
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        failures = check(
+            failed_with(
+                mesh_front.draw_instanced(&enc, 0 as uint32),
+                gfx.ErrorKind.InvalidArgument
+            ), failures
+        );
+        failures = check(
+            enc.last_error().kind == gfx.ErrorKind.InvalidArgument, failures
+        );
+        enc.destroy();
+    }
+
+    // -----------------------------------------------------------------
+    // D. Material validation, rollback, and creation
+    // -----------------------------------------------------------------
+    let gfx.SamplerDesc def_sampler = gfx.default_sampler_desc();
+    let gfx.MaterialParams p0 = gfx.default_material_params();
+    var ptr uint8 px_white = memory.allocate<uint8>(4);
+    px_white[0] = full_u8; px_white[1] = full_u8;
+    px_white[2] = full_u8; px_white[3] = full_u8;
+
+    {
+        let gfx.ResourceStats before = device.resource_stats();
+        var gfx.Material bad_null = gfx.Material.create_textured(
+            &device, p0, null_bytes, 4 as uint64, 1 as int32, 1 as int32,
+            def_sampler
+        );
+        failures = check(
+            !bad_null.is_valid() &&
+            failed_with(bad_null.last_error(), gfx.ErrorKind.InvalidArgument) &&
+            same_exact(before, device.resource_stats()), failures
+        );
+        var gfx.Material bad_w0 = gfx.Material.create_textured(
+            &device, p0, px_white, 0 as uint64, 0 as int32, 1 as int32,
+            def_sampler
+        );
+        failures = check(
+            !bad_w0.is_valid() &&
+            failed_with(bad_w0.last_error(), gfx.ErrorKind.InvalidArgument) &&
+            same_exact(before, device.resource_stats()), failures
+        );
+        var gfx.Material bad_h0 = gfx.Material.create_textured(
+            &device, p0, px_white, 0 as uint64, 1 as int32, 0 as int32,
+            def_sampler
+        );
+        failures = check(
+            !bad_h0.is_valid() &&
+            failed_with(bad_h0.last_error(), gfx.ErrorKind.InvalidArgument) &&
+            same_exact(before, device.resource_stats()), failures
+        );
+        var gfx.Material bad_short = gfx.Material.create_textured(
+            &device, p0, px_white, 3 as uint64, 1 as int32, 1 as int32,
+            def_sampler
+        );
+        failures = check(
+            !bad_short.is_valid() &&
+            failed_with(bad_short.last_error(), gfx.ErrorKind.InvalidArgument) &&
+            same_exact(before, device.resource_stats()), failures
+        );
+        var gfx.Material bad_len = gfx.Material.create_textured(
+            &device, p0, px_white, 15 as uint64, 2 as int32, 2 as int32,
+            def_sampler
+        );
+        failures = check(
+            !bad_len.is_valid() &&
+            failed_with(bad_len.last_error(), gfx.ErrorKind.InvalidArgument) &&
+            same_exact(before, device.resource_stats()), failures
+        );
+    }
+
+    // Anisotropy rollback: the uniform buffer and albedo image are really
+    // allocated before the sampler request is rejected; rollback releases
+    // them immediately and the cumulative counters keep the allocation.
+    {
+        let gfx.ResourceStats before_aniso = device.resource_stats();
+        let gfx.SamplerDesc aniso = gfx.sampler_desc(
+            gfx.Filter.Linear, gfx.Filter.Linear,
+            gfx.AddressMode.Repeat, gfx.AddressMode.Repeat,
+            gfx.AddressMode.Repeat, true, 4.0 as float
+        );
+        var gfx.Material bad_aniso = gfx.Material.create_textured(
+            &device, p0, px_white, 4 as uint64, 1 as int32, 1 as int32, aniso
+        );
+        let gfx.ResourceStats after_aniso = device.resource_stats();
+        failures = check(!bad_aniso.is_valid(), failures);
+        failures = check(
+            failed_with(bad_aniso.last_error(), gfx.ErrorKind.Unsupported),
+            failures
+        );
+        failures = check(same_live(before_aniso, after_aniso), failures);
+        failures = check(
+            after_aniso.allocation_count > before_aniso.allocation_count,
+            failures
+        );
+        failures = check(
+            after_aniso.total_allocated_bytes > before_aniso.total_allocated_bytes,
+            failures
+        );
+        bad_aniso.destroy();
+        bad_aniso.destroy();
+        failures = check(same_exact(after_aniso, device.resource_stats()), failures);
+        failures = check(
+            failed_with(bad_aniso.last_error(), gfx.ErrorKind.Unsupported),
+            failures
+        );
+    }
+
+    // White default material: 1x1 white albedo, default sampler.
+    let gfx.ResourceStats s_mat0 = device.resource_stats();
+    var gfx.Material mat_white = gfx.Material.create(
+        &device, gfx.default_material_params()
+    );
+    let gfx.ResourceStats s_mat1 = device.resource_stats();
+    failures = check(mat_white.is_valid(), failures);
+    failures = check(mat_white.last_error().kind == gfx.ErrorKind.None, failures);
+    failures = check(
+        s_mat1.live_buffers == s_mat0.live_buffers + (1 as int64) &&
+        s_mat1.live_images == s_mat0.live_images + (1 as int64) &&
+        s_mat1.live_image_views == s_mat0.live_image_views + (1 as int64) &&
+        s_mat1.live_samplers == s_mat0.live_samplers + (1 as int64) &&
+        s_mat1.allocation_count == s_mat0.allocation_count + (2 as int64) &&
+        s_mat1.allocated_bytes > s_mat0.allocated_bytes, failures
+    );
+    let gfx.MaterialParams wp = mat_white.params();
+    failures = check(
+        near(wp.base_color.x, f_one, eps) && near(wp.base_color.y, f_one, eps) &&
+        near(wp.base_color.z, f_one, eps) && near(wp.base_color.w, f_one, eps) &&
+        near(wp.metallic, f_zero, eps) && near(wp.roughness, 0.5 as float, eps) &&
+        near(wp.emissive, f_zero, eps), failures
+    );
+
+    // Red material with non-default metallic, roughness, and emissive.
+    var gfx.MaterialParams mp_red = gfx.default_material_params();
+    mp_red.base_color = math3d.vec4_new(f_one, f_zero, f_zero, f_one);
+    mp_red.metallic = 0.25 as float;
+    mp_red.roughness = 0.75 as float;
+    mp_red.emissive = 0.5 as float;
+    var gfx.Material mat_red = gfx.Material.create(&device, mp_red);
+    failures = check(mat_red.is_valid(), failures);
+    let gfx.MaterialParams rp_back = mat_red.params();
+    failures = check(
+        near(rp_back.base_color.x, f_one, eps) &&
+        near(rp_back.base_color.y, f_zero, eps) &&
+        near(rp_back.base_color.z, f_zero, eps) &&
+        near(rp_back.base_color.w, f_one, eps) &&
+        near(rp_back.metallic, 0.25 as float, eps) &&
+        near(rp_back.roughness, 0.75 as float, eps) &&
+        near(rp_back.emissive, 0.5 as float, eps), failures
+    );
+
+    // Textured materials: (0, 100, 200, 255) for scene draws and
+    // (100, 150, 200, 255) for sprite draws.
+    var ptr uint8 px_tex = memory.allocate<uint8>(4);
+    px_tex[0] = zero_u8; px_tex[1] = 100 as uint8;
+    px_tex[2] = 200 as uint8; px_tex[3] = full_u8;
+    var gfx.Material mat_tex = gfx.Material.create_textured(
+        &device, gfx.default_material_params(), px_tex, 4 as uint64,
+        1 as int32, 1 as int32, gfx.default_sampler_desc()
+    );
+    failures = check(mat_tex.is_valid(), failures);
+    var ptr uint8 px_sprite = memory.allocate<uint8>(4);
+    px_sprite[0] = 100 as uint8; px_sprite[1] = 150 as uint8;
+    px_sprite[2] = 200 as uint8; px_sprite[3] = full_u8;
+    var gfx.Material mat_sprite = gfx.Material.create_textured(
+        &device, gfx.default_material_params(), px_sprite, 4 as uint64,
+        1 as int32, 1 as int32, gfx.default_sampler_desc()
+    );
+    failures = check(mat_sprite.is_valid(), failures);
+
+    // -----------------------------------------------------------------
+    // E. Target, shaders, and material pipelines
+    // -----------------------------------------------------------------
+    let gfx.RenderTargetDesc target_desc = gfx.render_target_desc(
+        16 as int32, 16 as int32, gfx.ImageFormat.Rgba8Unorm, false
+    );
+    var gfx.RenderTarget target = device.create_render_target(target_desc);
+    failures = check(target.is_valid(), failures);
+    failures = check(
+        target.width() == (16 as int32) && target.height() == (16 as int32) &&
+        !target.has_depth(), failures
+    );
+    var ptr uint8 readback = memory.allocate<uint8>(1024);
+
+    var gfx.Shader vs_mesh = device.create_shader("tests/shaders/mesh.vert.spv");
+    var gfx.Shader fs_material = device.create_shader("tests/shaders/material.frag.spv");
+    var gfx.Shader vs_sprite = device.create_shader("tests/shaders/sprite.vert.spv");
+    var gfx.Shader fs_sprite = device.create_shader("tests/shaders/sprite.frag.spv");
+    failures = check(
+        vs_mesh.is_valid() && fs_material.is_valid() &&
+        vs_sprite.is_valid() && fs_sprite.is_valid(), failures
+    );
+
+    var gfx.PipelineDesc scene_desc = gfx.default_pipeline_desc();
+    gfx.pipeline_desc_apply_vertex_layout(
+        &scene_desc, gfx.vertex_layout_position_uv_normal()
+    );
+    failures = check(
+        scene_desc.vertex_binding_count == (1 as int32) &&
+        scene_desc.vertex_attribute_count == (3 as int32), failures
+    );
+
+    var gfx.PipelineDesc sprite_desc = gfx.default_pipeline_desc();
+    gfx.pipeline_desc_apply_vertex_layout(
+        &sprite_desc, gfx.vertex_layout_position_uv()
+    );
+    failures = check(
+        sprite_desc.vertex_binding_count == (1 as int32) &&
+        sprite_desc.vertex_attribute_count == (2 as int32), failures
+    );
+
+    var gfx.Pipeline p_white = mat_white.create_pipeline(
+        &device, &vs_mesh, &fs_material, scene_desc
+    );
+    var gfx.Pipeline p_red = mat_red.create_pipeline(
+        &device, &vs_mesh, &fs_material, scene_desc
+    );
+    var gfx.Pipeline p_tex = mat_tex.create_pipeline(
+        &device, &vs_mesh, &fs_material, scene_desc
+    );
+    var gfx.Pipeline p_sprite = mat_sprite.create_pipeline(
+        &device, &vs_sprite, &fs_sprite, sprite_desc
+    );
+    failures = check(
+        p_white.is_valid() && p_red.is_valid() &&
+        p_tex.is_valid() && p_sprite.is_valid(), failures
+    );
+    failures = check(
+        p_white.last_error().kind == gfx.ErrorKind.None &&
+        p_red.last_error().kind == gfx.ErrorKind.None &&
+        p_tex.last_error().kind == gfx.ErrorKind.None &&
+        p_sprite.last_error().kind == gfx.ErrorKind.None, failures
+    );
+
+    // The fragment slot rejects a vertex-stage shader.
+    {
+        var gfx.Pipeline p_wrong = mat_white.create_pipeline(
+            &device, &vs_mesh, &vs_sprite, scene_desc
+        );
+        failures = check(!p_wrong.is_valid(), failures);
+        failures = check(
+            failed_with(p_wrong.last_error(), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+        failures = check(p_wrong.last_error().code == (0 as int32), failures);
+        p_wrong.destroy();
+    }
+
+    // -----------------------------------------------------------------
+    // F. Scene and sprite rendering
+    // -----------------------------------------------------------------
+    let math3d.Vec3 eye = math3d.vec3_new(0.5 as float, 0.5 as float, 1.0 as float);
+    let math3d.Vec3 center = math3d.vec3_new(0.5 as float, 0.5 as float, 0.0 as float);
+    let math3d.Vec3 up = math3d.vec3_new(0.0 as float, 1.0 as float, 0.0 as float);
+    let gfx.Camera cam = gfx.camera_orthographic_look_at(
+        eye, center, up, f_one, f_one, 0.1 as float, 10.0 as float
+    );
+    let math3d.Mat4 ident = math3d.mat4_identity();
+
+    // R1: white material, front-facing quad. Full lighting (shade 1), so
+    // every pixel is opaque white.
+    failures = check(
+        !gfx.graphics_failed(render_scene_with_helper(
+            &device, &target, &p_white, &mesh_front, &mat_white, cam, ident,
+            readback, readback_bytes
+        )), failures
+    );
+    failures = check(
+        all_pixels_are(
+            readback, pixel_count, full_u8, full_u8, full_u8, full_u8
+        ), failures
+    );
+
+    // R2: red material with emissive 0.5 on a back-facing quad. The normal
+    // is (0, 0, -1), so max(dot(n, l), 0) is 0 and the shade is 0.25:
+    // rgb = 1 * 0.25 + 1 * 0.5 = 0.75 -> 191.
+    failures = check(
+        !gfx.graphics_failed(render_scene_with_helper(
+            &device, &target, &p_red, &mesh_back, &mat_red, cam, ident,
+            readback, readback_bytes
+        )), failures
+    );
+    failures = check(
+        all_pixels_close(
+            readback, pixel_count, 191 as uint8, zero_u8, zero_u8, full_u8,
+            tolerance
+        ), failures
+    );
+
+    // A material's bind group only matches pipelines built from that same
+    // material's layout: binding mat_red's set 0 under p_white fails at
+    // bind_pipeline with InvalidArgument and nothing is drawn, so the target
+    // keeps its opaque black clear color.
+    {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        failures = check(
+            !gfx.graphics_failed(
+                enc.begin_render_target_pass(&target, default_color_only_pass())
+            ), failures
+        );
+        let gfx.GraphicsError cross = gfx.draw_scene_mesh(
+            &enc, &p_white, &mesh_front, &mat_red, cam, ident
+        );
+        failures = check(
+            failed_with(cross, gfx.ErrorKind.InvalidArgument), failures
+        );
+        failures = check(
+            enc.last_error().kind == gfx.ErrorKind.InvalidArgument, failures
+        );
+        failures = check(!gfx.graphics_failed(enc.end_render_pass()), failures);
+        failures = check(!gfx.graphics_failed(enc.end()), failures);
+        failures = check(!gfx.graphics_failed(enc.submit_and_wait()), failures);
+        enc.destroy();
+    }
+    failures = check(
+        !gfx.graphics_failed(target.read_color(readback, readback_bytes)),
+        failures
+    );
+    failures = check(
+        all_pixels_are(
+            readback, pixel_count, zero_u8, zero_u8, zero_u8, full_u8
+        ), failures
+    );
+
+    // R3: the manual path (material.bind, bind_pipeline, manual push
+    // constants, mesh.draw) with the (0, 100, 200, 255) texture on a
+    // front-facing quad shows the unlit albedo.
+    failures = check(
+        !gfx.graphics_failed(render_scene_manual(
+            &device, &target, &p_tex, &mesh_front, &mat_tex, cam, ident,
+            readback, readback_bytes
+        )), failures
+    );
+    failures = check(
+        all_pixels_close(
+            readback, pixel_count, zero_u8, 100 as uint8, 200 as uint8,
+            full_u8, tolerance
+        ), failures
+    );
+
+    // R4: the Uint32 index buffer path.
+    failures = check(
+        !gfx.graphics_failed(render_scene_with_helper(
+            &device, &target, &p_white, &mesh_u32, &mat_white, cam, ident,
+            readback, readback_bytes
+        )), failures
+    );
+    failures = check(
+        all_pixels_are(
+            readback, pixel_count, full_u8, full_u8, full_u8, full_u8
+        ), failures
+    );
+
+    // R5: updating the material parameters rewrites the uniform buffer; the
+    // same pipeline now renders blue with emissive 0.
+    var gfx.MaterialParams mp_blue = gfx.default_material_params();
+    mp_blue.base_color = math3d.vec4_new(f_zero, f_zero, f_one, f_one);
+    mp_blue.metallic = 0.5 as float;
+    mp_blue.roughness = 0.25 as float;
+    mp_blue.emissive = f_zero;
+    failures = check(
+        !gfx.graphics_failed(mat_red.set_params(mp_blue)), failures
+    );
+    failures = check(mat_red.last_error().kind == gfx.ErrorKind.None, failures);
+    let gfx.MaterialParams bp = mat_red.params();
+    failures = check(
+        near(bp.base_color.x, f_zero, eps) && near(bp.base_color.y, f_zero, eps) &&
+        near(bp.base_color.z, f_one, eps) && near(bp.base_color.w, f_one, eps) &&
+        near(bp.metallic, 0.5 as float, eps) && near(bp.roughness, 0.25 as float, eps) &&
+        near(bp.emissive, f_zero, eps), failures
+    );
+    failures = check(
+        !gfx.graphics_failed(render_scene_with_helper(
+            &device, &target, &p_red, &mesh_front, &mat_red, cam, ident,
+            readback, readback_bytes
+        )), failures
+    );
+    failures = check(
+        all_pixels_close(
+            readback, pixel_count, zero_u8, zero_u8, full_u8, full_u8, tolerance
+        ), failures
+    );
+
+    // R6: set_albedo rejects a wrong byte count and clears the error on the
+    // next valid upload; the same texture view now samples green.
+    {
+        var ptr uint8 px_short = memory.allocate<uint8>(4);
+        px_short[0] = full_u8; px_short[1] = full_u8; px_short[2] = full_u8;
+        px_short[3] = full_u8;
+        failures = check(
+            failed_with(
+                mat_tex.set_albedo(px_short, 3 as uint64),
+                gfx.ErrorKind.InvalidArgument
+            ), failures
+        );
+        failures = check(
+            mat_tex.last_error().kind == gfx.ErrorKind.InvalidArgument, failures
+        );
+    }
+    {
+        var ptr uint8 px_green = memory.allocate<uint8>(4);
+        px_green[0] = zero_u8; px_green[1] = full_u8;
+        px_green[2] = zero_u8; px_green[3] = full_u8;
+        failures = check(
+            !gfx.graphics_failed(mat_tex.set_albedo(px_green, 4 as uint64)),
+            failures
+        );
+        failures = check(
+            mat_tex.last_error().kind == gfx.ErrorKind.None, failures
+        );
+    }
+    failures = check(
+        !gfx.graphics_failed(render_scene_with_helper(
+            &device, &target, &p_tex, &mesh_front, &mat_tex, cam, ident,
+            readback, readback_bytes
+        )), failures
+    );
+    failures = check(
+        all_pixels_close(
+            readback, pixel_count, zero_u8, full_u8, zero_u8, full_u8, tolerance
+        ), failures
+    );
+
+    // S1: the unit quad scaled to the full clip volume with the sprite
+    // shaders; the tint (0.5, 1.0, 0.5, 1.0) halves red and blue of the
+    // (100, 150, 200, 255) albedo -> (50, 150, 100, 255).
+    failures = check(
+        !gfx.graphics_failed(render_sprite(
+            &device, &target, &p_sprite, &mesh_quad, &mat_sprite,
+            neg_one, neg_one, 2.0 as float, 2.0 as float,
+            math3d.vec4_new(0.5 as float, f_one, 0.5 as float, f_one),
+            readback, readback_bytes
+        )), failures
+    );
+    failures = check(
+        all_pixels_close(
+            readback, pixel_count, 50 as uint8, 150 as uint8, 100 as uint8,
+            full_u8, tolerance
+        ), failures
+    );
+
+    // S2: the quad mapped to the top-left clip quadrant [ -1, 0 ] x [ -1, 0 ]
+    // with tint (1.0, 0.5, 1.0, 1.0) -> (100, 75, 200, 255) in the top-left
+    // 8x8 pixels only; the rest stays at the clear color.
+    failures = check(
+        !gfx.graphics_failed(render_sprite(
+            &device, &target, &p_sprite, &mesh_quad, &mat_sprite,
+            neg_one, neg_one, f_one, f_one,
+            math3d.vec4_new(f_one, 0.5 as float, f_one, f_one),
+            readback, readback_bytes
+        )), failures
+    );
+    failures = check(
+        sprite_quadrant_ok(
+            readback, 100 as uint8, 75 as uint8, 200 as uint8, full_u8,
+            tolerance
+        ), failures
+    );
+
+    // draw_scene_mesh with a destroyed mesh records InvalidState on a fresh
+    // encoder.
+    {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        failures = check(
+            failed_with(
+                gfx.draw_scene_mesh(
+                    &enc, &p_white, &mesh_dead, &mat_white, cam, ident
+                ), gfx.ErrorKind.InvalidState
+            ), failures
+        );
+        failures = check(
+            enc.last_error().kind == gfx.ErrorKind.InvalidState, failures
+        );
+        enc.destroy();
+    }
+
+    // -----------------------------------------------------------------
+    // G. Destroyed material
+    // -----------------------------------------------------------------
+    var gfx.Material mat_dead = gfx.Material.create(
+        &device, gfx.default_material_params()
+    );
+    failures = check(mat_dead.is_valid(), failures);
+    let gfx.ResourceStats before_dead_mat = device.resource_stats();
+    mat_dead.destroy();
+    mat_dead.destroy();
+    let gfx.ResourceStats after_dead_mat = device.resource_stats();
+    failures = check(!mat_dead.is_valid(), failures);
+    failures = check(
+        after_dead_mat.live_buffers == before_dead_mat.live_buffers - (1 as int64) &&
+        after_dead_mat.live_images == before_dead_mat.live_images - (1 as int64) &&
+        after_dead_mat.live_image_views ==
+            before_dead_mat.live_image_views - (1 as int64) &&
+        after_dead_mat.live_samplers ==
+            before_dead_mat.live_samplers - (1 as int64) &&
+        after_dead_mat.allocation_count == before_dead_mat.allocation_count &&
+        after_dead_mat.total_allocated_bytes ==
+            before_dead_mat.total_allocated_bytes, failures
+    );
+    {
+        let gfx.MaterialParams dead_params = mat_dead.params();
+        failures = check(
+            near(dead_params.base_color.x, f_one, eps), failures
+        );
+    }
+    failures = check(
+        failed_with(mat_dead.set_params(mp_blue), gfx.ErrorKind.InvalidState),
+        failures
+    );
+    failures = check(mat_dead.last_error().kind == gfx.ErrorKind.InvalidState, failures);
+    {
+        var ptr uint8 px_probe = memory.allocate<uint8>(4);
+        px_probe[0] = full_u8; px_probe[1] = full_u8;
+        px_probe[2] = full_u8; px_probe[3] = full_u8;
+        failures = check(
+            failed_with(
+                mat_dead.set_albedo(px_probe, 4 as uint64),
+                gfx.ErrorKind.InvalidState
+            ), failures
+        );
+        failures = check(
+            mat_dead.last_error().kind == gfx.ErrorKind.InvalidState, failures
+        );
+    }
+    {
+        var gfx.Pipeline p_dead = mat_dead.create_pipeline(
+            &device, &vs_mesh, &fs_material, scene_desc
+        );
+        failures = check(!p_dead.is_valid(), failures);
+        failures = check(
+            failed_with(p_dead.last_error(), gfx.ErrorKind.InvalidState), failures
+        );
+        p_dead.destroy();
+    }
+    {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        failures = check(
+            failed_with(mat_dead.bind(&enc), gfx.ErrorKind.InvalidState), failures
+        );
+        failures = check(enc.last_error().kind == gfx.ErrorKind.InvalidState, failures);
+        enc.destroy();
+    }
+    {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        failures = check(
+            failed_with(
+                gfx.draw_scene_mesh(&enc, &p_white, &mesh_front, &mat_dead, cam, ident),
+                gfx.ErrorKind.InvalidState
+            ), failures
+        );
+        failures = check(
+            enc.last_error().kind == gfx.ErrorKind.InvalidState, failures
+        );
+        enc.destroy();
+    }
+
+    // -----------------------------------------------------------------
+    // H. Teardown and final statistics
+    // -----------------------------------------------------------------
+    // Twelve live buffers: two per live mesh (four meshes) and one uniform
+    // buffer per live material (four materials).
+    let gfx.ResourceStats before_teardown = device.resource_stats();
+    failures = check(before_teardown.live_buffers == (12 as int64), failures);
+    failures = check(before_teardown.live_images == (5 as int64), failures);
+    failures = check(before_teardown.live_image_views == (5 as int64), failures);
+    failures = check(before_teardown.live_samplers == (5 as int64), failures);
+
+    // Pipelines are not counted in ResourceStats.
+    p_white.destroy();
+    p_red.destroy();
+    p_tex.destroy();
+    p_sprite.destroy();
+    failures = check(
+        !p_white.is_valid() && !p_red.is_valid() &&
+        !p_tex.is_valid() && !p_sprite.is_valid(), failures
+    );
+    failures = check(same_exact(before_teardown, device.resource_stats()), failures);
+
+    // Four meshes: two buffers each for mesh_front, mesh_back, mesh_u32, and
+    // mesh_quad.
+    mesh_front.destroy();
+    mesh_back.destroy();
+    mesh_u32.destroy();
+    mesh_quad.destroy();
+    failures = check(
+        !mesh_front.is_valid() && !mesh_back.is_valid() &&
+        !mesh_u32.is_valid() && !mesh_quad.is_valid(), failures
+    );
+    // Only the four material uniform buffers remain.
+    let gfx.ResourceStats after_meshes = device.resource_stats();
+    failures = check(after_meshes.live_buffers == (4 as int64), failures);
+    failures = check(
+        after_meshes.live_images == before_teardown.live_images &&
+        after_meshes.live_image_views == before_teardown.live_image_views &&
+        after_meshes.live_samplers == before_teardown.live_samplers, failures
+    );
+
+    // Four live materials: each owns one buffer, image, view, and sampler.
+    mat_white.destroy();
+    mat_red.destroy();
+    mat_tex.destroy();
+    mat_sprite.destroy();
+    failures = check(
+        !mat_white.is_valid() && !mat_red.is_valid() &&
+        !mat_tex.is_valid() && !mat_sprite.is_valid(), failures
+    );
+    let gfx.ResourceStats after_materials = device.resource_stats();
+    failures = check(
+        after_materials.live_buffers == (0 as int64) &&
+        after_materials.live_images == (1 as int64), failures
+    );
+    failures = check(
+        after_materials.live_image_views == (1 as int64) &&
+        after_materials.live_samplers == (1 as int64), failures
+    );
+
+    target.destroy();
+    failures = check(!target.is_valid(), failures);
+    let gfx.ResourceStats final_stats = device.resource_stats();
+    failures = check(same_live(base, final_stats), failures);
+    failures = check(
+        final_stats.live_buffers == (0 as int64) &&
+        final_stats.live_images == (0 as int64) &&
+        final_stats.live_image_views == (0 as int64) &&
+        final_stats.live_samplers == (0 as int64) &&
+        final_stats.allocated_bytes == (0 as uint64) &&
+        final_stats.deferred_bytes == (0 as uint64), failures
+    );
+    failures = check(
+        final_stats.allocation_count > base.allocation_count, failures
+    );
+    failures = check(
+        final_stats.total_allocated_bytes > base.total_allocated_bytes,
+        failures
+    );
+
+    print(failures == 0);
+    return failures;
+}

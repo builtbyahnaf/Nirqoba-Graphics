@@ -4002,3 +4002,825 @@ impl Drop for RenderGraph {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Vertex layouts, meshes, materials, and scene drawing helpers
+// ---------------------------------------------------------------------------
+
+// Describes one interleaved vertex buffer bound at binding 0: a byte stride
+// plus up to eight attributes. vertex_layout_add_attribute() appends entries;
+// the prebuilt vertex_layout_* helpers cover the common formats, and
+// pipeline_desc_apply_vertex_layout() copies the layout into a PipelineDesc.
+public struct VertexLayoutDesc {
+    public uint32 stride;
+    public int32 attribute_count;
+    public VertexAttributeDesc[8] attributes;
+}
+
+public VertexLayoutDesc function default_vertex_layout_desc() {
+    let VertexAttributeDesc a = empty_vertex_attribute_desc();
+    return VertexLayoutDesc {
+        stride: 0 as uint32,
+        attribute_count: 0 as int32,
+        attributes: [a, a, a, a, a, a, a, a]
+    };
+}
+
+// Size in bytes of one vertex attribute in the given format, or 0 for an
+// invalid enum value.
+public uint32 function vertex_format_size(VertexFormat format) {
+    switch (format) {
+        case VertexFormat.Float32: { return 4 as uint32; }
+        case VertexFormat.Float32x2: { return 8 as uint32; }
+        case VertexFormat.Float32x3: { return 12 as uint32; }
+        case VertexFormat.Float32x4: { return 16 as uint32; }
+        case VertexFormat.Uint32: { return 4 as uint32; }
+    }
+    return 0 as uint32;
+}
+
+// Appends one vertex binding 0 attribute. Ignored when desc is null or the
+// layout already holds eight attributes.
+public void function vertex_layout_add_attribute(
+    borrow mut ptr VertexLayoutDesc desc,
+    uint32 location,
+    VertexFormat format,
+    uint32 offset
+) {
+    if (desc == nullptr || (*desc).attribute_count < (0 as int32) ||
+        (*desc).attribute_count >= (8 as int32)) {
+        return;
+    }
+    let int idx = (*desc).attribute_count as int;
+    (*desc).attributes[idx] = VertexAttributeDesc {
+        location: location,
+        binding: 0 as uint32,
+        format: format,
+        offset: offset
+    };
+    (*desc).attribute_count = (*desc).attribute_count + (1 as int32);
+}
+
+// A layout is valid when it has a non-zero stride, one to eight attributes,
+// every attribute has a known format that fits inside the stride, and no two
+// attributes share a location.
+public bool function vertex_layout_is_valid(VertexLayoutDesc desc) {
+    if (desc.stride == (0 as uint32)) {
+        return false;
+    }
+    if (desc.attribute_count < (1 as int32) || desc.attribute_count > (8 as int32)) {
+        return false;
+    }
+    var int i = 0;
+    while (i < (desc.attribute_count as int)) {
+        let uint32 size = vertex_format_size(desc.attributes[i].format);
+        if (size == (0 as uint32)) {
+            return false;
+        }
+        let uint64 end = (desc.attributes[i].offset as uint64) + (size as uint64);
+        if (end > (desc.stride as uint64)) {
+            return false;
+        }
+        var int j = 0;
+        while (j < i) {
+            if (desc.attributes[j].location == desc.attributes[i].location) {
+                return false;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Position only: location 0 Float32x3 at offset 0 (stride 12).
+public VertexLayoutDesc function vertex_layout_position() {
+    var VertexLayoutDesc desc = default_vertex_layout_desc();
+    desc.stride = 12 as uint32;
+    vertex_layout_add_attribute(
+        &desc, 0 as uint32, VertexFormat.Float32x3, 0 as uint32
+    );
+    return desc;
+}
+
+// Position and color: location 0 Float32x3 at offset 0, location 1
+// Float32x3 at offset 12 (stride 24).
+public VertexLayoutDesc function vertex_layout_position_color() {
+    var VertexLayoutDesc desc = default_vertex_layout_desc();
+    desc.stride = 24 as uint32;
+    vertex_layout_add_attribute(
+        &desc, 0 as uint32, VertexFormat.Float32x3, 0 as uint32
+    );
+    vertex_layout_add_attribute(
+        &desc, 1 as uint32, VertexFormat.Float32x3, 12 as uint32
+    );
+    return desc;
+}
+
+// Position and UV: location 0 Float32x3 at offset 0, location 1 Float32x2
+// at offset 12 (stride 20), matching create_quad_mesh().
+public VertexLayoutDesc function vertex_layout_position_uv() {
+    var VertexLayoutDesc desc = default_vertex_layout_desc();
+    desc.stride = 20 as uint32;
+    vertex_layout_add_attribute(
+        &desc, 0 as uint32, VertexFormat.Float32x3, 0 as uint32
+    );
+    vertex_layout_add_attribute(
+        &desc, 1 as uint32, VertexFormat.Float32x2, 12 as uint32
+    );
+    return desc;
+}
+
+// Position, UV, and normal: location 0 Float32x3 at offset 0, location 1
+// Float32x2 at offset 12, location 2 Float32x3 at offset 20 (stride 32).
+public VertexLayoutDesc function vertex_layout_position_uv_normal() {
+    var VertexLayoutDesc desc = default_vertex_layout_desc();
+    desc.stride = 32 as uint32;
+    vertex_layout_add_attribute(
+        &desc, 0 as uint32, VertexFormat.Float32x3, 0 as uint32
+    );
+    vertex_layout_add_attribute(
+        &desc, 1 as uint32, VertexFormat.Float32x2, 12 as uint32
+    );
+    vertex_layout_add_attribute(
+        &desc, 2 as uint32, VertexFormat.Float32x3, 20 as uint32
+    );
+    return desc;
+}
+
+// Adds binding 0 with the layout's stride and copies every attribute into
+// the pipeline description. Existing bindings and attributes are kept; the
+// fixed capacities silently stop further additions.
+public void function pipeline_desc_apply_vertex_layout(
+    borrow mut ptr PipelineDesc desc,
+    VertexLayoutDesc layout
+) {
+    if (desc == nullptr) {
+        return;
+    }
+    pipeline_desc_add_vertex_binding(
+        desc, vertex_binding_desc(0 as uint32, layout.stride, false)
+    );
+    var int count = layout.attribute_count as int;
+    if (count > (8 as int)) {
+        count = 8;
+    }
+    if (count < 0) {
+        count = 0;
+    }
+    var int i = 0;
+    while (i < count) {
+        pipeline_desc_add_vertex_attribute(desc, layout.attributes[i]);
+        i = i + 1;
+    }
+}
+
+// Surface parameters for Material. The built-in material shader colours a
+// light direction (0, 0, 1): the shaded term is
+// albedo * base_color * (0.25 + 0.75 * max(dot(n, l), 0)), plus emissive
+// scaled by the same albedo * base_color. metallic and roughness are stored
+// with the material and exposed to custom shaders through the material
+// uniform buffer; the built-in shader does not evaluate a BRDF from them.
+public struct MaterialParams {
+    public math3d.Vec4 base_color;
+    public float metallic;
+    public float roughness;
+    public float emissive;
+}
+
+public MaterialParams function default_material_params() {
+    let math3d.Vec4 white = math3d.Vec4 {
+        x: 1.0 as float,
+        y: 1.0 as float,
+        z: 1.0 as float,
+        w: 1.0 as float
+    };
+    return MaterialParams {
+        base_color: white,
+        metallic: 0.0 as float,
+        roughness: 0.5 as float,
+        emissive: 0.0 as float
+    };
+}
+
+// Packs a material's parameters into eight float slots at out[offset + 0..7]:
+// base color r, g, b, a, then roughness, metallic, emissive, and 1.0. This is
+// the layout of the material fragment shader's uniform block and of the
+// buffer bound at set 0 binding 1.
+public void function material_params_write(
+    MaterialParams params,
+    borrow mut ptr float out,
+    int32 offset
+) {
+    if (out == nullptr || offset < (0 as int32)) {
+        return;
+    }
+    let int base = offset as int;
+    out[base + 0] = params.base_color.x;
+    out[base + 1] = params.base_color.y;
+    out[base + 2] = params.base_color.z;
+    out[base + 3] = params.base_color.w;
+    out[base + 4] = params.roughness;
+    out[base + 5] = params.metallic;
+    out[base + 6] = params.emissive;
+    out[base + 7] = 1.0 as float;
+}
+
+// Writes the 16 column-major elements of m at out[offset + 0..15].
+public void function mat4_write(
+    math3d.Mat4 m,
+    borrow mut ptr float out,
+    int32 offset
+) {
+    if (out == nullptr || offset < (0 as int32)) {
+        return;
+    }
+    let int base = offset as int;
+    var int i = 0;
+    while (i < 16) {
+        out[base + i] = m.data[i];
+        i = i + 1;
+    }
+}
+
+// Writes x, y, z, w at out[offset + 0..3].
+public void function vec4_write(
+    math3d.Vec4 v,
+    borrow mut ptr float out,
+    int32 offset
+) {
+    if (out == nullptr || offset < (0 as int32)) {
+        return;
+    }
+    let int base = offset as int;
+    out[base + 0] = v.x;
+    out[base + 1] = v.y;
+    out[base + 2] = v.z;
+    out[base + 3] = v.w;
+}
+
+// Model-view-projection matrix for a model transform seen by camera:
+// camera_view_projection(camera) * model.
+public math3d.Mat4 function scene_mvp(Camera camera, math3d.Mat4 model) {
+    return math3d.mat4_mul(camera_view_projection(camera), model);
+}
+
+// Writes the 128-byte push constant block consumed by the scene shaders
+// (mesh.vert and material.frag): mvp at float offset 0 and the model matrix
+// at float offset 16.
+public void function scene_write_push_constants(
+    math3d.Mat4 mvp,
+    math3d.Mat4 model,
+    borrow mut ptr float out
+) {
+    if (out == nullptr) {
+        return;
+    }
+    mat4_write(mvp, out, 0 as int32);
+    mat4_write(model, out, 16 as int32);
+}
+
+// Convenience wrapper combining scene_mvp() and scene_write_push_constants().
+public void function scene_write_camera_model(
+    Camera camera,
+    math3d.Mat4 model,
+    borrow mut ptr float out
+) {
+    if (out == nullptr) {
+        return;
+    }
+    scene_write_push_constants(scene_mvp(camera, model), model, out);
+}
+
+// 2D transform for sprite shaders. Builds a column-major matrix that maps
+// the unit quad created by create_quad_mesh() (positions in [0, 1]) to the
+// clip-space rectangle [x, x + width] x [y, y + height]. The values are
+// already in Vulkan normalized device coordinates (x right, y down when used
+// directly as clip-space coordinates by sprite.vert); they are not pixels and
+// no viewport conversion is applied.
+public math3d.Mat4 function quad_2d_matrix(
+    float x,
+    float y,
+    float width,
+    float height
+) {
+    var math3d.Mat4 m = math3d.mat4_identity();
+    m.data[0] = width;
+    m.data[5] = height;
+    m.data[10] = 1.0 as float;
+    m.data[12] = x;
+    m.data[13] = y;
+    m.data[15] = 1.0 as float;
+    return m;
+}
+
+// Writes the 80-byte push constant block consumed by sprite.vert and
+// sprite.frag: the transform matrix at float offset 0 and the tint at float
+// offset 16.
+public void function sprite_write_push_constants(
+    math3d.Mat4 transform,
+    math3d.Vec4 tint,
+    borrow mut ptr float out
+) {
+    if (out == nullptr) {
+        return;
+    }
+    mat4_write(transform, out, 0 as int32);
+    vec4_write(tint, out, 16 as int32);
+}
+
+IndexType function index_type_from_internal(int32 value) {
+    if (value == (IndexType.Uint32 as int32)) {
+        return IndexType.Uint32;
+    }
+    return IndexType.Uint16;
+}
+
+// A mesh: one host-visible vertex buffer and, when indexed, one index buffer.
+// Geometry is copied at creation, so the caller's vertex and index memory can
+// be reused or released immediately afterwards. bind()/draw() bind the vertex
+// buffer at binding 0 (and the index buffer when indexed); draw() also binds
+// them itself, so a standalone draw() works without a prior bind(). Must be
+// destroyed before the Device used to create it.
+public class Mesh {
+    private owned ptr internal.GfxMeshState state;
+
+    public static function create(
+        borrow ptr Device device,
+        borrow ptr uint8 vertex_data,
+        uint32 vertex_count,
+        uint32 vertex_stride,
+        PrimitiveTopology topology
+    ) -> Mesh {
+        var ptr internal.GfxMeshState mesh_state =
+            memory.allocate<internal.GfxMeshState>(sizeof(internal.GfxMeshState));
+        if (mesh_state != nullptr) {
+            if ((*device).state != nullptr) {
+                var ptr internal.GfxDeviceState device_state = &*(*device).state;
+                internal.mesh_init(
+                    mesh_state,
+                    &*device_state,
+                    vertex_data,
+                    vertex_count,
+                    vertex_stride,
+                    topology as int32
+                );
+            } else {
+                internal.mesh_init_invalid(mesh_state);
+            }
+        }
+        return Mesh { state: mesh_state };
+    }
+
+    public static function create_indexed(
+        borrow ptr Device device,
+        borrow ptr uint8 vertex_data,
+        uint32 vertex_count,
+        uint32 vertex_stride,
+        borrow ptr uint8 index_data,
+        uint32 index_count,
+        IndexType index_type,
+        PrimitiveTopology topology
+    ) -> Mesh {
+        var ptr internal.GfxMeshState mesh_state =
+            memory.allocate<internal.GfxMeshState>(sizeof(internal.GfxMeshState));
+        if (mesh_state != nullptr) {
+            if ((*device).state != nullptr) {
+                var ptr internal.GfxDeviceState device_state = &*(*device).state;
+                internal.mesh_init_indexed(
+                    mesh_state,
+                    &*device_state,
+                    vertex_data,
+                    vertex_count,
+                    vertex_stride,
+                    index_data,
+                    index_count,
+                    index_type as int32,
+                    topology as int32
+                );
+            } else {
+                internal.mesh_init_invalid(mesh_state);
+            }
+        }
+        return Mesh { state: mesh_state };
+    }
+
+    public function is_valid() -> bool {
+        return self.state != nullptr && internal.mesh_is_valid(&*self.state);
+    }
+
+    public function last_error() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        return error_from_internal(
+            internal.mesh_error_kind(&*self.state),
+            internal.mesh_error_code(&*self.state)
+        );
+    }
+
+    public function vertex_count() -> uint32 {
+        if (self.state == nullptr) {
+            return 0 as uint32;
+        }
+        return internal.mesh_vertex_count(&*self.state);
+    }
+
+    public function index_count() -> uint32 {
+        if (self.state == nullptr) {
+            return 0 as uint32;
+        }
+        return internal.mesh_index_count(&*self.state);
+    }
+
+    public function vertex_stride() -> uint32 {
+        if (self.state == nullptr) {
+            return 0 as uint32;
+        }
+        return internal.mesh_vertex_stride(&*self.state);
+    }
+
+    public function topology() -> PrimitiveTopology {
+        if (self.state == nullptr) {
+            return PrimitiveTopology.TriangleList;
+        }
+        return primitive_topology_from_internal(
+            internal.mesh_topology(&*self.state)
+        );
+    }
+
+    public function index_type() -> IndexType {
+        if (self.state == nullptr) {
+            return IndexType.Uint16;
+        }
+        return index_type_from_internal(
+            internal.mesh_index_type(&*self.state)
+        );
+    }
+
+    public function is_indexed() -> bool {
+        return self.state != nullptr && internal.mesh_indexed(&*self.state);
+    }
+
+    // Binds the vertex buffer at vertex binding 0 and, for indexed meshes,
+    // the index buffer at offset 0 with the mesh's index type.
+    public function bind(borrow ptr CommandEncoder encoder) -> GraphicsError {
+        if (self.state == nullptr || (*encoder).state == nullptr) {
+            return invalid_state_error();
+        }
+        var ptr internal.GfxCommandEncoderState enc_state = &*(*encoder).state;
+        let int32 kind = internal.mesh_bind(&*self.state, &*enc_state, 0 as uint32);
+        return error_from_internal(
+            kind, internal.command_encoder_error_code(&*enc_state)
+        );
+    }
+
+    // Draws the whole mesh once. Buffers are bound before the draw call, so
+    // this works with or without a prior bind(). Fails with invalid-state on
+    // the encoder when the mesh is not usable or recording is not in a pass.
+    public function draw(borrow ptr CommandEncoder encoder) -> GraphicsError {
+        return self.draw_instanced(encoder, 1 as uint32);
+    }
+
+    // Draws the whole mesh instance_count times. instance_count must be
+    // greater than zero; zero fails with invalid-argument on the encoder.
+    public function draw_instanced(
+        borrow ptr CommandEncoder encoder,
+        uint32 instance_count
+    ) -> GraphicsError {
+        if (self.state == nullptr || (*encoder).state == nullptr) {
+            return invalid_state_error();
+        }
+        var ptr internal.GfxCommandEncoderState enc_state = &*(*encoder).state;
+        let int32 kind = internal.mesh_draw(
+            &*self.state, &*enc_state, 0 as uint32, instance_count
+        );
+        return error_from_internal(
+            kind, internal.command_encoder_error_code(&*enc_state)
+        );
+    }
+
+    public function destroy() -> void {
+        if (self.state != nullptr) {
+            internal.mesh_destroy(&*self.state);
+        }
+    }
+}
+
+impl Drop for Mesh {
+    void function drop() {
+        if (self.state != nullptr) {
+            self.destroy();
+        }
+    }
+}
+
+// A material: an RGBA8 albedo texture (with sampler), a 32-byte uniform buffer
+// holding the packed MaterialParams, a bind group layout, a pipeline layout
+// with 128 bytes of push constant space, and a bind group at set 0. Binding
+// 0 is the combined image sampler and binding 1 is the uniform buffer, both
+// visible to the fragment stage. bind() binds the material's set 0 on an
+// encoder. Must be destroyed before the Device used to create it.
+public class Material {
+    private owned ptr internal.GfxMaterialState state;
+
+    // Creates a material with a 1x1 white albedo texture and the default
+    // sampler (linear filtering, repeat addressing).
+    public static function create(
+        borrow ptr Device device,
+        MaterialParams params
+    ) -> Material {
+        var ptr uint8 pixels = memory.allocate<uint8>(4);
+        if (pixels != nullptr) {
+            var int i = 0;
+            while (i < 4) {
+                pixels[i] = 255 as uint8;
+                i = i + 1;
+            }
+        }
+        return Material.create_textured(
+            device, params, pixels, 4 as uint64, 1 as int32, 1 as int32,
+            default_sampler_desc()
+        );
+    }
+
+    // Creates a material backed by caller-supplied RGBA8 pixels. byte_count
+    // must equal width * height * 4; the pixels are copied at creation.
+    public static function create_textured(
+        borrow ptr Device device,
+        MaterialParams params,
+        borrow ptr uint8 pixels,
+        uint64 byte_count,
+        int32 width,
+        int32 height,
+        SamplerDesc sampler
+    ) -> Material {
+        var ptr internal.GfxMaterialState material_state =
+            memory.allocate<internal.GfxMaterialState>(
+                sizeof(internal.GfxMaterialState)
+            );
+        if (material_state != nullptr) {
+            if ((*device).state != nullptr) {
+                var ptr internal.GfxDeviceState device_state = &*(*device).state;
+                internal.material_init(
+                    material_state,
+                    &*device_state,
+                    params.base_color.x,
+                    params.base_color.y,
+                    params.base_color.z,
+                    params.base_color.w,
+                    params.metallic,
+                    params.roughness,
+                    params.emissive,
+                    pixels,
+                    byte_count,
+                    width,
+                    height,
+                    sampler.min_filter as int32,
+                    sampler.mag_filter as int32,
+                    sampler.address_u as int32,
+                    sampler.address_v as int32,
+                    sampler.address_w as int32,
+                    sampler.anisotropy_enable,
+                    sampler.max_anisotropy
+                );
+            } else {
+                internal.material_init_invalid(material_state);
+            }
+        }
+        return Material { state: material_state };
+    }
+
+    public function is_valid() -> bool {
+        return self.state != nullptr && internal.material_is_valid(&*self.state);
+    }
+
+    public function last_error() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        return error_from_internal(
+            internal.material_error_kind(&*self.state),
+            internal.material_error_code(&*self.state)
+        );
+    }
+
+    public function params() -> MaterialParams {
+        if (self.state == nullptr) {
+            return default_material_params();
+        }
+        let internal.GfxMaterialParamsOut out =
+            internal.material_params(&*self.state);
+        let math3d.Vec4 color = math3d.Vec4 {
+            x: out.base_r,
+            y: out.base_g,
+            z: out.base_b,
+            w: out.base_a
+        };
+        return MaterialParams {
+            base_color: color,
+            metallic: out.metallic,
+            roughness: out.roughness,
+            emissive: out.emissive
+        };
+    }
+
+    // Replaces the material parameters and rewrites the uniform buffer.
+    public function set_params(MaterialParams params) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.material_set_params(
+            &*self.state,
+            params.base_color.x,
+            params.base_color.y,
+            params.base_color.z,
+            params.base_color.w,
+            params.metallic,
+            params.roughness,
+            params.emissive
+        );
+        return error_from_internal(kind, internal.material_error_code(&*self.state));
+    }
+
+    // Replaces the albedo pixels. byte_count must equal width * height * 4
+    // for the size the material was created with.
+    public function set_albedo(
+        borrow ptr uint8 pixels,
+        uint64 byte_count
+    ) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.material_set_albedo(
+            &*self.state, pixels, byte_count
+        );
+        return error_from_internal(kind, internal.material_error_code(&*self.state));
+    }
+
+    // Binds the material's descriptor set at set 0.
+    public function bind(borrow ptr CommandEncoder encoder) -> GraphicsError {
+        if (self.state == nullptr || (*encoder).state == nullptr) {
+            return invalid_state_error();
+        }
+        var ptr internal.GfxCommandEncoderState enc_state = &*(*encoder).state;
+        let int32 kind = internal.material_bind(&*self.state, &*enc_state);
+        return error_from_internal(
+            kind, internal.command_encoder_error_code(&*enc_state)
+        );
+    }
+
+    // Builds a graphics pipeline that uses this material's pipeline layout
+    // (set 0 = material bind group, 128 bytes push constants). The fragment
+    // shader is supplied by the caller; the material does not embed one.
+    public function create_pipeline(
+        borrow ptr Device device,
+        borrow ptr Shader vertex_shader,
+        borrow ptr Shader fragment_shader,
+        PipelineDesc desc
+    ) -> Pipeline {
+        var ptr internal.GfxPipelineState pipeline_state =
+            memory.allocate<internal.GfxPipelineState>(
+                sizeof(internal.GfxPipelineState)
+            );
+        if (pipeline_state != nullptr) {
+            if (self.state != nullptr && (*device).state != nullptr &&
+                (*vertex_shader).state != nullptr &&
+                (*fragment_shader).state != nullptr) {
+                var ptr internal.GfxDeviceState device_state = &*(*device).state;
+                var ptr internal.GfxShaderState vs_state = &*(*vertex_shader).state;
+                var ptr internal.GfxShaderState fs_state = &*(*fragment_shader).state;
+                var internal.GfxPipelineDescIn input =
+                    pipeline_desc_in_from_public(desc);
+                internal.material_pipeline_init(
+                    pipeline_state,
+                    &*device_state,
+                    &*self.state,
+                    &*vs_state,
+                    &*fs_state,
+                    &input
+                );
+            } else {
+                internal.pipeline_init_invalid(pipeline_state);
+            }
+        }
+        return Pipeline { state: pipeline_state };
+    }
+
+    public function destroy() -> void {
+        if (self.state != nullptr) {
+            internal.material_destroy(&*self.state);
+        }
+    }
+}
+
+impl Drop for Material {
+    void function drop() {
+        if (self.state != nullptr) {
+            self.destroy();
+        }
+    }
+}
+
+// Creates a unit quad mesh with vertex layout position_uv (stride 20 bytes:
+// position x, y, z then u, v) and Uint16 indices. Positions cover the square
+// [0, 1] x [0, 1] with y increasing downwards and UVs (0, 0), (1, 0), (1, 1),
+// (0, 1); the six indices [0, 1, 2, 0, 2, 3] form two triangles. Pair it with
+// quad_2d_matrix() and the sprite shaders for 2D drawing.
+public Mesh function create_quad_mesh(borrow ptr Device device) {
+    var ptr float verts = memory.allocate<float>(80);
+    var ptr uint16 indices = memory.allocate<uint16>(12);
+    if (verts != nullptr) {
+        // Vertex 0: position (0, 0, 0), uv (0, 0).
+        verts[0] = 0.0 as float;
+        verts[1] = 0.0 as float;
+        verts[2] = 0.0 as float;
+        verts[3] = 0.0 as float;
+        verts[4] = 0.0 as float;
+        // Vertex 1: position (1, 0, 0), uv (1, 0).
+        verts[5] = 1.0 as float;
+        verts[6] = 0.0 as float;
+        verts[7] = 0.0 as float;
+        verts[8] = 1.0 as float;
+        verts[9] = 0.0 as float;
+        // Vertex 2: position (1, 1, 0), uv (1, 1).
+        verts[10] = 1.0 as float;
+        verts[11] = 1.0 as float;
+        verts[12] = 0.0 as float;
+        verts[13] = 1.0 as float;
+        verts[14] = 1.0 as float;
+        // Vertex 3: position (0, 1, 0), uv (0, 1).
+        verts[15] = 0.0 as float;
+        verts[16] = 1.0 as float;
+        verts[17] = 0.0 as float;
+        verts[18] = 0.0 as float;
+        verts[19] = 1.0 as float;
+    }
+    if (indices != nullptr) {
+        indices[0] = 0 as uint16;
+        indices[1] = 1 as uint16;
+        indices[2] = 2 as uint16;
+        indices[3] = 0 as uint16;
+        indices[4] = 2 as uint16;
+        indices[5] = 3 as uint16;
+    }
+    var ptr uint8 vbytes = verts as ptr uint8;
+    var ptr uint8 ibytes = indices as ptr uint8;
+    return Mesh.create_indexed(
+        device,
+        vbytes,
+        4 as uint32,
+        20 as uint32,
+        ibytes,
+        6 as uint32,
+        IndexType.Uint16,
+        PrimitiveTopology.TriangleList
+    );
+}
+
+// Draws a mesh with a material in the current render pass: binds the
+// material's set 0, binds the pipeline, binds the mesh buffers at vertex
+// binding 0, pushes the 128-byte scene block (mvp then model) built from
+// camera and model, and draws one instance. The pipeline must be compatible
+// with the active pass and have been created with the material's pipeline
+// layout (or an equivalent one). All failures are recorded on the encoder.
+public GraphicsError function draw_scene_mesh(
+    borrow ptr CommandEncoder encoder,
+    borrow ptr Pipeline pipeline,
+    borrow ptr Mesh mesh,
+    borrow ptr Material material,
+    Camera camera,
+    math3d.Mat4 model
+) {
+    if ((*encoder).state == nullptr) {
+        return invalid_state_error();
+    }
+    var ptr internal.GfxCommandEncoderState enc_state = &*(*encoder).state;
+    if ((*pipeline).state == nullptr || (*mesh).state == nullptr ||
+        (*material).state == nullptr) {
+        let int32 kind = internal.command_encoder_fail_invalid_state(&*enc_state);
+        return error_from_internal(
+            kind, internal.command_encoder_error_code(&*enc_state)
+        );
+    }
+    var ptr internal.GfxPipelineState pipeline_state = &*(*pipeline).state;
+    var ptr internal.GfxMeshState mesh_state = &*(*mesh).state;
+    var ptr internal.GfxMaterialState material_state = &*(*material).state;
+    var ptr float pc = memory.allocate<float>(128);
+    if (pc == nullptr) {
+        return graphics_error(ErrorKind.OutOfMemory, 0 as int32);
+    }
+    scene_write_camera_model(camera, model, pc);
+    var ptr uint8 pc_bytes = pc as ptr uint8;
+    let int32 kind = internal.scene_draw_mesh(
+        &*enc_state,
+        &*pipeline_state,
+        &*mesh_state,
+        &*material_state,
+        pc_bytes,
+        128 as uint32
+    );
+    return error_from_internal(
+        kind, internal.command_encoder_error_code(&*enc_state)
+    );
+}
