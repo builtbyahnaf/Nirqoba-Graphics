@@ -70,6 +70,18 @@ int function main() {
     let ngr.RenderTargetDesc rt_default = ngr.default_render_target_desc();
     print(rt_default.depth_format == gfx.ImageFormat.Depth32Float);
 
+    let ngr.GraphResourceDesc graph_res = ngr.graph_resource_desc(
+        gfx.GraphResourceKind.Color,
+        (4 as int32),
+        (4 as int32),
+        gfx.ImageFormat.Rgba8Unorm
+    );
+    print(graph_res.kind == gfx.GraphResourceKind.Color);
+    var ngr.GraphPassDesc pass_desc = ngr.graph_pass_desc();
+    print(pass_desc.color_attachment);
+    ngr.graph_pass_desc_set_color(&pass_desc, 0 as int32);
+    print(pass_desc.color_attachment);
+
     print(vk.is_compiled_in());
     print(vk.backend_name());
     return 0;
@@ -85,4 +97,10 @@ bool function render_encoder_alias_is_valid(ngr.CommandEncoder encoder) {
 // type; no device is created in this test.
 bool function render_target_alias_is_valid(ngr.RenderTarget target) {
     return target.is_valid();
+}
+
+// Compile-time check that the render module re-exports the RenderGraph planner
+// type; no device is created in this test.
+bool function render_graph_alias_is_valid(ngr.RenderGraph graph) {
+    return graph.is_valid();
 }

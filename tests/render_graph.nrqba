@@ -1,0 +1,914 @@
+import nirqoba_graphics as gfx;
+import nirqoba_graphics.render as ngr;
+
+// CPU-only render graph planner test: descriptor helpers, resource and pass
+// declaration validation and capacity, dependency derivation (write-after-write,
+// write-after-read, read-after-write), read-before-write hazards, cycles,
+// explicit forward dependencies, deterministic ordering, and the image-layout
+// transition plan. No device, window, or GPU work is created by this test.
+
+int function check(bool condition, int failures) {
+    print(condition);
+    if (!condition) { return failures + 1; }
+    return failures;
+}
+
+bool function trans_is(
+    gfx.GraphTransition t,
+    int32 resource,
+    int32 pass,
+    gfx.GraphImageLayout from,
+    gfx.GraphImageLayout to
+) {
+    return t.resource == resource && t.pass == pass &&
+        t.from == from && t.to == to;
+}
+
+int function main() {
+    var int failures = 0;
+    let int32 none = (0 - 1) as int32;
+    let int32 zero = 0 as int32;
+    let gfx.GraphImageLayout undef = gfx.GraphImageLayout.Undefined;
+    let gfx.GraphImageLayout color_layout = gfx.GraphImageLayout.ColorAttachment;
+    let gfx.GraphImageLayout depth_layout = gfx.GraphImageLayout.DepthAttachment;
+    let gfx.GraphImageLayout shader_read = gfx.GraphImageLayout.ShaderRead;
+    let gfx.ImageFormat rgba = gfx.ImageFormat.Rgba8Unorm;
+    let gfx.ErrorKind invalid_arg = gfx.ErrorKind.InvalidArgument;
+
+    // --- Descriptor helpers and defaults -----------------------------------
+    let gfx.GraphPassDesc empty = gfx.graph_pass_desc();
+    failures = check(empty.color_attachment == none, failures);
+    failures = check(empty.depth_attachment == none, failures);
+    failures = check(empty.read_count == zero, failures);
+    failures = check(empty.explicit_dep_count == zero, failures);
+    failures = check(empty.reads[0] == none, failures);
+    failures = check(empty.depends_on[0] == none, failures);
+
+    var gfx.GraphPassDesc d1 = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&d1, 3 as int32);
+    gfx.graph_pass_desc_set_depth(&d1, 2 as int32);
+    gfx.graph_pass_desc_add_read(&d1, 1 as int32);
+    gfx.graph_pass_desc_add_read(&d1, 4 as int32);
+    gfx.graph_pass_desc_add_dependency(&d1, 5 as int32);
+    gfx.graph_pass_desc_add_dependency(&d1, 2 as int32);
+    failures = check(d1.color_attachment == (3 as int32), failures);
+    failures = check(d1.depth_attachment == (2 as int32), failures);
+    failures = check(d1.read_count == (2 as int32), failures);
+    failures = check(
+        d1.reads[0] == (1 as int32) && d1.reads[1] == (4 as int32),
+        failures
+    );
+    failures = check(d1.explicit_dep_count == (2 as int32), failures);
+    failures = check(
+        d1.depends_on[0] == (5 as int32) && d1.depends_on[1] == (2 as int32),
+        failures
+    );
+
+    // Entries past the eighth read or dependency are ignored.
+    var gfx.GraphPassDesc full = gfx.graph_pass_desc();
+    var int i = 0;
+    while (i < 9) {
+        gfx.graph_pass_desc_add_read(&full, i as int32);
+        gfx.graph_pass_desc_add_dependency(&full, i as int32);
+        i = i + 1;
+    }
+    failures = check(full.read_count == (8 as int32), failures);
+    failures = check(full.reads[7] == (7 as int32), failures);
+    failures = check(full.explicit_dep_count == (8 as int32), failures);
+    failures = check(full.depends_on[7] == (7 as int32), failures);
+
+    let gfx.GraphResourceDesc rd = gfx.graph_resource_desc(
+        gfx.GraphResourceKind.Depth,
+        64 as int32,
+        32 as int32,
+        gfx.ImageFormat.Depth32Float
+    );
+    failures = check(rd.kind == gfx.GraphResourceKind.Depth, failures);
+    failures = check(
+        rd.width == (64 as int32) && rd.height == (32 as int32), failures
+    );
+    failures = check(rd.format == gfx.ImageFormat.Depth32Float, failures);
+
+    // --- Resource declarations ---------------------------------------------
+    let gfx.RenderGraph rg = gfx.RenderGraph.create();
+    failures = check(rg.is_valid(), failures);
+    failures = check(rg.resource_count() == zero, failures);
+    failures = check(rg.pass_count() == zero, failures);
+    failures = check(!rg.is_compiled(), failures);
+    failures = check(rg.last_error().kind == gfx.ErrorKind.None, failures);
+
+    failures = check(
+        rg.add_color_resource(64 as int32, 64 as int32, rgba) == (0 as int32),
+        failures
+    );
+    failures = check(
+        rg.add_depth_resource(64 as int32, 64 as int32) == (1 as int32),
+        failures
+    );
+    failures = check(
+        rg.add_texture_resource(16 as int32, 16 as int32, gfx.ImageFormat.Rgba8Srgb) == (2 as int32),
+        failures
+    );
+    failures = check(
+        rg.add_resource(
+            gfx.graph_resource_desc(
+                gfx.GraphResourceKind.Texture,
+                8 as int32,
+                8 as int32,
+                gfx.ImageFormat.Rgba32Float
+            )
+        ) == (3 as int32),
+        failures
+    );
+    failures = check(rg.resource_count() == (4 as int32), failures);
+
+    let gfx.GraphResourceDesc r0 = rg.resource_desc(zero);
+    failures = check(r0.kind == gfx.GraphResourceKind.Color, failures);
+    failures = check(
+        r0.width == (64 as int32) && r0.height == (64 as int32), failures
+    );
+    failures = check(r0.format == rgba, failures);
+    let gfx.GraphResourceDesc r1 = rg.resource_desc(1 as int32);
+    failures = check(r1.kind == gfx.GraphResourceKind.Depth, failures);
+    failures = check(r1.format == gfx.ImageFormat.Depth32Float, failures);
+    let gfx.GraphResourceDesc r2 = rg.resource_desc(2 as int32);
+    failures = check(r2.kind == gfx.GraphResourceKind.Texture, failures);
+    failures = check(
+        r2.width == (16 as int32) && r2.format == gfx.ImageFormat.Rgba8Srgb,
+        failures
+    );
+    let gfx.GraphResourceDesc r3 = rg.resource_desc(3 as int32);
+    failures = check(r3.format == gfx.ImageFormat.Rgba32Float, failures);
+
+    // Out-of-range resource_desc returns a zero-extent Color description.
+    let gfx.GraphResourceDesc r_out = rg.resource_desc(4 as int32);
+    failures = check(r_out.kind == gfx.GraphResourceKind.Color, failures);
+    failures = check(
+        r_out.width == zero && r_out.height == zero && r_out.format == rgba,
+        failures
+    );
+    let gfx.GraphResourceDesc r_neg = rg.resource_desc(none);
+    failures = check(r_neg.kind == gfx.GraphResourceKind.Color, failures);
+    failures = check(r_neg.width == zero && r_neg.height == zero, failures);
+
+    // Rejected declarations return -1, set last_error(), and do not grow the
+    // resource list.
+    failures = check(
+        rg.add_color_resource(zero, 8 as int32, rgba) == none, failures
+    );
+    failures = check(rg.last_error().kind == invalid_arg, failures);
+    failures = check(
+        rg.add_color_resource(8 as int32, (0 - 4) as int32, rgba) == none,
+        failures
+    );
+    failures = check(rg.last_error().kind == invalid_arg, failures);
+    failures = check(
+        rg.add_depth_resource(8 as int32, zero) == none, failures
+    );
+    failures = check(rg.last_error().kind == invalid_arg, failures);
+    failures = check(
+        rg.add_color_resource(8 as int32, 8 as int32, gfx.ImageFormat.Depth32Float) == none,
+        failures
+    );
+    failures = check(rg.last_error().kind == invalid_arg, failures);
+    failures = check(
+        rg.add_texture_resource(8 as int32, 8 as int32, gfx.ImageFormat.Depth32Float) == none,
+        failures
+    );
+    failures = check(rg.last_error().kind == invalid_arg, failures);
+    failures = check(
+        rg.add_resource(
+            gfx.graph_resource_desc(
+                gfx.GraphResourceKind.Depth,
+                8 as int32,
+                8 as int32,
+                rgba
+            )
+        ) == none,
+        failures
+    );
+    failures = check(rg.last_error().kind == invalid_arg, failures);
+    failures = check(
+        rg.add_color_resource(8 as int32, 8 as int32, (77 as gfx.ImageFormat)) == none,
+        failures
+    );
+    failures = check(rg.last_error().kind == invalid_arg, failures);
+    failures = check(rg.resource_count() == (4 as int32), failures);
+
+    // A successful declaration clears the previous error.
+    failures = check(
+        rg.add_color_resource(4 as int32, 4 as int32, gfx.ImageFormat.Bgra8Unorm) == (4 as int32),
+        failures
+    );
+    failures = check(rg.last_error().kind == gfx.ErrorKind.None, failures);
+    failures = check(rg.resource_count() == (5 as int32), failures);
+
+    // --- Capacity ----------------------------------------------------------
+    let gfx.RenderGraph cap = gfx.RenderGraph.create();
+    var bool filled = true;
+    i = 0;
+    while (i < 32) {
+        if (cap.add_color_resource(4 as int32, 4 as int32, rgba) != (i as int32)) {
+            filled = false;
+        }
+        i = i + 1;
+    }
+    failures = check(filled, failures);
+    failures = check(cap.resource_count() == (32 as int32), failures);
+    failures = check(
+        cap.add_color_resource(4 as int32, 4 as int32, rgba) == none, failures
+    );
+    failures = check(cap.last_error().kind == gfx.ErrorKind.Unsupported, failures);
+    failures = check(cap.resource_count() == (32 as int32), failures);
+
+    var gfx.GraphPassDesc cap_pass = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&cap_pass, zero);
+    filled = true;
+    i = 0;
+    while (i < 32) {
+        if (cap.add_pass(cap_pass) != (i as int32)) {
+            filled = false;
+        }
+        i = i + 1;
+    }
+    failures = check(filled, failures);
+    failures = check(cap.pass_count() == (32 as int32), failures);
+    failures = check(cap.add_pass(cap_pass) == none, failures);
+    failures = check(cap.last_error().kind == gfx.ErrorKind.Unsupported, failures);
+    failures = check(cap.pass_count() == (32 as int32), failures);
+
+    // --- Pass declarations -------------------------------------------------
+    let gfx.RenderGraph pg = gfx.RenderGraph.create();
+    let int32 c0 = pg.add_color_resource(16 as int32, 16 as int32, rgba);
+    let int32 d0 = pg.add_depth_resource(16 as int32, 16 as int32);
+    let int32 t0 = pg.add_texture_resource(16 as int32, 16 as int32, rgba);
+    let int32 c1 = pg.add_color_resource(16 as int32, 16 as int32, rgba);
+    failures = check(c0 == zero && d0 == (1 as int32), failures);
+    failures = check(t0 == (2 as int32) && c1 == (3 as int32), failures);
+
+    // No color attachment selected.
+    var gfx.GraphPassDesc pd = gfx.graph_pass_desc();
+    failures = check(pg.add_pass(pd) == none, failures);
+    failures = check(pg.last_error().kind == invalid_arg, failures);
+    // Out-of-range color attachment.
+    gfx.graph_pass_desc_set_color(&pd, 9 as int32);
+    failures = check(pg.add_pass(pd) == none, failures);
+    failures = check(pg.last_error().kind == invalid_arg, failures);
+    // Depth or Texture resources cannot be color attachments.
+    gfx.graph_pass_desc_set_color(&pd, d0);
+    failures = check(pg.add_pass(pd) == none, failures);
+    failures = check(pg.last_error().kind == invalid_arg, failures);
+    gfx.graph_pass_desc_set_color(&pd, t0);
+    failures = check(pg.add_pass(pd) == none, failures);
+    failures = check(pg.last_error().kind == invalid_arg, failures);
+
+    // Depth attachment validation. Color resource as depth.
+    gfx.graph_pass_desc_set_color(&pd, c0);
+    gfx.graph_pass_desc_set_depth(&pd, c1);
+    failures = check(pg.add_pass(pd) == none, failures);
+    failures = check(pg.last_error().kind == invalid_arg, failures);
+    // Texture resource as depth.
+    gfx.graph_pass_desc_set_depth(&pd, t0);
+    failures = check(pg.add_pass(pd) == none, failures);
+    failures = check(pg.last_error().kind == invalid_arg, failures);
+    // Negative depth other than the -1 "no depth" sentinel.
+    gfx.graph_pass_desc_set_depth(&pd, (0 - 5) as int32);
+    failures = check(pg.add_pass(pd) == none, failures);
+    failures = check(pg.last_error().kind == invalid_arg, failures);
+    failures = check(pg.pass_count() == zero, failures);
+
+    // Valid color-only pass.
+    gfx.graph_pass_desc_set_depth(&pd, none);
+    failures = check(pg.add_pass(pd) == (0 as int32), failures);
+    failures = check(pg.last_error().kind == gfx.ErrorKind.None, failures);
+
+    // Read validation: out-of-range, negative, depth resource, own color
+    // attachment, own depth attachment.
+    pd = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pd, c1);
+    gfx.graph_pass_desc_set_depth(&pd, d0);
+    gfx.graph_pass_desc_add_read(&pd, 9 as int32);
+    failures = check(pg.add_pass(pd) == none, failures);
+    failures = check(pg.last_error().kind == invalid_arg, failures);
+
+    pd = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pd, c1);
+    gfx.graph_pass_desc_add_read(&pd, none);
+    failures = check(pg.add_pass(pd) == none, failures);
+    failures = check(pg.last_error().kind == invalid_arg, failures);
+
+    pd = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pd, c1);
+    gfx.graph_pass_desc_add_read(&pd, d0);
+    failures = check(pg.add_pass(pd) == none, failures);
+    failures = check(pg.last_error().kind == invalid_arg, failures);
+
+    pd = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pd, c1);
+    gfx.graph_pass_desc_add_read(&pd, c1);
+    failures = check(pg.add_pass(pd) == none, failures);
+    failures = check(pg.last_error().kind == invalid_arg, failures);
+
+    pd = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pd, c1);
+    gfx.graph_pass_desc_set_depth(&pd, d0);
+    gfx.graph_pass_desc_add_read(&pd, d0);
+    failures = check(pg.add_pass(pd) == none, failures);
+    failures = check(pg.last_error().kind == invalid_arg, failures);
+
+    // Explicit dependency validation: negative, past the fixed pass capacity,
+    // and the pass being declared itself (next pass index is 1).
+    pd = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pd, c1);
+    gfx.graph_pass_desc_add_dependency(&pd, none);
+    failures = check(pg.add_pass(pd) == none, failures);
+    failures = check(pg.last_error().kind == invalid_arg, failures);
+
+    pd = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pd, c1);
+    gfx.graph_pass_desc_add_dependency(&pd, 32 as int32);
+    failures = check(pg.add_pass(pd) == none, failures);
+    failures = check(pg.last_error().kind == invalid_arg, failures);
+
+    pd = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pd, c1);
+    gfx.graph_pass_desc_add_dependency(&pd, 1 as int32);
+    failures = check(pg.add_pass(pd) == none, failures);
+    failures = check(pg.last_error().kind == invalid_arg, failures);
+
+    // Raw descriptions with out-of-range counts are rejected even though the
+    // array data itself is copied with bounded writes.
+    var gfx.GraphPassDesc over_reads = gfx.GraphPassDesc {
+        color_attachment: c1,
+        depth_attachment: none,
+        read_count: 9 as int32,
+        reads: [t0, t0, t0, t0, t0, t0, t0, t0],
+        explicit_dep_count: zero,
+        depends_on: [none, none, none, none, none, none, none, none]
+    };
+    failures = check(pg.add_pass(over_reads) == none, failures);
+    failures = check(pg.last_error().kind == invalid_arg, failures);
+    var gfx.GraphPassDesc neg_reads = gfx.GraphPassDesc {
+        color_attachment: c1,
+        depth_attachment: none,
+        read_count: none,
+        reads: [none, none, none, none, none, none, none, none],
+        explicit_dep_count: zero,
+        depends_on: [none, none, none, none, none, none, none, none]
+    };
+    failures = check(pg.add_pass(neg_reads) == none, failures);
+    failures = check(pg.last_error().kind == invalid_arg, failures);
+    var gfx.GraphPassDesc over_deps = gfx.GraphPassDesc {
+        color_attachment: c1,
+        depth_attachment: none,
+        read_count: zero,
+        reads: [none, none, none, none, none, none, none, none],
+        explicit_dep_count: 9 as int32,
+        depends_on: [zero, zero, zero, zero, zero, zero, zero, zero]
+    };
+    failures = check(pg.add_pass(over_deps) == none, failures);
+    failures = check(pg.last_error().kind == invalid_arg, failures);
+    failures = check(pg.pass_count() == (1 as int32), failures);
+
+    // Pass 1: valid pass with duplicate reads (collapsed at compile time).
+    pd = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pd, c1);
+    gfx.graph_pass_desc_add_read(&pd, t0);
+    gfx.graph_pass_desc_add_read(&pd, t0);
+    gfx.graph_pass_desc_add_read(&pd, t0);
+    failures = check(pg.add_pass(pd) == (1 as int32), failures);
+
+    // Pass 2: explicit forward dependency on pass 3, which is declared after.
+    pd = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pd, c0);
+    gfx.graph_pass_desc_add_dependency(&pd, 3 as int32);
+    failures = check(pg.add_pass(pd) == (2 as int32), failures);
+
+    // Compiling now fails: explicit dependency 3 does not exist yet, and pass 0
+    // already wrote c0 so there is no hazard, but the forward reference is
+    // out of range. The compiled result stays empty and the error is reported.
+    let gfx.GraphicsError fwd_err = pg.compile();
+    failures = check(fwd_err.kind == invalid_arg, failures);
+    failures = check(!pg.is_compiled(), failures);
+    failures = check(pg.last_error().kind == invalid_arg, failures);
+    failures = check(pg.execution_order(zero) == none, failures);
+    failures = check(pg.transition_count() == zero, failures);
+
+    // Pass 3 fills the forward reference.
+    pd = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pd, c1);
+    failures = check(pg.add_pass(pd) == (3 as int32), failures);
+
+    // Pass 0 writes c0; pass 2 writes c0 (WAW: depends on pass 0) and names
+    // pass 3 as an explicit forward dependency. Pass 1 writes c1 and reads
+    // only the external texture t0; pass 3 writes c1 (WAW: depends on pass 1).
+    failures = check(pg.compile().kind == gfx.ErrorKind.None, failures);
+    failures = check(pg.is_compiled(), failures);
+    // Expected order: pass 0 ready first; then pass 1 (lowest ready); pass 2
+    // waits for pass 3. Order: 0, 1, 3, 2.
+    failures = check(pg.execution_order(zero) == zero, failures);
+    failures = check(pg.execution_order(1 as int32) == (1 as int32), failures);
+    failures = check(pg.execution_order(2 as int32) == (3 as int32), failures);
+    failures = check(pg.execution_order(3 as int32) == (2 as int32), failures);
+    failures = check(pg.execution_order(4 as int32) == none, failures);
+    failures = check(pg.execution_order(none) == none, failures);
+    // Direct dependencies are listed in ascending pass order: 0 then 3.
+    failures = check(pg.pass_dependency_count(2 as int32) == (2 as int32), failures);
+    failures = check(pg.pass_dependency(2 as int32, zero) == zero, failures);
+    failures = check(pg.pass_dependency(2 as int32, 1 as int32) == (3 as int32), failures);
+    failures = check(pg.pass_dependency(2 as int32, 2 as int32) == none, failures);
+    // Pass 3 writes c1, previous writer pass 1 (WAW). Pass 1 reads texture
+    // only. So pass 3 depends on pass 1.
+    failures = check(pg.pass_dependency_count(3 as int32) == (1 as int32), failures);
+    failures = check(pg.pass_dependency(3 as int32, zero) == (1 as int32), failures);
+    failures = check(pg.pass_dependency_count(zero) == zero, failures);
+    failures = check(pg.pass_dependency_count(9 as int32) == zero, failures);
+
+    // Transition plan in execution order 0, 1, 3, 2:
+    //  pass 0: color c0 Undefined -> ColorAttachment
+    //  pass 1: color c1 Undefined -> ColorAttachment (t0 is an external input)
+    //  pass 3: color c1 already ColorAttachment -> no transition
+    //  pass 2: color c0 already ColorAttachment -> no transition
+    failures = check(pg.transition_count() == (2 as int32), failures);
+    let gfx.GraphTransition pt0 = pg.transition(zero);
+    failures = check(trans_is(pt0, c0, zero, undef, color_layout), failures);
+    let gfx.GraphTransition pt1 = pg.transition(1 as int32);
+    failures = check(trans_is(pt1, c1, 1 as int32, undef, color_layout), failures);
+    let gfx.GraphTransition pt_oob = pg.transition(2 as int32);
+    failures = check(pt_oob.resource == none && pt_oob.pass == none, failures);
+
+    // Duplicate reads of a single texture do not create edges, and a pass
+    // reading a texture never transitions it.
+    failures = check(pg.pass_dependency_count(1 as int32) == zero, failures);
+
+    // --- Independent passes and depth attachment ---------------------------
+    let gfx.RenderGraph g1 = gfx.RenderGraph.create();
+    let int32 g1c0 = g1.add_color_resource(8 as int32, 8 as int32, rgba);
+    let int32 g1c1 = g1.add_color_resource(8 as int32, 8 as int32, rgba);
+    let int32 g1c2 = g1.add_color_resource(8 as int32, 8 as int32, rgba);
+    var gfx.GraphPassDesc pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, g1c0);
+    failures = check(g1.add_pass(pdesc) == zero, failures);
+    gfx.graph_pass_desc_set_color(&pdesc, g1c1);
+    failures = check(g1.add_pass(pdesc) == (1 as int32), failures);
+    gfx.graph_pass_desc_set_color(&pdesc, g1c2);
+    failures = check(g1.add_pass(pdesc) == (2 as int32), failures);
+    failures = check(g1.compile().kind == gfx.ErrorKind.None, failures);
+
+    // Before compile, accessors report empty; after compile, independent
+    // passes keep declaration order and have no dependencies.
+    failures = check(g1.execution_order(zero) == zero, failures);
+    failures = check(g1.execution_order(1 as int32) == (1 as int32), failures);
+    failures = check(g1.execution_order(2 as int32) == (2 as int32), failures);
+    failures = check(g1.pass_dependency_count(zero) == zero, failures);
+    failures = check(g1.pass_dependency_count(1 as int32) == zero, failures);
+    failures = check(g1.pass_dependency_count(2 as int32) == zero, failures);
+    failures = check(g1.pass_dependency(zero, zero) == none, failures);
+    failures = check(g1.transition_count() == (3 as int32), failures);
+    let gfx.GraphTransition g1t0 = g1.transition(zero);
+    failures = check(trans_is(g1t0, g1c0, zero, undef, color_layout), failures);
+    let gfx.GraphTransition g1t1 = g1.transition(1 as int32);
+    failures = check(trans_is(g1t1, g1c1, 1 as int32, undef, color_layout), failures);
+    let gfx.GraphTransition g1t2 = g1.transition(2 as int32);
+    failures = check(trans_is(g1t2, g1c2, 2 as int32, undef, color_layout), failures);
+
+    // Depth attachment: color transition first, then depth, within one pass.
+    let gfx.RenderGraph gd = gfx.RenderGraph.create();
+    let int32 gdc = gd.add_color_resource(8 as int32, 8 as int32, rgba);
+    let int32 gdd = gd.add_depth_resource(8 as int32, 8 as int32);
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, gdc);
+    gfx.graph_pass_desc_set_depth(&pdesc, gdd);
+    failures = check(gd.add_pass(pdesc) == zero, failures);
+    failures = check(gd.compile().kind == gfx.ErrorKind.None, failures);
+    failures = check(gd.transition_count() == (2 as int32), failures);
+    let gfx.GraphTransition gdt0 = gd.transition(zero);
+    failures = check(trans_is(gdt0, gdc, zero, undef, color_layout), failures);
+    let gfx.GraphTransition gdt1 = gd.transition(1 as int32);
+    failures = check(trans_is(gdt1, gdd, zero, undef, depth_layout), failures);
+
+    // --- Linear chain: RAW, WAR, WAW, and layout round-trips ---------------
+    let gfx.RenderGraph chain = gfx.RenderGraph.create();
+    let int32 ch_a = chain.add_color_resource(32 as int32, 32 as int32, rgba);
+    let int32 ch_b = chain.add_color_resource(32 as int32, 32 as int32, rgba);
+    // Pass 0: write A.
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, ch_a);
+    failures = check(chain.add_pass(pdesc) == zero, failures);
+    // Pass 1: write B, read A.
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, ch_b);
+    gfx.graph_pass_desc_add_read(&pdesc, ch_a);
+    failures = check(chain.add_pass(pdesc) == (1 as int32), failures);
+    // Pass 2: write A, read B. Depends on pass 0 (WAW on A) and pass 1
+    // (WAR on A: pass 1 read the earlier contents; RAW on B).
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, ch_a);
+    gfx.graph_pass_desc_add_read(&pdesc, ch_b);
+    failures = check(chain.add_pass(pdesc) == (2 as int32), failures);
+
+    failures = check(chain.compile().kind == gfx.ErrorKind.None, failures);
+    failures = check(chain.execution_order(zero) == zero, failures);
+    failures = check(chain.execution_order(1 as int32) == (1 as int32), failures);
+    failures = check(chain.execution_order(2 as int32) == (2 as int32), failures);
+    failures = check(chain.pass_dependency_count(zero) == zero, failures);
+    failures = check(chain.pass_dependency_count(1 as int32) == (1 as int32), failures);
+    failures = check(chain.pass_dependency(1 as int32, zero) == zero, failures);
+    failures = check(chain.pass_dependency_count(2 as int32) == (2 as int32), failures);
+    failures = check(chain.pass_dependency(2 as int32, zero) == zero, failures);
+    failures = check(chain.pass_dependency(2 as int32, 1 as int32) == (1 as int32), failures);
+    failures = check(chain.pass_dependency(2 as int32, 2 as int32) == none, failures);
+    failures = check(chain.pass_dependency(9 as int32, zero) == none, failures);
+
+    // Transition sequence:
+    //  pass 0: A Undefined -> ColorAttachment
+    //  pass 1: A ColorAttachment -> ShaderRead; B Undefined -> ColorAttachment
+    //  pass 2: B ColorAttachment -> ShaderRead; A ShaderRead -> ColorAttachment
+    failures = check(chain.transition_count() == (5 as int32), failures);
+    let gfx.GraphTransition ct0 = chain.transition(zero);
+    failures = check(trans_is(ct0, ch_a, zero, undef, color_layout), failures);
+    let gfx.GraphTransition ct1 = chain.transition(1 as int32);
+    failures = check(trans_is(ct1, ch_a, 1 as int32, color_layout, shader_read), failures);
+    let gfx.GraphTransition ct2 = chain.transition(2 as int32);
+    failures = check(trans_is(ct2, ch_b, 1 as int32, undef, color_layout), failures);
+    let gfx.GraphTransition ct3 = chain.transition(3 as int32);
+    failures = check(trans_is(ct3, ch_b, 2 as int32, color_layout, shader_read), failures);
+    let gfx.GraphTransition ct4 = chain.transition(4 as int32);
+    failures = check(trans_is(ct4, ch_a, 2 as int32, shader_read, color_layout), failures);
+    let gfx.GraphTransition ct_oob = chain.transition(5 as int32);
+    failures = check(ct_oob.resource == none && ct_oob.pass == none, failures);
+
+    // --- Depth writes: WAW and transitions back and forth ------------------
+    let gfx.RenderGraph dp = gfx.RenderGraph.create();
+    let int32 dp_c = dp.add_color_resource(8 as int32, 8 as int32, rgba);
+    let int32 dp_d = dp.add_depth_resource(8 as int32, 8 as int32);
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, dp_c);
+    gfx.graph_pass_desc_set_depth(&pdesc, dp_d);
+    failures = check(dp.add_pass(pdesc) == zero, failures);
+    failures = check(dp.add_pass(pdesc) == (1 as int32), failures);
+    failures = check(dp.compile().kind == gfx.ErrorKind.None, failures);
+    failures = check(dp.pass_dependency_count(1 as int32) == (1 as int32), failures);
+    failures = check(dp.pass_dependency(1 as int32, zero) == zero, failures);
+    // Pass 0: C Undefined -> ColorAttachment, D Undefined -> DepthAttachment.
+    // Pass 1: C and D are already attachments -> no transitions.
+    failures = check(dp.transition_count() == (2 as int32), failures);
+
+    // --- Explicit forward dependency reordering ----------------------------
+    let gfx.RenderGraph fw = gfx.RenderGraph.create();
+    let int32 fw_a = fw.add_color_resource(8 as int32, 8 as int32, rgba);
+    let int32 fw_b = fw.add_color_resource(8 as int32, 8 as int32, rgba);
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, fw_a);
+    gfx.graph_pass_desc_add_dependency(&pdesc, 1 as int32);
+    failures = check(fw.add_pass(pdesc) == zero, failures);
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, fw_b);
+    failures = check(fw.add_pass(pdesc) == (1 as int32), failures);
+    failures = check(fw.compile().kind == gfx.ErrorKind.None, failures);
+    failures = check(fw.execution_order(zero) == (1 as int32), failures);
+    failures = check(fw.execution_order(1 as int32) == zero, failures);
+    failures = check(fw.pass_dependency_count(zero) == (1 as int32), failures);
+    failures = check(fw.pass_dependency(zero, zero) == (1 as int32), failures);
+    // Transitions follow execution order: pass 1's B, then pass 0's A.
+    failures = check(fw.transition_count() == (2 as int32), failures);
+    let gfx.GraphTransition fwt0 = fw.transition(zero);
+    failures = check(trans_is(fwt0, fw_b, 1 as int32, undef, color_layout), failures);
+    let gfx.GraphTransition fwt1 = fw.transition(1 as int32);
+    failures = check(trans_is(fwt1, fw_a, zero, undef, color_layout), failures);
+
+    // Duplicate explicit dependencies collapse into one edge; ascending order.
+    let gfx.RenderGraph dup = gfx.RenderGraph.create();
+    let int32 dup_a = dup.add_color_resource(8 as int32, 8 as int32, rgba);
+    let int32 dup_b = dup.add_color_resource(8 as int32, 8 as int32, rgba);
+    let int32 dup_c = dup.add_color_resource(8 as int32, 8 as int32, rgba);
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, dup_a);
+    failures = check(dup.add_pass(pdesc) == zero, failures);
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, dup_b);
+    failures = check(dup.add_pass(pdesc) == (1 as int32), failures);
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, dup_c);
+    gfx.graph_pass_desc_add_dependency(&pdesc, 1 as int32);
+    gfx.graph_pass_desc_add_dependency(&pdesc, 1 as int32);
+    gfx.graph_pass_desc_add_dependency(&pdesc, zero);
+    gfx.graph_pass_desc_add_dependency(&pdesc, zero);
+    failures = check(dup.add_pass(pdesc) == (2 as int32), failures);
+    failures = check(dup.compile().kind == gfx.ErrorKind.None, failures);
+    failures = check(dup.pass_dependency_count(2 as int32) == (2 as int32), failures);
+    failures = check(dup.pass_dependency(2 as int32, zero) == zero, failures);
+    failures = check(dup.pass_dependency(2 as int32, 1 as int32) == (1 as int32), failures);
+
+    // --- Texture inputs ----------------------------------------------------
+    let gfx.RenderGraph texg = gfx.RenderGraph.create();
+    let int32 tg_c = texg.add_color_resource(8 as int32, 8 as int32, rgba);
+    let int32 tg_t = texg.add_texture_resource(8 as int32, 8 as int32, rgba);
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, tg_c);
+    gfx.graph_pass_desc_add_read(&pdesc, tg_t);
+    failures = check(texg.add_pass(pdesc) == zero, failures);
+    // Reading an external texture needs no writer and creates no edges.
+    failures = check(texg.compile().kind == gfx.ErrorKind.None, failures);
+    failures = check(texg.pass_dependency_count(zero) == zero, failures);
+    // The texture is already ShaderRead, so only the color attachment
+    // transition is planned.
+    failures = check(texg.transition_count() == (1 as int32), failures);
+    let gfx.GraphTransition tgt0 = texg.transition(zero);
+    failures = check(trans_is(tgt0, tg_c, zero, undef, color_layout), failures);
+
+    // Duplicate reads of the same Color resource collapse into a single edge
+    // and a single sampled-read transition.
+    let gfx.RenderGraph dcol = gfx.RenderGraph.create();
+    let int32 dc_a = dcol.add_color_resource(8 as int32, 8 as int32, rgba);
+    let int32 dc_b = dcol.add_color_resource(8 as int32, 8 as int32, rgba);
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, dc_a);
+    failures = check(dcol.add_pass(pdesc) == zero, failures);
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, dc_b);
+    gfx.graph_pass_desc_add_read(&pdesc, dc_a);
+    gfx.graph_pass_desc_add_read(&pdesc, dc_a);
+    gfx.graph_pass_desc_add_read(&pdesc, dc_a);
+    failures = check(dcol.add_pass(pdesc) == (1 as int32), failures);
+    failures = check(dcol.compile().kind == gfx.ErrorKind.None, failures);
+    failures = check(dcol.pass_dependency_count(1 as int32) == (1 as int32), failures);
+    failures = check(dcol.pass_dependency(1 as int32, zero) == zero, failures);
+    failures = check(dcol.transition_count() == (3 as int32), failures);
+    let gfx.GraphTransition dct0 = dcol.transition(zero);
+    failures = check(trans_is(dct0, dc_a, zero, undef, color_layout), failures);
+    let gfx.GraphTransition dct1 = dcol.transition(1 as int32);
+    failures = check(trans_is(dct1, dc_a, 1 as int32, color_layout, shader_read), failures);
+    let gfx.GraphTransition dct2 = dcol.transition(2 as int32);
+    failures = check(trans_is(dct2, dc_b, 1 as int32, undef, color_layout), failures);
+
+    // Sampled read ordering: ColorAttachment -> ShaderRead happens before the
+    // pass's own color attachment, and both reads precede attachments even if
+    // the pass's reads were declared with a resource that moves to ShaderRead.
+    let gfx.RenderGraph orderg = gfx.RenderGraph.create();
+    let int32 og_a = orderg.add_color_resource(8 as int32, 8 as int32, rgba);
+    let int32 og_b = orderg.add_color_resource(8 as int32, 8 as int32, rgba);
+    let int32 og_c = orderg.add_color_resource(8 as int32, 8 as int32, rgba);
+    let int32 og_d = orderg.add_depth_resource(8 as int32, 8 as int32);
+    // Pass 0 writes A, B, C in sequence so all become ColorAttachment.
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, og_a);
+    failures = check(orderg.add_pass(pdesc) == zero, failures);
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, og_b);
+    failures = check(orderg.add_pass(pdesc) == (1 as int32), failures);
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, og_c);
+    failures = check(orderg.add_pass(pdesc) == (2 as int32), failures);
+    // Pass 3 reads A and B, writes C, and attaches depth D. Dependencies:
+    // A -> pass 0, B -> pass 1, C WAW -> pass 2. All earlier passes placed
+    // first anyway. Transitions for pass 3: A (Color->ShaderRead),
+    // B (Color->ShaderRead), C already ColorAttachment (none), D
+    // (Undefined->DepthAttachment).
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, og_c);
+    gfx.graph_pass_desc_set_depth(&pdesc, og_d);
+    gfx.graph_pass_desc_add_read(&pdesc, og_a);
+    gfx.graph_pass_desc_add_read(&pdesc, og_b);
+    failures = check(orderg.add_pass(pdesc) == (3 as int32), failures);
+    failures = check(orderg.compile().kind == gfx.ErrorKind.None, failures);
+    failures = check(orderg.execution_order(zero) == zero, failures);
+    failures = check(orderg.execution_order(1 as int32) == (1 as int32), failures);
+    failures = check(orderg.execution_order(2 as int32) == (2 as int32), failures);
+    failures = check(orderg.execution_order(3 as int32) == (3 as int32), failures);
+    failures = check(orderg.pass_dependency_count(3 as int32) == (3 as int32), failures);
+    failures = check(orderg.pass_dependency(3 as int32, zero) == zero, failures);
+    failures = check(orderg.pass_dependency(3 as int32, 1 as int32) == (1 as int32), failures);
+    failures = check(orderg.pass_dependency(3 as int32, 2 as int32) == (2 as int32), failures);
+    // Pass 0..2 each emit one color transition (3), pass 3 emits three
+    // (A read, B read, D depth; C is already its color attachment layout).
+    failures = check(orderg.transition_count() == (6 as int32), failures);
+    let gfx.GraphTransition ot3 = orderg.transition(3 as int32);
+    failures = check(trans_is(ot3, og_a, 3 as int32, color_layout, shader_read), failures);
+    let gfx.GraphTransition ot4 = orderg.transition(4 as int32);
+    failures = check(trans_is(ot4, og_b, 3 as int32, color_layout, shader_read), failures);
+    let gfx.GraphTransition ot5 = orderg.transition(5 as int32);
+    failures = check(trans_is(ot5, og_d, 3 as int32, undef, depth_layout), failures);
+
+    // --- Read-before-write hazard ------------------------------------------
+    let gfx.RenderGraph hz = gfx.RenderGraph.create();
+    let int32 hz_a = hz.add_color_resource(8 as int32, 8 as int32, rgba);
+    let int32 hz_b = hz.add_color_resource(8 as int32, 8 as int32, rgba);
+    // Pass 0 writes B; pass 1 reads A, which has no writer at all.
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, hz_b);
+    failures = check(hz.add_pass(pdesc) == zero, failures);
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, hz_a);
+    gfx.graph_pass_desc_add_read(&pdesc, hz_a);
+    // Reading its own color attachment is rejected at declaration time.
+    failures = check(hz.add_pass(pdesc) == none, failures);
+    failures = check(hz.last_error().kind == invalid_arg, failures);
+    // Use a second color so the read is legal at declaration time.
+    let int32 hz_c = hz.add_color_resource(8 as int32, 8 as int32, rgba);
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, hz_c);
+    gfx.graph_pass_desc_add_read(&pdesc, hz_a);
+    failures = check(hz.add_pass(pdesc) == (1 as int32), failures);
+    failures = check(hz.compile().kind == gfx.ErrorKind.InvalidState, failures);
+    failures = check(!hz.is_compiled(), failures);
+    failures = check(hz.last_error().kind == gfx.ErrorKind.InvalidState, failures);
+    failures = check(hz.execution_order(zero) == none, failures);
+    failures = check(hz.transition_count() == zero, failures);
+
+    // A Color resource that is never written at all and never read is fine.
+    let gfx.RenderGraph nw = gfx.RenderGraph.create();
+    let int32 nw_a = nw.add_color_resource(8 as int32, 8 as int32, rgba);
+    let int32 nw_b = nw.add_color_resource(8 as int32, 8 as int32, rgba);
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, nw_a);
+    failures = check(nw.add_pass(pdesc) == zero, failures);
+    failures = check(nw.compile().kind == gfx.ErrorKind.None, failures);
+    failures = check(nw.transition_count() == (1 as int32), failures);
+    // nw_b was never touched, so it has no transition.
+    let gfx.GraphTransition nwt0 = nw.transition(zero);
+    failures = check(trans_is(nwt0, nw_a, zero, undef, color_layout), failures);
+
+    // --- Cycles ------------------------------------------------------------
+    let gfx.RenderGraph cy = gfx.RenderGraph.create();
+    let int32 cy_a = cy.add_color_resource(8 as int32, 8 as int32, rgba);
+    let int32 cy_b = cy.add_color_resource(8 as int32, 8 as int32, rgba);
+    // Mutual explicit forward dependencies form a cycle.
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, cy_a);
+    gfx.graph_pass_desc_add_dependency(&pdesc, 1 as int32);
+    failures = check(cy.add_pass(pdesc) == zero, failures);
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, cy_b);
+    gfx.graph_pass_desc_add_dependency(&pdesc, zero);
+    failures = check(cy.add_pass(pdesc) == (1 as int32), failures);
+    failures = check(cy.compile().kind == gfx.ErrorKind.InvalidState, failures);
+    failures = check(!cy.is_compiled(), failures);
+    failures = check(cy.last_error().kind == gfx.ErrorKind.InvalidState, failures);
+    failures = check(cy.execution_order(zero) == none, failures);
+
+    // A three-pass cycle mixed with data-derived edges: pass 0 writes A and
+    // depends on pass 2; pass 1 reads A (depends on pass 0); pass 2 writes A
+    // (depends on pass 0 and pass 1) -> explicit 0 -> 2 closes the cycle.
+    let gfx.RenderGraph cy3 = gfx.RenderGraph.create();
+    let int32 cy3_a = cy3.add_color_resource(8 as int32, 8 as int32, rgba);
+    let int32 cy3_b = cy3.add_color_resource(8 as int32, 8 as int32, rgba);
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, cy3_a);
+    gfx.graph_pass_desc_add_dependency(&pdesc, 2 as int32);
+    failures = check(cy3.add_pass(pdesc) == zero, failures);
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, cy3_b);
+    gfx.graph_pass_desc_add_read(&pdesc, cy3_a);
+    failures = check(cy3.add_pass(pdesc) == (1 as int32), failures);
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, cy3_a);
+    failures = check(cy3.add_pass(pdesc) == (2 as int32), failures);
+    failures = check(cy3.compile().kind == gfx.ErrorKind.InvalidState, failures);
+    failures = check(!cy3.is_compiled(), failures);
+
+    // --- Invalidation and recompilation ------------------------------------
+    let gfx.RenderGraph iv = gfx.RenderGraph.create();
+    let int32 iv_a = iv.add_color_resource(8 as int32, 8 as int32, rgba);
+    let int32 iv_b = iv.add_color_resource(8 as int32, 8 as int32, rgba);
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, iv_a);
+    failures = check(iv.add_pass(pdesc) == zero, failures);
+    failures = check(iv.compile().kind == gfx.ErrorKind.None, failures);
+    failures = check(iv.is_compiled(), failures);
+    failures = check(iv.execution_order(zero) == zero, failures);
+    failures = check(iv.transition_count() == (1 as int32), failures);
+
+    // A failed add leaves the compiled plan intact and records the error.
+    pdesc = gfx.graph_pass_desc();
+    failures = check(iv.add_pass(pdesc) == none, failures);
+    failures = check(iv.last_error().kind == invalid_arg, failures);
+    failures = check(iv.is_compiled(), failures);
+    failures = check(iv.execution_order(zero) == zero, failures);
+    failures = check(iv.transition_count() == (1 as int32), failures);
+    failures = check(iv.pass_count() == (1 as int32), failures);
+
+    // A successful add invalidates the compiled plan, clears the error, and
+    // the accessors report empty until compile() runs again.
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, iv_b);
+    failures = check(iv.add_pass(pdesc) == (1 as int32), failures);
+    failures = check(iv.last_error().kind == gfx.ErrorKind.None, failures);
+    failures = check(!iv.is_compiled(), failures);
+    failures = check(iv.execution_order(zero) == none, failures);
+    failures = check(iv.transition_count() == zero, failures);
+    failures = check(iv.pass_dependency_count(zero) == zero, failures);
+    failures = check(iv.pass_dependency(zero, zero) == none, failures);
+    let gfx.GraphTransition iv_empty = iv.transition(zero);
+    failures = check(iv_empty.resource == none && iv_empty.pass == none, failures);
+
+    failures = check(iv.compile().kind == gfx.ErrorKind.None, failures);
+    failures = check(iv.pass_count() == (2 as int32), failures);
+    failures = check(iv.execution_order(zero) == zero, failures);
+    failures = check(iv.execution_order(1 as int32) == (1 as int32), failures);
+    failures = check(iv.transition_count() == (2 as int32), failures);
+    let gfx.GraphTransition ivi1 = iv.transition(1 as int32);
+    failures = check(trans_is(ivi1, iv_b, 1 as int32, undef, color_layout), failures);
+
+    // Compiling twice is deterministic and idempotent.
+    failures = check(iv.compile().kind == gfx.ErrorKind.None, failures);
+    failures = check(iv.execution_order(zero) == zero, failures);
+    failures = check(iv.execution_order(1 as int32) == (1 as int32), failures);
+    failures = check(iv.transition_count() == (2 as int32), failures);
+
+    // Adding a resource also invalidates a compiled plan.
+    failures = check(iv.add_color_resource(8 as int32, 8 as int32, rgba) == (2 as int32), failures);
+    failures = check(!iv.is_compiled(), failures);
+
+    // --- Failure clears an older compiled plan -----------------------------
+    let gfx.RenderGraph cf = gfx.RenderGraph.create();
+    let int32 cf_a = cf.add_color_resource(8 as int32, 8 as int32, rgba);
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, cf_a);
+    failures = check(cf.add_pass(pdesc) == zero, failures);
+    failures = check(cf.compile().kind == gfx.ErrorKind.None, failures);
+    failures = check(cf.is_compiled(), failures);
+    // Declaring a pass with a valid forward dependency on a missing pass makes
+    // compile() fail; the previously compiled plan is discarded.
+    let int32 cf_b = cf.add_color_resource(8 as int32, 8 as int32, rgba);
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, cf_b);
+    gfx.graph_pass_desc_add_dependency(&pdesc, 5 as int32);
+    failures = check(cf.add_pass(pdesc) == (1 as int32), failures);
+    failures = check(cf.compile().kind == invalid_arg, failures);
+    failures = check(!cf.is_compiled(), failures);
+    failures = check(cf.execution_order(zero) == none, failures);
+    failures = check(cf.transition_count() == zero, failures);
+
+    // Declare passes 2..5 (all writing cf_a) so the forward reference to pass
+    // 5 now resolves. Each successful add clears the stored error; compiling
+    // then produces a fresh plan.
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, cf_a);
+    failures = check(cf.add_pass(pdesc) == (2 as int32), failures);
+    failures = check(cf.add_pass(pdesc) == (3 as int32), failures);
+    failures = check(cf.add_pass(pdesc) == (4 as int32), failures);
+    failures = check(cf.add_pass(pdesc) == (5 as int32), failures);
+    failures = check(cf.last_error().kind == gfx.ErrorKind.None, failures);
+    failures = check(cf.compile().kind == gfx.ErrorKind.None, failures);
+    failures = check(cf.last_error().kind == gfx.ErrorKind.None, failures);
+    failures = check(cf.is_compiled(), failures);
+    failures = check(cf.pass_count() == (6 as int32), failures);
+    // Pass 0 writes cf_a; passes 2..5 write cf_a too, so they form a chain
+    // 0 -> 2 -> 3 -> 4 -> 5; pass 1 depends on pass 5 and writes cf_b. All
+    // ready passes in order: 0, then 2, 3, 4, 5, then 1. Lowest ready pass
+    // first means order 0, 2, 3, 4, 5, 1.
+    failures = check(cf.execution_order(zero) == zero, failures);
+    failures = check(cf.execution_order(1 as int32) == (2 as int32), failures);
+    failures = check(cf.execution_order(2 as int32) == (3 as int32), failures);
+    failures = check(cf.execution_order(3 as int32) == (4 as int32), failures);
+    failures = check(cf.execution_order(4 as int32) == (5 as int32), failures);
+    failures = check(cf.execution_order(5 as int32) == (1 as int32), failures);
+    failures = check(cf.pass_dependency_count(1 as int32) == (1 as int32), failures);
+    failures = check(cf.pass_dependency(1 as int32, zero) == (5 as int32), failures);
+
+    // --- Teardown ----------------------------------------------------------
+    let gfx.RenderGraph gone = gfx.RenderGraph.create();
+    failures = check(gone.is_valid(), failures);
+    failures = check(gone.add_color_resource(8 as int32, 8 as int32, rgba) == zero, failures);
+    pdesc = gfx.graph_pass_desc();
+    gfx.graph_pass_desc_set_color(&pdesc, zero);
+    failures = check(gone.add_pass(pdesc) == zero, failures);
+    failures = check(gone.compile().kind == gfx.ErrorKind.None, failures);
+    gone.destroy();
+    failures = check(!gone.is_valid(), failures);
+    failures = check(!gone.is_compiled(), failures);
+    failures = check(gone.resource_count() == zero, failures);
+    failures = check(gone.pass_count() == zero, failures);
+    failures = check(gone.execution_order(zero) == none, failures);
+    failures = check(gone.transition_count() == zero, failures);
+    failures = check(gone.add_color_resource(8 as int32, 8 as int32, rgba) == none, failures);
+    failures = check(gone.last_error().kind == gfx.ErrorKind.InvalidState, failures);
+    failures = check(gone.add_pass(pdesc) == none, failures);
+    failures = check(gone.compile().kind == gfx.ErrorKind.InvalidState, failures);
+    failures = check(gone.last_error().kind == gfx.ErrorKind.InvalidState, failures);
+    // destroy() is idempotent.
+    gone.destroy();
+    failures = check(!gone.is_valid(), failures);
+    gone.destroy();
+    failures = check(!gone.is_valid(), failures);
+
+    // A graph left in scope is cleaned up by Drop without explicit destroy().
+    let gfx.RenderGraph scoped = gfx.RenderGraph.create();
+    failures = check(scoped.is_valid(), failures);
+    failures = check(scoped.add_depth_resource(4 as int32, 4 as int32) == zero, failures);
+
+    // The render submodule exposes the same planner type and helpers.
+    let ngr.RenderGraph via_render = ngr.create_render_graph();
+    var ngr.GraphPassDesc via_pd = ngr.graph_pass_desc();
+    let int32 via_c = via_render.add_color_resource(4 as int32, 4 as int32, rgba);
+    failures = check(via_c == zero, failures);
+    ngr.graph_pass_desc_set_color(&via_pd, via_c);
+    failures = check(via_render.add_pass(via_pd) == zero, failures);
+    failures = check(via_render.compile().kind == gfx.ErrorKind.None, failures);
+    let gfx.GraphTransition via_t = via_render.transition(zero);
+    failures = check(trans_is(via_t, via_c, zero, undef, color_layout), failures);
+
+    print(failures == 0);
+    return failures;
+}

@@ -197,6 +197,41 @@ uses its own release version, independent of the Nirqoba compiler version.
   draws, sampling a completed target into a second color-only target,
   destroyed-handle behavior, and exact resource accounting on real Vulkan
   hardware.
+- CPU-only render graph planner: `GraphResourceKind` (Color, Depth, Texture),
+  `GraphImageLayout` (Undefined, ColorAttachment, DepthAttachment, ShaderRead),
+  `GraphResourceDesc`, `GraphPassDesc`, `GraphTransition`,
+  `graph_resource_desc`, `graph_pass_desc`, and the pass-description mutators
+  `graph_pass_desc_set_color`, `graph_pass_desc_set_depth`,
+  `graph_pass_desc_add_read`, and `graph_pass_desc_add_dependency`.
+  `RenderGraph.create()` needs no device. A graph holds up to 32 resources and
+  32 passes, each pass with up to 8 sampled reads and 8 explicit dependencies.
+  `add_resource`/`add_color_resource`/`add_depth_resource`/`add_texture_resource`
+  and `add_pass` validate declarations and report `InvalidArgument`,
+  `Unsupported` at capacity, or `InvalidState` after destroy. `compile()`
+  derives write-after-write, write-after-read, and read-after-write dependencies
+  per Color/Depth resource (Texture resources are external inputs), reports
+  read-before-write hazards and dependency cycles as `InvalidState` and explicit
+  references to missing passes as `InvalidArgument`, and produces a
+  deterministic lowest-ready-pass topological order, per-pass direct dependency
+  lists, and an image-layout transition plan in execution order. `execution_order`,
+  `pass_dependency_count`, `pass_dependency`, `transition_count`, and
+  `transition` expose the compiled plan. Declaring a resource or pass after a
+  successful compile invalidates the plan until `compile()` runs again; a failed
+  declaration leaves the compiled plan intact. This is a planner only: it
+  records no GPU commands, executes nothing, and performs no transient-resource
+  aliasing.
+- `nirqoba_graphics.render` is now module version 5 and re-exports the render
+  graph planner (`RenderGraph`, `GraphResourceKind`, `GraphImageLayout`,
+  `GraphResourceDesc`, `GraphPassDesc`, `GraphTransition`) with
+  `create_render_graph`, `graph_resource_desc`, `graph_pass_desc`,
+  `graph_pass_desc_set_color`, and `graph_pass_desc_add_read` wrappers.
+- Phase 6 render-graph validation: `tests/render_graph.nrqba` is a CPU-only test
+  covering descriptor defaults and helper capacity, resource and pass
+  declaration validation, resource/pass capacity limits, forward references,
+  dependency derivation (WAW, WAR, RAW), texture inputs, read-before-write
+  hazards, cycles, duplicate collapsing, deterministic ordering, transition
+  planning and ordering, invalidation/recompilation, failure handling, and
+  teardown.
 
 ### Fixed
 

@@ -10238,3 +10238,764 @@ public int32 function texture_bind(
     texture_clear_error(state);
     return GFX_ERR_NONE;
 }
+
+
+// ---------------------------------------------------------------------------
+// Render graph planner (CPU only)
+// ---------------------------------------------------------------------------
+// The planner holds resource and pass declarations and, after compile(), a
+// deterministic execution order, direct dependency lists, and an image-layout
+// transition plan. It never touches a device, never records GPU commands, and
+// performs no transient-resource aliasing. Capacity is fixed: 32 resources,
+// 32 passes, 8 reads and 8 explicit dependencies per pass, and up to 320
+// planned transitions (ten per pass: eight sampled reads plus two attachments).
+
+public const int32 GFX_GRAPH_MAX_RESOURCES = 32;
+public const int32 GFX_GRAPH_MAX_PASSES = 32;
+public const int32 GFX_GRAPH_MAX_READS = 8;
+public const int32 GFX_GRAPH_MAX_EXPLICIT_DEPS = 8;
+public const int32 GFX_GRAPH_MAX_TRANSITIONS = 320;
+public const int32 GFX_GRAPH_MAX_EDGES = 1024;
+
+public const int32 GFX_GRAPH_RESOURCE_COLOR = 0;
+public const int32 GFX_GRAPH_RESOURCE_DEPTH = 1;
+public const int32 GFX_GRAPH_RESOURCE_TEXTURE = 2;
+
+public const int32 GFX_GRAPH_LAYOUT_UNDEFINED = 0;
+public const int32 GFX_GRAPH_LAYOUT_COLOR_ATTACHMENT = 1;
+public const int32 GFX_GRAPH_LAYOUT_DEPTH_ATTACHMENT = 2;
+public const int32 GFX_GRAPH_LAYOUT_SHADER_READ = 3;
+
+public struct GfxGraphResource {
+    public int32 kind;
+    public int32 width;
+    public int32 height;
+    public int32 format;
+}
+
+public struct GfxGraphPass {
+    public int32 color_attachment;
+    public int32 depth_attachment;
+    public int32 read_count;
+    public int32[8] reads;
+    public int32 explicit_count;
+    public int32[8] depends_on;
+}
+
+public struct GfxGraphTransition {
+    public int32 resource;
+    public int32 pass;
+    public int32 from_layout;
+    public int32 to_layout;
+}
+
+// Fixed array extents mirror the GFX_GRAPH_MAX_* constants above: 32
+// resources, 32 passes, 8 reads/dependencies per pass, 320 transitions, and a
+// 32x32 edge table (1024 entries).
+public struct GfxRenderGraphState {
+    public int32 resource_count;
+    public GfxGraphResource[32] resources;
+    public int32 pass_count;
+    public GfxGraphPass[32] passes;
+    public bool compiled;
+    public bool destroyed;
+    public int32 error_kind;
+    public int32 error_code;
+    // Compiled outputs. execution_order is indexed by execution position;
+    // dep_counts and dep_lists are indexed by pass index, with dep_lists
+    // stored row-major at pass * 32 + slot.
+    public int32 order_count;
+    public int32[32] execution_order;
+    public int32[32] dep_counts;
+    public int32[1024] dep_lists;
+    public int32 transition_count;
+    public GfxGraphTransition[320] transitions;
+    // Planner scratch, rewritten by every compile.
+    public int32[1024] edge_scratch;
+    public int32[32] layout_scratch;
+}
+
+GfxGraphPass function empty_graph_pass() {
+    let int32 none = (0 - 1) as int32;
+    return GfxGraphPass {
+        color_attachment: none,
+        depth_attachment: none,
+        read_count: 0 as int32,
+        reads: [none, none, none, none, none, none, none, none],
+        explicit_count: 0 as int32,
+        depends_on: [none, none, none, none, none, none, none, none]
+    };
+}
+
+int32 function render_graph_fail(borrow mut ptr GfxRenderGraphState state, int32 kind, int32 code) {
+    (*state).error_kind = kind;
+    (*state).error_code = code;
+    return kind;
+}
+
+void function render_graph_clear_error(borrow mut ptr GfxRenderGraphState state) {
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+// Invalidates compiled output after a successful declaration change or on
+// destroy. Any accessor for compiled results reports empty while this holds.
+void function render_graph_clear_compiled(borrow mut ptr GfxRenderGraphState state) {
+    let int32 none = (0 - 1) as int32;
+    (*state).compiled = false;
+    (*state).order_count = 0 as int32;
+    (*state).transition_count = 0 as int32;
+    var int i = 0;
+    while (i < (GFX_GRAPH_MAX_PASSES as int)) {
+        (*state).execution_order[i] = none;
+        (*state).dep_counts[i] = 0 as int32;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < (GFX_GRAPH_MAX_EDGES as int)) {
+        (*state).dep_lists[i] = none;
+        i = i + 1;
+    }
+}
+
+public void function render_graph_init(borrow mut ptr GfxRenderGraphState state) {
+    (*state).resource_count = 0 as int32;
+    (*state).pass_count = 0 as int32;
+    (*state).compiled = false;
+    (*state).destroyed = false;
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+    (*state).transition_count = 0 as int32;
+    var int i = 0;
+    while (i < (GFX_GRAPH_MAX_RESOURCES as int)) {
+        (*state).resources[i] = GfxGraphResource {
+            kind: GFX_GRAPH_RESOURCE_COLOR,
+            width: 0 as int32,
+            height: 0 as int32,
+            format: GFX_IMAGE_FORMAT_RGBA8_UNORM
+        };
+        (*state).layout_scratch[i] = GFX_GRAPH_LAYOUT_UNDEFINED;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < (GFX_GRAPH_MAX_PASSES as int)) {
+        (*state).passes[i] = empty_graph_pass();
+        i = i + 1;
+    }
+    i = 0;
+    while (i < (GFX_GRAPH_MAX_TRANSITIONS as int)) {
+        (*state).transitions[i] = GfxGraphTransition {
+            resource: (0 - 1) as int32,
+            pass: (0 - 1) as int32,
+            from_layout: GFX_GRAPH_LAYOUT_UNDEFINED,
+            to_layout: GFX_GRAPH_LAYOUT_UNDEFINED
+        };
+        i = i + 1;
+    }
+    i = 0;
+    while (i < (GFX_GRAPH_MAX_EDGES as int)) {
+        (*state).edge_scratch[i] = 0 as int32;
+        i = i + 1;
+    }
+    render_graph_clear_compiled(state);
+}
+
+public void function render_graph_destroy(borrow mut ptr GfxRenderGraphState state) {
+    if ((*state).destroyed) {
+        return;
+    }
+    render_graph_clear_compiled(state);
+    (*state).resource_count = 0 as int32;
+    (*state).pass_count = 0 as int32;
+    (*state).destroyed = true;
+    render_graph_clear_error(state);
+}
+
+public bool function render_graph_is_valid(borrow ptr GfxRenderGraphState state) {
+    return !(*state).destroyed;
+}
+
+public int32 function render_graph_error_kind(borrow ptr GfxRenderGraphState state) {
+    return (*state).error_kind;
+}
+
+public int32 function render_graph_error_code(borrow ptr GfxRenderGraphState state) {
+    return (*state).error_code;
+}
+
+public int32 function render_graph_resource_count(borrow ptr GfxRenderGraphState state) {
+    return (*state).resource_count;
+}
+
+public int32 function render_graph_pass_count(borrow ptr GfxRenderGraphState state) {
+    return (*state).pass_count;
+}
+
+public bool function render_graph_is_compiled(borrow ptr GfxRenderGraphState state) {
+    return (*state).compiled;
+}
+
+public GfxGraphResource function render_graph_resource(
+    borrow ptr GfxRenderGraphState state,
+    int32 index
+) {
+    if (index < (0 as int32) || index >= (*state).resource_count) {
+        return GfxGraphResource {
+            kind: GFX_GRAPH_RESOURCE_COLOR,
+            width: 0 as int32,
+            height: 0 as int32,
+            format: GFX_IMAGE_FORMAT_RGBA8_UNORM
+        };
+    }
+    return (*state).resources[index as int];
+}
+
+// Declares a resource and returns its index, or -1 with the error recorded.
+// Color and Texture resources require a non-depth color format; Depth
+// resources require Depth32Float. Declaring after a successful compile
+// invalidates the compiled result.
+public int32 function render_graph_add_resource(
+    borrow mut ptr GfxRenderGraphState state,
+    int32 kind,
+    int32 width,
+    int32 height,
+    int32 format
+) {
+    let int32 none = (0 - 1) as int32;
+    if ((*state).destroyed) {
+        render_graph_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return none;
+    }
+    if (kind < GFX_GRAPH_RESOURCE_COLOR || kind > GFX_GRAPH_RESOURCE_TEXTURE) {
+        render_graph_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return none;
+    }
+    if (width <= (0 as int32) || height <= (0 as int32)) {
+        render_graph_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return none;
+    }
+    if (image_format_vk(format) < (0 as int32)) {
+        render_graph_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return none;
+    }
+    if (kind == GFX_GRAPH_RESOURCE_DEPTH) {
+        if (format != GFX_IMAGE_FORMAT_DEPTH32_FLOAT) {
+            render_graph_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+            return none;
+        }
+    } else {
+        if (image_format_is_depth(format)) {
+            render_graph_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+            return none;
+        }
+    }
+    if ((*state).resource_count >= GFX_GRAPH_MAX_RESOURCES) {
+        render_graph_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+        return none;
+    }
+    let int idx = (*state).resource_count as int;
+    (*state).resources[idx] = GfxGraphResource {
+        kind: kind,
+        width: width,
+        height: height,
+        format: format
+    };
+    (*state).resource_count = (*state).resource_count + (1 as int32);
+    render_graph_clear_error(state);
+    render_graph_clear_compiled(state);
+    return idx as int32;
+}
+
+// Backend-facing pass description copied from the public GraphPassDesc.
+// Counts are copied verbatim so add_pass() can reject out-of-range values;
+// only array copies are bounded by the fixed capacities.
+public struct GfxGraphPassIn {
+    public int32 color_attachment;
+    public int32 depth_attachment;
+    public int32 read_count;
+    public int32[8] reads;
+    public int32 explicit_count;
+    public int32[8] depends_on;
+}
+
+public GfxGraphPassIn function empty_graph_pass_in() {
+    let int32 none = (0 - 1) as int32;
+    return GfxGraphPassIn {
+        color_attachment: none,
+        depth_attachment: none,
+        read_count: 0 as int32,
+        reads: [none, none, none, none, none, none, none, none],
+        explicit_count: 0 as int32,
+        depends_on: [none, none, none, none, none, none, none, none]
+    };
+}
+
+// Declares a pass and returns its index, or -1 with the error recorded.
+// color_attachment must name a Color resource; depth_attachment is either -1
+// or a Depth resource. Reads must name Color or Texture resources that are not
+// the pass's own attachments; duplicates are collapsed. Explicit dependencies
+// may name any pass slot up to GFX_GRAPH_MAX_PASSES - 1 except the pass being
+// declared (forward references are resolved by compile()). Declaring after a
+// successful compile invalidates the compiled result.
+public int32 function render_graph_add_pass(
+    borrow mut ptr GfxRenderGraphState state,
+    borrow ptr GfxGraphPassIn desc
+) {
+    let int32 none = (0 - 1) as int32;
+    if ((*state).destroyed) {
+        render_graph_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return none;
+    }
+    if ((*state).pass_count >= GFX_GRAPH_MAX_PASSES) {
+        render_graph_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+        return none;
+    }
+    let int32 color_attachment = (*desc).color_attachment;
+    let int32 depth_attachment = (*desc).depth_attachment;
+    let int32 read_count = (*desc).read_count;
+    let int32 explicit_count = (*desc).explicit_count;
+    if (color_attachment < (0 as int32) || color_attachment >= (*state).resource_count) {
+        render_graph_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return none;
+    }
+    if ((*state).resources[color_attachment as int].kind != GFX_GRAPH_RESOURCE_COLOR) {
+        render_graph_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return none;
+    }
+    if (depth_attachment != none) {
+        if (depth_attachment < (0 as int32) || depth_attachment >= (*state).resource_count) {
+            render_graph_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+            return none;
+        }
+        if ((*state).resources[depth_attachment as int].kind != GFX_GRAPH_RESOURCE_DEPTH) {
+            render_graph_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+            return none;
+        }
+    }
+    if (read_count < (0 as int32) || read_count > GFX_GRAPH_MAX_READS) {
+        render_graph_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return none;
+    }
+    if (explicit_count < (0 as int32) || explicit_count > GFX_GRAPH_MAX_EXPLICIT_DEPS) {
+        render_graph_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return none;
+    }
+    let int32 new_index = (*state).pass_count;
+    var GfxGraphPass pass = empty_graph_pass();
+    pass.color_attachment = color_attachment;
+    pass.depth_attachment = depth_attachment;
+
+    var int k = 0;
+    while (k < (read_count as int)) {
+        let int32 res = (*desc).reads[k];
+        if (res < (0 as int32) || res >= (*state).resource_count) {
+            render_graph_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+            return none;
+        }
+        if ((*state).resources[res as int].kind == GFX_GRAPH_RESOURCE_DEPTH) {
+            render_graph_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+            return none;
+        }
+        if (res == color_attachment || res == depth_attachment) {
+            render_graph_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+            return none;
+        }
+        var bool duplicate = false;
+        var int j = 0;
+        while (j < (pass.read_count as int)) {
+            if (pass.reads[j] == res) {
+                duplicate = true;
+            }
+            j = j + 1;
+        }
+        if (!duplicate) {
+            pass.reads[pass.read_count as int] = res;
+            pass.read_count = pass.read_count + (1 as int32);
+        }
+        k = k + 1;
+    }
+
+    k = 0;
+    while (k < (explicit_count as int)) {
+        let int32 dep = (*desc).depends_on[k];
+        if (dep < (0 as int32) || dep >= GFX_GRAPH_MAX_PASSES) {
+            render_graph_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+            return none;
+        }
+        if (dep == new_index) {
+            render_graph_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+            return none;
+        }
+        var bool duplicate = false;
+        var int j = 0;
+        while (j < (pass.explicit_count as int)) {
+            if (pass.depends_on[j] == dep) {
+                duplicate = true;
+            }
+            j = j + 1;
+        }
+        if (!duplicate) {
+            pass.depends_on[pass.explicit_count as int] = dep;
+            pass.explicit_count = pass.explicit_count + (1 as int32);
+        }
+        k = k + 1;
+    }
+
+    (*state).passes[new_index as int] = pass;
+    (*state).pass_count = (*state).pass_count + (1 as int32);
+    render_graph_clear_error(state);
+    render_graph_clear_compiled(state);
+    return new_index;
+}
+
+bool function graph_pass_writes_attachment(
+    borrow ptr GfxRenderGraphState state,
+    int32 pass_index,
+    int32 resource
+) {
+    let int p = pass_index as int;
+    if ((*state).passes[p].color_attachment == resource) {
+        return true;
+    }
+    if ((*state).passes[p].depth_attachment == resource) {
+        return true;
+    }
+    return false;
+}
+
+bool function graph_pass_reads(
+    borrow ptr GfxRenderGraphState state,
+    int32 pass_index,
+    int32 resource
+) {
+    let int p = pass_index as int;
+    var int k = 0;
+    while (k < ((*state).passes[p].read_count as int)) {
+        if ((*state).passes[p].reads[k] == resource) {
+            return true;
+        }
+        k = k + 1;
+    }
+    return false;
+}
+
+int32 function graph_edge_index(int32 from_pass, int32 to_pass) {
+    return from_pass * GFX_GRAPH_MAX_PASSES + to_pass;
+}
+
+bool function graph_pass_placed(borrow ptr GfxRenderGraphState state, int32 pass) {
+    var int i = 0;
+    while (i < (GFX_GRAPH_MAX_PASSES as int)) {
+        if ((*state).execution_order[i] == pass) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// A pass is ready when every pass it depends on has already been placed in
+// the execution order.
+bool function graph_pass_ready(borrow ptr GfxRenderGraphState state, int32 pass) {
+    var int q = 0;
+    while (q < ((*state).pass_count as int)) {
+        if ((*state).edge_scratch[graph_edge_index(pass, q as int32) as int] != (0 as int32)) {
+            if (!graph_pass_placed(state, q as int32)) {
+                return false;
+            }
+        }
+        q = q + 1;
+    }
+    return true;
+}
+
+void function render_graph_emit_transition(
+    borrow mut ptr GfxRenderGraphState state,
+    int32 resource,
+    int32 pass,
+    int32 from_layout,
+    int32 to_layout
+) {
+    if ((*state).transition_count >= GFX_GRAPH_MAX_TRANSITIONS) {
+        return;
+    }
+    (*state).transitions[(*state).transition_count as int] = GfxGraphTransition {
+        resource: resource,
+        pass: pass,
+        from_layout: from_layout,
+        to_layout: to_layout
+    };
+    (*state).transition_count = (*state).transition_count + (1 as int32);
+}
+
+// Validates the declared graph and derives the execution plan. Steps:
+//  1. Clear previous compiled output.
+//  2. Resolve explicit dependencies (they must name another existing pass).
+//  3. Derive edges per Color/Depth resource in declaration order:
+//     write-after-write (each writer follows the previous writer),
+//     write-after-read (a writer follows readers of the earlier contents), and
+//     read-after-write (a reader follows the latest earlier writer). A reader
+//     with no earlier writer is a read-before-write hazard. Texture resources
+//     are external inputs and contribute no edges.
+//  4. Topologically sort, always choosing the lowest-numbered ready pass so
+//     the order is deterministic. No ready pass while work remains means a
+//     dependency cycle.
+//  5. Record each pass's direct dependency list in ascending pass order.
+//  6. Plan layout transitions in execution order: Color and Depth start
+//     Undefined, Texture starts ShaderRead; sampled reads of Color resources
+//     are prepared before the pass, then the color attachment, then the depth
+//     attachment. A transition is only emitted when the layout changes.
+public int32 function render_graph_compile(borrow mut ptr GfxRenderGraphState state) {
+    if ((*state).destroyed) {
+        return render_graph_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    render_graph_clear_compiled(state);
+    let int32 pass_count = (*state).pass_count;
+    let int32 resource_count = (*state).resource_count;
+
+    var int i = 0;
+    while (i < (GFX_GRAPH_MAX_EDGES as int)) {
+        (*state).edge_scratch[i] = 0 as int32;
+        i = i + 1;
+    }
+
+    // Explicit dependencies.
+    var int p = 0;
+    while (p < (pass_count as int)) {
+        var ptr GfxGraphPass pass = &(*state).passes[p];
+        var int k = 0;
+        while (k < ((*pass).explicit_count as int)) {
+            let int32 dep = (*pass).depends_on[k];
+            if (dep < (0 as int32) || dep >= pass_count || dep == (p as int32)) {
+                return render_graph_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+            }
+            (*state).edge_scratch[graph_edge_index(p as int32, dep) as int] = 1 as int32;
+            k = k + 1;
+        }
+        p = p + 1;
+    }
+
+    // Derived dependencies per resource.
+    var int r = 0;
+    while (r < (resource_count as int)) {
+        if ((*state).resources[r].kind != GFX_GRAPH_RESOURCE_TEXTURE) {
+            // Writers: write-after-write and write-after-read edges.
+            p = 0;
+            while (p < (pass_count as int)) {
+                if (graph_pass_writes_attachment(state, p as int32, r as int32)) {
+                    // Previous writer declared before this pass.
+                    var int q = p - 1;
+                    while (q >= 0) {
+                        if (graph_pass_writes_attachment(state, q as int32, r as int32)) {
+                            (*state).edge_scratch[graph_edge_index(p as int32, q as int32) as int] = 1 as int32;
+                            q = -1;
+                        } else {
+                            q = q - 1;
+                        }
+                    }
+                    // Readers of the earlier contents declared before this pass.
+                    q = 0;
+                    while (q < p) {
+                        if (graph_pass_reads(state, q as int32, r as int32)) {
+                            (*state).edge_scratch[graph_edge_index(p as int32, q as int32) as int] = 1 as int32;
+                        }
+                        q = q + 1;
+                    }
+                }
+                p = p + 1;
+            }
+            // Readers: read-after-write edge to the latest earlier writer, or
+            // a read-before-write hazard.
+            p = 0;
+            while (p < (pass_count as int)) {
+                if (graph_pass_reads(state, p as int32, r as int32)) {
+                    var bool found = false;
+                    var int q = p - 1;
+                    while (q >= 0 && !found) {
+                        if (graph_pass_writes_attachment(state, q as int32, r as int32)) {
+                            (*state).edge_scratch[graph_edge_index(p as int32, q as int32) as int] = 1 as int32;
+                            found = true;
+                        }
+                        q = q - 1;
+                    }
+                    if (!found) {
+                        return render_graph_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+                    }
+                }
+                p = p + 1;
+            }
+        }
+        r = r + 1;
+    }
+
+    // Deterministic topological order.
+    var int placed = 0;
+    while (placed < (pass_count as int)) {
+        var int32 chosen = (0 - 1) as int32;
+        var int candidate = 0;
+        while (candidate < (pass_count as int)) {
+            if (!graph_pass_placed(state, candidate as int32)) {
+                if (graph_pass_ready(state, candidate as int32)) {
+                    if (chosen < (0 as int32)) {
+                        chosen = candidate as int32;
+                    }
+                }
+            }
+            candidate = candidate + 1;
+        }
+        if (chosen < (0 as int32)) {
+            return render_graph_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        }
+        (*state).execution_order[placed] = chosen;
+        placed = placed + 1;
+    }
+
+    // Direct dependency lists, ascending by pass index.
+    p = 0;
+    while (p < (pass_count as int)) {
+        var int q = 0;
+        while (q < (pass_count as int)) {
+            if ((*state).edge_scratch[graph_edge_index(p as int32, q as int32) as int] != (0 as int32)) {
+                let int slot = (*state).dep_counts[p] as int;
+                (*state).dep_lists[p * (GFX_GRAPH_MAX_PASSES as int) + slot] = q as int32;
+                (*state).dep_counts[p] = (*state).dep_counts[p] + (1 as int32);
+            }
+            q = q + 1;
+        }
+        p = p + 1;
+    }
+
+    // Layout transition plan in execution order.
+    r = 0;
+    while (r < (resource_count as int)) {
+        if ((*state).resources[r].kind == GFX_GRAPH_RESOURCE_TEXTURE) {
+            (*state).layout_scratch[r] = GFX_GRAPH_LAYOUT_SHADER_READ;
+        } else {
+            (*state).layout_scratch[r] = GFX_GRAPH_LAYOUT_UNDEFINED;
+        }
+        r = r + 1;
+    }
+    var int oi = 0;
+    while (oi < (pass_count as int)) {
+        let int32 pass_index = (*state).execution_order[oi];
+        var ptr GfxGraphPass pass = &(*state).passes[pass_index as int];
+
+        // Sampled reads first: an input must already be ShaderRead before the
+        // pass samples it. Texture resources already are.
+        var int k = 0;
+        while (k < ((*pass).read_count as int)) {
+            let int32 res = (*pass).reads[k];
+            if ((*state).resources[res as int].kind != GFX_GRAPH_RESOURCE_TEXTURE) {
+                if ((*state).layout_scratch[res as int] != GFX_GRAPH_LAYOUT_SHADER_READ) {
+                    render_graph_emit_transition(
+                        state,
+                        res,
+                        pass_index,
+                        (*state).layout_scratch[res as int],
+                        GFX_GRAPH_LAYOUT_SHADER_READ
+                    );
+                    (*state).layout_scratch[res as int] = GFX_GRAPH_LAYOUT_SHADER_READ;
+                }
+            }
+            k = k + 1;
+        }
+
+        // Color attachment.
+        let int32 color_res = (*pass).color_attachment;
+        if ((*state).layout_scratch[color_res as int] != GFX_GRAPH_LAYOUT_COLOR_ATTACHMENT) {
+            render_graph_emit_transition(
+                state,
+                color_res,
+                pass_index,
+                (*state).layout_scratch[color_res as int],
+                GFX_GRAPH_LAYOUT_COLOR_ATTACHMENT
+            );
+            (*state).layout_scratch[color_res as int] = GFX_GRAPH_LAYOUT_COLOR_ATTACHMENT;
+        }
+
+        // Depth attachment, when present.
+        let int32 depth_res = (*pass).depth_attachment;
+        if (depth_res != ((0 - 1) as int32)) {
+            if ((*state).layout_scratch[depth_res as int] != GFX_GRAPH_LAYOUT_DEPTH_ATTACHMENT) {
+                render_graph_emit_transition(
+                    state,
+                    depth_res,
+                    pass_index,
+                    (*state).layout_scratch[depth_res as int],
+                    GFX_GRAPH_LAYOUT_DEPTH_ATTACHMENT
+                );
+                (*state).layout_scratch[depth_res as int] = GFX_GRAPH_LAYOUT_DEPTH_ATTACHMENT;
+            }
+        }
+        oi = oi + 1;
+    }
+
+    (*state).order_count = pass_count;
+    (*state).compiled = true;
+    render_graph_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+// Pass index at the given position in the compiled execution order, or -1
+// when the graph is not compiled or the index is out of range.
+public int32 function render_graph_execution_order(
+    borrow ptr GfxRenderGraphState state,
+    int32 index
+) {
+    if (!(*state).compiled || index < (0 as int32) || index >= (*state).order_count) {
+        return (0 - 1) as int32;
+    }
+    return (*state).execution_order[index as int];
+}
+
+// Number of direct dependencies of a pass in the compiled plan, or 0 when the
+// graph is not compiled or the pass index is out of range.
+public int32 function render_graph_dependency_count(
+    borrow ptr GfxRenderGraphState state,
+    int32 pass
+) {
+    if (!(*state).compiled || pass < (0 as int32) || pass >= (*state).pass_count) {
+        return 0 as int32;
+    }
+    return (*state).dep_counts[pass as int];
+}
+
+// The index-th direct dependency (a pass index) of a pass, in ascending pass
+// order, or -1 when the graph is not compiled or the index is out of range.
+public int32 function render_graph_dependency(
+    borrow ptr GfxRenderGraphState state,
+    int32 pass,
+    int32 index
+) {
+    if (!(*state).compiled || pass < (0 as int32) || pass >= (*state).pass_count) {
+        return (0 - 1) as int32;
+    }
+    if (index < (0 as int32) || index >= (*state).dep_counts[pass as int]) {
+        return (0 - 1) as int32;
+    }
+    return (*state).dep_lists[
+        (pass as int) * (GFX_GRAPH_MAX_PASSES as int) + (index as int)
+    ];
+}
+
+public int32 function render_graph_transition_count(borrow ptr GfxRenderGraphState state) {
+    if (!(*state).compiled) {
+        return 0 as int32;
+    }
+    return (*state).transition_count;
+}
+
+public GfxGraphTransition function render_graph_transition(
+    borrow ptr GfxRenderGraphState state,
+    int32 index
+) {
+    if (!(*state).compiled || index < (0 as int32) || index >= (*state).transition_count) {
+        return GfxGraphTransition {
+            resource: (0 - 1) as int32,
+            pass: (0 - 1) as int32,
+            from_layout: GFX_GRAPH_LAYOUT_UNDEFINED,
+            to_layout: GFX_GRAPH_LAYOUT_UNDEFINED
+        };
+    }
+    return (*state).transitions[index as int];
+}

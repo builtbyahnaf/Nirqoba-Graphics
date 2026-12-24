@@ -18,6 +18,12 @@ public type Frame = gfx.Frame;
 public type Swapchain = gfx.Swapchain;
 public type SwapchainDesc = gfx.SwapchainDesc;
 public type PresentMode = gfx.PresentMode;
+public type RenderGraph = gfx.RenderGraph;
+public type GraphResourceKind = gfx.GraphResourceKind;
+public type GraphImageLayout = gfx.GraphImageLayout;
+public type GraphResourceDesc = gfx.GraphResourceDesc;
+public type GraphPassDesc = gfx.GraphPassDesc;
+public type GraphTransition = gfx.GraphTransition;
 
 public RenderPassDesc function default_render_pass_desc() {
     return gfx.default_render_pass_desc();
@@ -44,6 +50,41 @@ public SwapchainDesc function default_swapchain_desc(int32 width, int32 height) 
     return gfx.default_swapchain_desc(width, height);
 }
 
+// Creates an empty CPU-side render graph planner (no device required).
+public RenderGraph function create_render_graph() {
+    return gfx.RenderGraph.create();
+}
+
+// Render graph resource declaration helper.
+public GraphResourceDesc function graph_resource_desc(
+    gfx.GraphResourceKind kind,
+    int32 width,
+    int32 height,
+    gfx.ImageFormat format
+) {
+    return gfx.graph_resource_desc(kind, width, height, format);
+}
+
+// Default render graph pass declaration: no attachments, no reads, and no
+// explicit dependencies until the caller selects them.
+public GraphPassDesc function graph_pass_desc() {
+    return gfx.graph_pass_desc();
+}
+
+public void function graph_pass_desc_set_color(
+    borrow mut ptr GraphPassDesc desc,
+    int32 resource
+) {
+    gfx.graph_pass_desc_set_color(desc, resource);
+}
+
+public void function graph_pass_desc_add_read(
+    borrow mut ptr GraphPassDesc desc,
+    int32 resource
+) {
+    gfx.graph_pass_desc_add_read(desc, resource);
+}
+
 public int32 function render_module_version() {
-    return 4 as int32;
+    return 5 as int32;
 }
