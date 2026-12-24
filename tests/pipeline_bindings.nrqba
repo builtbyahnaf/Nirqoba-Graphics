@@ -1,0 +1,353 @@
+import nirqoba_graphics as gfx;
+
+// Descriptor set layouts, pipeline layouts, bind groups, descriptor updates,
+// completeness tracking, destroy behavior, and invalid-input handling.
+int function main() {
+    var int failures = 0;
+
+    var gfx.Instance instance = gfx.Instance.create();
+    var gfx.Adapter adapter = instance.request_adapter();
+    var gfx.Device device = adapter.request_device();
+    if (!device.is_valid()) {
+        print("device-invalid");
+        return 1;
+    }
+
+    // Description helpers append up to eight bindings.
+    var gfx.BindGroupLayoutDesc desc = gfx.empty_bind_group_layout_desc();
+    print(desc.binding_count == (0 as int32));
+    gfx.bind_group_layout_add_binding(
+        &desc, 0 as uint32, gfx.DescriptorKind.UniformBuffer, gfx.ShaderStage.Vertex
+    );
+    gfx.bind_group_layout_add_binding(
+        &desc, 2 as uint32, gfx.DescriptorKind.CombinedImageSampler, gfx.ShaderStage.Fragment
+    );
+    print(desc.binding_count == (2 as int32));
+    print(desc.bindings[0].binding == (0 as uint32));
+    print(desc.bindings[1].kind == gfx.DescriptorKind.CombinedImageSampler);
+    print(desc.bindings[1].stage == gfx.ShaderStage.Fragment);
+
+    var gfx.BindGroupLayout layout = device.create_bind_group_layout(desc);
+    print(layout.is_valid());
+    print(layout.binding_count() == (2 as int32));
+    print(gfx.error_kind_name(layout.last_error().kind) == "none");
+    if (!layout.is_valid()) { failures = failures + 1; }
+
+    // Empty descriptions, duplicate bindings, out-of-range counts, invalid
+    // stages, and storage images are rejected.
+    var gfx.BindGroupLayoutDesc empty_desc = gfx.empty_bind_group_layout_desc();
+    var gfx.BindGroupLayout empty_layout = device.create_bind_group_layout(empty_desc);
+    print(!empty_layout.is_valid());
+    print(gfx.error_kind_name(empty_layout.last_error().kind) == "invalid-argument");
+    if (empty_layout.is_valid()) { failures = failures + 1; }
+
+    var gfx.BindGroupLayoutDesc dup_desc = gfx.empty_bind_group_layout_desc();
+    gfx.bind_group_layout_add_binding(
+        &dup_desc, 1 as uint32, gfx.DescriptorKind.UniformBuffer, gfx.ShaderStage.Vertex
+    );
+    gfx.bind_group_layout_add_binding(
+        &dup_desc, 1 as uint32, gfx.DescriptorKind.StorageBuffer, gfx.ShaderStage.Fragment
+    );
+    var gfx.BindGroupLayout dup_layout = device.create_bind_group_layout(dup_desc);
+    print(!dup_layout.is_valid());
+    print(gfx.error_kind_name(dup_layout.last_error().kind) == "invalid-argument");
+
+    var gfx.BindGroupLayoutDesc count_desc = gfx.empty_bind_group_layout_desc();
+    gfx.bind_group_layout_add_binding(
+        &count_desc, 0 as uint32, gfx.DescriptorKind.UniformBuffer, gfx.ShaderStage.Vertex
+    );
+    count_desc.binding_count = 9 as int32;
+    var gfx.BindGroupLayout count_layout = device.create_bind_group_layout(count_desc);
+    print(!count_layout.is_valid());
+    print(gfx.error_kind_name(count_layout.last_error().kind) == "invalid-argument");
+
+    var gfx.BindGroupLayoutDesc stage_desc = gfx.empty_bind_group_layout_desc();
+    stage_desc.binding_count = 1 as int32;
+    stage_desc.bindings[0] = gfx.DescriptorBindingDesc {
+        binding: 0 as uint32,
+        kind: gfx.DescriptorKind.UniformBuffer,
+        stage: 7 as gfx.ShaderStage
+    };
+    var gfx.BindGroupLayout stage_layout = device.create_bind_group_layout(stage_desc);
+    print(!stage_layout.is_valid());
+    print(gfx.error_kind_name(stage_layout.last_error().kind) == "invalid-argument");
+
+    var gfx.BindGroupLayoutDesc storage_img_desc = gfx.empty_bind_group_layout_desc();
+    gfx.bind_group_layout_add_binding(
+        &storage_img_desc, 0 as uint32, gfx.DescriptorKind.StorageImage, gfx.ShaderStage.Compute
+    );
+    var gfx.BindGroupLayout storage_img_layout =
+        device.create_bind_group_layout(storage_img_desc);
+    print(!storage_img_layout.is_valid());
+    print(gfx.error_kind_name(storage_img_layout.last_error().kind) == "unsupported");
+
+    // Pipeline layouts with zero through three set layouts and push ranges.
+    var gfx.PipelineLayout pl0 = device.create_pipeline_layout(0 as uint32);
+    print(pl0.is_valid());
+    print(pl0.set_layout_count() == (0 as int32));
+    print(pl0.push_constant_size() == (0 as uint32));
+    if (!pl0.is_valid()) { failures = failures + 1; }
+
+    var gfx.PipelineLayout pl1 = device.create_pipeline_layout_1(&layout, 16 as uint32);
+    print(pl1.is_valid());
+    print(pl1.set_layout_count() == (1 as int32));
+    print(pl1.push_constant_size() == (16 as uint32));
+
+    var gfx.BindGroupLayout layout_b = device.create_bind_group_layout(desc);
+    var gfx.BindGroupLayout layout_c = device.create_bind_group_layout(desc);
+    print(layout_b.is_valid());
+    print(layout_c.is_valid());
+    if (!layout_b.is_valid() || !layout_c.is_valid()) { failures = failures + 1; }
+
+    var gfx.PipelineLayout pl2 =
+        device.create_pipeline_layout_2(&layout, &layout_b, 32 as uint32);
+    print(pl2.is_valid());
+    print(pl2.set_layout_count() == (2 as int32));
+    print(pl2.push_constant_size() == (32 as uint32));
+
+    var gfx.PipelineLayout pl3 =
+        device.create_pipeline_layout_3(&layout, &layout_b, &layout_c, 64 as uint32);
+    print(pl3.is_valid());
+    print(pl3.set_layout_count() == (3 as int32));
+    print(pl3.push_constant_size() == (64 as uint32));
+    if (!pl3.is_valid()) { failures = failures + 1; }
+
+    // Push constant sizes must be multiples of four and fit device limits.
+    var gfx.PipelineLayout odd_push = device.create_pipeline_layout(3 as uint32);
+    print(!odd_push.is_valid());
+    print(gfx.error_kind_name(odd_push.last_error().kind) == "invalid-argument");
+    let int32 max_push = device.capabilities().max_push_constant_size;
+    var gfx.PipelineLayout big_push =
+        device.create_pipeline_layout((max_push + (4 as int32)) as uint32);
+    print(!big_push.is_valid());
+    print(gfx.error_kind_name(big_push.last_error().kind) == "invalid-argument");
+
+    // Pipeline layouts require valid set layouts.
+    var gfx.BindGroupLayoutDesc dead_desc = gfx.empty_bind_group_layout_desc();
+    gfx.bind_group_layout_add_binding(
+        &dead_desc, 0 as uint32, gfx.DescriptorKind.UniformBuffer, gfx.ShaderStage.Vertex
+    );
+    var gfx.BindGroupLayout dead_layout = device.create_bind_group_layout(dead_desc);
+    if (!dead_layout.is_valid()) { failures = failures + 1; }
+    dead_layout.destroy();
+    print(!dead_layout.is_valid());
+    dead_layout.destroy();
+    print(!dead_layout.is_valid());
+    var gfx.PipelineLayout dead_pl =
+        device.create_pipeline_layout_1(&dead_layout, 0 as uint32);
+    print(!dead_pl.is_valid());
+    print(gfx.error_kind_name(dead_pl.last_error().kind) == "invalid-state");
+
+    // Bind group for buffer descriptors.
+    var gfx.BindGroupLayoutDesc buf_desc = gfx.empty_bind_group_layout_desc();
+    gfx.bind_group_layout_add_binding(
+        &buf_desc, 0 as uint32, gfx.DescriptorKind.UniformBuffer, gfx.ShaderStage.Vertex
+    );
+    gfx.bind_group_layout_add_binding(
+        &buf_desc, 1 as uint32, gfx.DescriptorKind.StorageBuffer, gfx.ShaderStage.Fragment
+    );
+    var gfx.BindGroupLayout buf_layout = device.create_bind_group_layout(buf_desc);
+    if (!buf_layout.is_valid()) { failures = failures + 1; }
+    var gfx.PipelineLayout buf_pl =
+        device.create_pipeline_layout_1(&buf_layout, 64 as uint32);
+    if (!buf_pl.is_valid()) { failures = failures + 1; }
+
+    var gfx.Buffer uniform_buffer = device.create_buffer(
+        gfx.buffer_desc(256 as uint64, gfx.BufferKind.Uniform, true)
+    );
+    var gfx.Buffer storage_buffer = device.create_buffer(
+        gfx.buffer_desc(256 as uint64, gfx.BufferKind.Storage, true)
+    );
+    var gfx.Buffer vertex_buffer = device.create_buffer(
+        gfx.buffer_desc(64 as uint64, gfx.BufferKind.Vertex, true)
+    );
+    if (!uniform_buffer.is_valid() || !storage_buffer.is_valid() ||
+        !vertex_buffer.is_valid()) {
+        failures = failures + 1;
+    }
+
+    var gfx.BindGroup bg = device.create_bind_group(&buf_pl, 0 as uint32);
+    print(bg.is_valid());
+    print(bg.set_index() == (0 as uint32));
+    print(!bg.is_complete());
+    if (!bg.is_valid()) { failures = failures + 1; }
+
+    var gfx.GraphicsError e0 = bg.update_buffer(0 as uint32, &uniform_buffer, 0 as uint64, 0 as uint64);
+    print(!gfx.graphics_failed(e0));
+    print(!bg.is_complete());
+
+    // Descriptor kind must match the binding and the buffer kind.
+    var gfx.GraphicsError e_mismatch =
+        bg.update_buffer(0 as uint32, &storage_buffer, 0 as uint64, 0 as uint64);
+    print(gfx.graphics_failed(e_mismatch));
+    print(gfx.error_kind_name(bg.last_error().kind) == "invalid-argument");
+    print(gfx.error_kind_name(e_mismatch.kind) == "invalid-argument");
+    var gfx.GraphicsError e_vertex =
+        bg.update_buffer(1 as uint32, &vertex_buffer, 0 as uint64, 0 as uint64);
+    print(gfx.error_kind_name(e_vertex.kind) == "invalid-argument");
+
+    // Unknown binding numbers and out-of-bounds ranges are rejected.
+    var gfx.GraphicsError e_binding =
+        bg.update_buffer(9 as uint32, &uniform_buffer, 0 as uint64, 0 as uint64);
+    print(gfx.error_kind_name(e_binding.kind) == "invalid-argument");
+    var gfx.GraphicsError e_offset =
+        bg.update_buffer(0 as uint32, &uniform_buffer, 512 as uint64, 0 as uint64);
+    print(gfx.error_kind_name(e_offset.kind) == "invalid-argument");
+    var gfx.GraphicsError e_range =
+        bg.update_buffer(0 as uint32, &uniform_buffer, 128 as uint64, 256 as uint64);
+    print(gfx.error_kind_name(e_range.kind) == "invalid-argument");
+
+    // A bounded sub-range succeeds; zero range means the rest of the buffer.
+    var gfx.GraphicsError e_sub =
+        bg.update_buffer(0 as uint32, &uniform_buffer, 64 as uint64, 64 as uint64);
+    print(!gfx.graphics_failed(e_sub));
+    print(!bg.is_complete());
+    var gfx.GraphicsError e_storage = bg.update_buffer(
+        1 as uint32, &storage_buffer, 0 as uint64, 0 as uint64
+    );
+    print(!gfx.graphics_failed(e_storage));
+    print(bg.is_complete());
+    print(gfx.error_kind_name(bg.last_error().kind) == "none");
+    if (!bg.is_complete()) { failures = failures + 1; }
+
+    // Destroyed or mismatched handles are rejected.
+    var gfx.Buffer temp_buffer = device.create_buffer(
+        gfx.buffer_desc(64 as uint64, gfx.BufferKind.Uniform, true)
+    );
+    temp_buffer.destroy();
+    var gfx.GraphicsError e_deadbuf =
+        bg.update_buffer(0 as uint32, &temp_buffer, 0 as uint64, 0 as uint64);
+    print(gfx.error_kind_name(e_deadbuf.kind) == "invalid-state");
+
+    // Set index outside the pipeline layout's range fails.
+    var gfx.BindGroup bad_index = device.create_bind_group(&buf_pl, 1 as uint32);
+    print(!bad_index.is_valid());
+    print(gfx.error_kind_name(bad_index.last_error().kind) == "invalid-argument");
+
+    // A destroyed or failed pipeline layout cannot produce bind groups.
+    var gfx.BindGroup dead_bg = device.create_bind_group(&dead_pl, 0 as uint32);
+    print(!dead_bg.is_valid());
+    print(gfx.error_kind_name(dead_bg.last_error().kind) == "invalid-state");
+    var gfx.PipelineLayout empty_pl = device.create_pipeline_layout(0 as uint32);
+    var gfx.BindGroup empty_bg = device.create_bind_group(&empty_pl, 0 as uint32);
+    print(!empty_bg.is_valid());
+    print(gfx.error_kind_name(empty_bg.last_error().kind) == "invalid-argument");
+
+    // Bind group for image, sampler, and combined image sampler descriptors.
+    var gfx.BindGroupLayoutDesc img_desc = gfx.empty_bind_group_layout_desc();
+    gfx.bind_group_layout_add_binding(
+        &img_desc, 0 as uint32, gfx.DescriptorKind.SampledImage, gfx.ShaderStage.Fragment
+    );
+    gfx.bind_group_layout_add_binding(
+        &img_desc, 1 as uint32, gfx.DescriptorKind.Sampler, gfx.ShaderStage.Fragment
+    );
+    gfx.bind_group_layout_add_binding(
+        &img_desc, 2 as uint32, gfx.DescriptorKind.CombinedImageSampler,
+        gfx.ShaderStage.Fragment
+    );
+    var gfx.BindGroupLayout img_layout = device.create_bind_group_layout(img_desc);
+    if (!img_layout.is_valid()) { failures = failures + 1; }
+    var gfx.PipelineLayout img_pl =
+        device.create_pipeline_layout_1(&img_layout, 0 as uint32);
+    if (!img_pl.is_valid()) { failures = failures + 1; }
+    var gfx.BindGroup img_bg = device.create_bind_group(&img_pl, 0 as uint32);
+    print(img_bg.is_valid());
+    print(!img_bg.is_complete());
+
+    var gfx.Image image = device.create_image(
+        gfx.image_desc(4 as int32, 4 as int32, 1 as int32, gfx.ImageFormat.Rgba8Unorm)
+    );
+    var gfx.ImageView view = image.create_view();
+    var gfx.Sampler sampler = device.create_sampler(gfx.default_sampler_desc());
+    if (!image.is_valid() || !view.is_valid() || !sampler.is_valid()) {
+        failures = failures + 1;
+    }
+
+    var gfx.GraphicsError e_img = img_bg.update_image(0 as uint32, &view);
+    print(!gfx.graphics_failed(e_img));
+    print(!img_bg.is_complete());
+    var gfx.GraphicsError e_smp = img_bg.update_sampler(1 as uint32, &sampler);
+    print(!gfx.graphics_failed(e_smp));
+    print(!img_bg.is_complete());
+    var gfx.GraphicsError e_both = img_bg.update_image_sampler(2 as uint32, &view, &sampler);
+    print(!gfx.graphics_failed(e_both));
+    print(img_bg.is_complete());
+    if (!img_bg.is_complete()) { failures = failures + 1; }
+
+    // Each update entry point only accepts its matching descriptor kind.
+    var gfx.GraphicsError e_wrong_image = img_bg.update_image(1 as uint32, &view);
+    print(gfx.error_kind_name(e_wrong_image.kind) == "invalid-argument");
+    var gfx.GraphicsError e_wrong_sampler = img_bg.update_sampler(0 as uint32, &sampler);
+    print(gfx.error_kind_name(e_wrong_sampler.kind) == "invalid-argument");
+    var gfx.GraphicsError e_wrong_both =
+        img_bg.update_image_sampler(0 as uint32, &view, &sampler);
+    print(gfx.error_kind_name(e_wrong_both.kind) == "invalid-argument");
+    var gfx.GraphicsError e_wrong_binding = img_bg.update_image(7 as uint32, &view);
+    print(gfx.error_kind_name(e_wrong_binding.kind) == "invalid-argument");
+
+    var gfx.GraphicsError e_buf_on_image =
+        img_bg.update_buffer(0 as uint32, &uniform_buffer, 0 as uint64, 64 as uint64);
+    print(gfx.error_kind_name(e_buf_on_image.kind) == "invalid-argument");
+
+    // Destroyed resources cannot be bound.
+    var gfx.Sampler dead_sampler = device.create_sampler(gfx.default_sampler_desc());
+    dead_sampler.destroy();
+    var gfx.GraphicsError e_deadsmp = img_bg.update_sampler(1 as uint32, &dead_sampler);
+    print(gfx.error_kind_name(e_deadsmp.kind) == "invalid-state");
+
+    // After destroy() updates fail with InvalidState and destroy is idempotent.
+    bg.destroy();
+    print(!bg.is_valid());
+    bg.destroy();
+    print(!bg.is_valid());
+    var gfx.GraphicsError e_destroyed =
+        bg.update_buffer(0 as uint32, &uniform_buffer, 0 as uint64, 0 as uint64);
+    print(gfx.error_kind_name(e_destroyed.kind) == "invalid-state");
+    print(gfx.error_kind_name(bg.last_error().kind) == "invalid-state");
+
+    bg.destroy();
+    bad_index.destroy();
+    dead_bg.destroy();
+    empty_bg.destroy();
+    img_bg.destroy();
+    empty_layout.destroy();
+    dup_layout.destroy();
+    count_layout.destroy();
+    stage_layout.destroy();
+    storage_img_layout.destroy();
+    odd_push.destroy();
+    big_push.destroy();
+    dead_pl.destroy();
+    pl0.destroy();
+    pl1.destroy();
+    pl2.destroy();
+    pl3.destroy();
+    buf_pl.destroy();
+    img_pl.destroy();
+    empty_pl.destroy();
+    buf_layout.destroy();
+    img_layout.destroy();
+    layout.destroy();
+    layout_b.destroy();
+    layout_c.destroy();
+    uniform_buffer.destroy();
+    storage_buffer.destroy();
+    vertex_buffer.destroy();
+    temp_buffer.destroy();
+    dead_sampler.destroy();
+    view.destroy();
+    image.destroy();
+    sampler.destroy();
+
+    // Device teardown invalidates later layout and pipeline layout creation.
+    device.destroy();
+    var gfx.BindGroupLayout late_layout = device.create_bind_group_layout(desc);
+    print(!late_layout.is_valid());
+    print(gfx.error_kind_name(late_layout.last_error().kind) == "invalid-state");
+    var gfx.PipelineLayout late_pl = device.create_pipeline_layout(0 as uint32);
+    print(!late_pl.is_valid());
+    print(gfx.error_kind_name(late_pl.last_error().kind) == "invalid-state");
+
+    print(failures);
+    return failures;
+}

@@ -309,6 +309,61 @@ public SamplerDesc function default_sampler_desc() {
     );
 }
 
+// Descriptor bindings, set layouts, pipeline layouts, and bind groups.
+public enum DescriptorKind {
+    UniformBuffer,
+    StorageBuffer,
+    SampledImage,
+    Sampler,
+    CombinedImageSampler,
+    StorageImage
+}
+
+public struct DescriptorBindingDesc {
+    public uint32 binding;
+    public DescriptorKind kind;
+    public ShaderStage stage;
+}
+
+public struct BindGroupLayoutDesc {
+    public int32 binding_count;
+    public DescriptorBindingDesc[8] bindings;
+}
+
+DescriptorBindingDesc function empty_descriptor_binding() {
+    return DescriptorBindingDesc {
+        binding: 0 as uint32,
+        kind: DescriptorKind.UniformBuffer,
+        stage: ShaderStage.Vertex
+    };
+}
+
+public BindGroupLayoutDesc function empty_bind_group_layout_desc() {
+    let DescriptorBindingDesc b = empty_descriptor_binding();
+    return BindGroupLayoutDesc {
+        binding_count: 0 as int32,
+        bindings: [b, b, b, b, b, b, b, b]
+    };
+}
+
+public void function bind_group_layout_add_binding(
+    borrow mut ptr BindGroupLayoutDesc desc,
+    uint32 binding,
+    DescriptorKind kind,
+    ShaderStage stage
+) {
+    if (desc == nullptr || (*desc).binding_count >= (8 as int32)) {
+        return;
+    }
+    let int idx = (*desc).binding_count as int;
+    (*desc).bindings[idx] = DescriptorBindingDesc {
+        binding: binding,
+        kind: kind,
+        stage: stage
+    };
+    (*desc).binding_count = (*desc).binding_count + (1 as int32);
+}
+
 public ResourceStats function empty_resource_stats() {
     return ResourceStats {
         live_buffers: 0 as int64,
@@ -879,6 +934,155 @@ public class Device {
         return Shader { state: shader_state };
     }
 
+    public function create_bind_group_layout(BindGroupLayoutDesc desc) -> BindGroupLayout {
+        var ptr internal.GfxBindGroupLayoutState layout_state =
+            memory.allocate<internal.GfxBindGroupLayoutState>(
+                sizeof(internal.GfxBindGroupLayoutState)
+            );
+        if (layout_state != nullptr) {
+            if (self.state != nullptr) {
+                var internal.GfxBindGroupLayoutIn input =
+                    internal.empty_bind_group_layout_in();
+                input.binding_count = desc.binding_count;
+                var int i = 0;
+                while (i < (desc.binding_count as int) && i < 8) {
+                    input.bindings[i] = internal.GfxBindingIn {
+                        binding: desc.bindings[i].binding,
+                        kind: desc.bindings[i].kind as int32,
+                        stage: desc.bindings[i].stage as int32
+                    };
+                    i = i + 1;
+                }
+                internal.bind_group_layout_init(layout_state, &*self.state, &input);
+            } else {
+                internal.bind_group_layout_init_invalid(layout_state);
+            }
+        }
+        return BindGroupLayout { state: layout_state };
+    }
+
+    public function create_pipeline_layout(uint32 push_constant_size) -> PipelineLayout {
+        var ptr internal.GfxPipelineLayoutState layout_state =
+            memory.allocate<internal.GfxPipelineLayoutState>(
+                sizeof(internal.GfxPipelineLayoutState)
+            );
+        if (layout_state != nullptr) {
+            if (self.state != nullptr) {
+                internal.pipeline_layout_init(layout_state, &*self.state, push_constant_size);
+            } else {
+                internal.pipeline_layout_init_invalid(layout_state);
+            }
+        }
+        return PipelineLayout { state: layout_state };
+    }
+
+    public function create_pipeline_layout_1(
+        borrow ptr BindGroupLayout l0,
+        uint32 push_constant_size
+    ) -> PipelineLayout {
+        var ptr internal.GfxPipelineLayoutState layout_state =
+            memory.allocate<internal.GfxPipelineLayoutState>(
+                sizeof(internal.GfxPipelineLayoutState)
+            );
+        if (layout_state != nullptr) {
+            if (self.state != nullptr && (*l0).state != nullptr) {
+                let ptr internal.GfxBindGroupLayoutState l0_state = &*(*l0).state;
+                internal.pipeline_layout_init_1(
+                    layout_state,
+                    &*self.state,
+                    &*l0_state,
+                    push_constant_size
+                );
+            } else {
+                internal.pipeline_layout_init_invalid(layout_state);
+            }
+        }
+        return PipelineLayout { state: layout_state };
+    }
+
+    public function create_pipeline_layout_2(
+        borrow ptr BindGroupLayout l0,
+        borrow ptr BindGroupLayout l1,
+        uint32 push_constant_size
+    ) -> PipelineLayout {
+        var ptr internal.GfxPipelineLayoutState layout_state =
+            memory.allocate<internal.GfxPipelineLayoutState>(
+                sizeof(internal.GfxPipelineLayoutState)
+            );
+        if (layout_state != nullptr) {
+            if (self.state != nullptr && (*l0).state != nullptr &&
+                (*l1).state != nullptr) {
+                let ptr internal.GfxBindGroupLayoutState l0_state = &*(*l0).state;
+                let ptr internal.GfxBindGroupLayoutState l1_state = &*(*l1).state;
+                internal.pipeline_layout_init_2(
+                    layout_state,
+                    &*self.state,
+                    &*l0_state,
+                    &*l1_state,
+                    push_constant_size
+                );
+            } else {
+                internal.pipeline_layout_init_invalid(layout_state);
+            }
+        }
+        return PipelineLayout { state: layout_state };
+    }
+
+    public function create_pipeline_layout_3(
+        borrow ptr BindGroupLayout l0,
+        borrow ptr BindGroupLayout l1,
+        borrow ptr BindGroupLayout l2,
+        uint32 push_constant_size
+    ) -> PipelineLayout {
+        var ptr internal.GfxPipelineLayoutState layout_state =
+            memory.allocate<internal.GfxPipelineLayoutState>(
+                sizeof(internal.GfxPipelineLayoutState)
+            );
+        if (layout_state != nullptr) {
+            if (self.state != nullptr && (*l0).state != nullptr &&
+                (*l1).state != nullptr && (*l2).state != nullptr) {
+                let ptr internal.GfxBindGroupLayoutState l0_state = &*(*l0).state;
+                let ptr internal.GfxBindGroupLayoutState l1_state = &*(*l1).state;
+                let ptr internal.GfxBindGroupLayoutState l2_state = &*(*l2).state;
+                internal.pipeline_layout_init_3(
+                    layout_state,
+                    &*self.state,
+                    &*l0_state,
+                    &*l1_state,
+                    &*l2_state,
+                    push_constant_size
+                );
+            } else {
+                internal.pipeline_layout_init_invalid(layout_state);
+            }
+        }
+        return PipelineLayout { state: layout_state };
+    }
+
+    public function create_bind_group(
+        borrow ptr PipelineLayout layout,
+        uint32 set_index
+    ) -> BindGroup {
+        var ptr internal.GfxBindGroupState group_state =
+            memory.allocate<internal.GfxBindGroupState>(
+                sizeof(internal.GfxBindGroupState)
+            );
+        if (group_state != nullptr) {
+            if (self.state != nullptr && (*layout).state != nullptr) {
+                let ptr internal.GfxPipelineLayoutState layout_state_in = &*(*layout).state;
+                internal.bind_group_init(
+                    group_state,
+                    &*self.state,
+                    &*layout_state_in,
+                    set_index
+                );
+            } else {
+                internal.bind_group_init_invalid(group_state);
+            }
+        }
+        return BindGroup { state: group_state };
+    }
+
     public function deferred_resource_count() -> int32 {
         if (self.state == nullptr) {
             return 0 as int32;
@@ -1385,6 +1589,214 @@ public class Shader {
 }
 
 impl Drop for Shader {
+    void function drop() {
+        if (self.state != nullptr) {
+            self.destroy();
+        }
+    }
+}
+
+// A descriptor set layout describing one bind group. It must outlive every
+// PipelineLayout created from it and be destroyed before the Device.
+public class BindGroupLayout {
+    private owned ptr internal.GfxBindGroupLayoutState state;
+
+    public function is_valid() -> bool {
+        return self.state != nullptr && internal.bind_group_layout_is_valid(&*self.state);
+    }
+
+    public function last_error() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        return error_from_internal(
+            internal.bind_group_layout_error_kind(&*self.state),
+            internal.bind_group_layout_error_code(&*self.state)
+        );
+    }
+
+    public function binding_count() -> int32 {
+        if (self.state == nullptr) {
+            return 0 as int32;
+        }
+        return internal.bind_group_layout_binding_count(&*self.state);
+    }
+
+    public function destroy() -> void {
+        if (self.state != nullptr) {
+            internal.bind_group_layout_destroy(&*self.state);
+        }
+    }
+}
+
+impl Drop for BindGroupLayout {
+    void function drop() {
+        if (self.state != nullptr) {
+            self.destroy();
+        }
+    }
+}
+
+// A pipeline layout combining up to three set layouts and an optional
+// push-constant range. It owns the descriptor pool that its bind groups
+// allocate from, so it must outlive every BindGroup created through it.
+public class PipelineLayout {
+    private owned ptr internal.GfxPipelineLayoutState state;
+
+    public function is_valid() -> bool {
+        return self.state != nullptr && internal.pipeline_layout_is_valid(&*self.state);
+    }
+
+    public function last_error() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        return error_from_internal(
+            internal.pipeline_layout_error_kind(&*self.state),
+            internal.pipeline_layout_error_code(&*self.state)
+        );
+    }
+
+    public function set_layout_count() -> int32 {
+        if (self.state == nullptr) {
+            return 0 as int32;
+        }
+        return internal.pipeline_layout_set_count(&*self.state);
+    }
+
+    public function push_constant_size() -> uint32 {
+        if (self.state == nullptr) {
+            return 0 as uint32;
+        }
+        return internal.pipeline_layout_push_constant_size(&*self.state);
+    }
+
+    public function destroy() -> void {
+        if (self.state != nullptr) {
+            internal.pipeline_layout_destroy(&*self.state);
+        }
+    }
+}
+
+impl Drop for PipelineLayout {
+    void function drop() {
+        if (self.state != nullptr) {
+            self.destroy();
+        }
+    }
+}
+
+// One descriptor set bound to a pipeline layout set index. Descriptors are
+// updated immediately; is_complete() reports whether every binding declared
+// by the set layout has been written at least once.
+public class BindGroup {
+    private owned ptr internal.GfxBindGroupState state;
+
+    public function is_valid() -> bool {
+        return self.state != nullptr && internal.bind_group_is_valid(&*self.state);
+    }
+
+    public function last_error() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        return error_from_internal(
+            internal.bind_group_error_kind(&*self.state),
+            internal.bind_group_error_code(&*self.state)
+        );
+    }
+
+    public function set_index() -> uint32 {
+        if (self.state == nullptr) {
+            return 0 as uint32;
+        }
+        return internal.bind_group_set_index(&*self.state);
+    }
+
+    public function is_complete() -> bool {
+        return self.state != nullptr && internal.bind_group_is_complete(&*self.state);
+    }
+
+    public function update_buffer(
+        uint32 binding,
+        borrow ptr Buffer buffer,
+        uint64 offset,
+        uint64 range
+    ) -> GraphicsError {
+        if (self.state == nullptr || (*buffer).state == nullptr) {
+            return invalid_state_error();
+        }
+        let ptr internal.GfxBufferState buffer_state = &*(*buffer).state;
+        let int32 kind = internal.bind_group_update_buffer(
+            &*self.state,
+            binding,
+            &*buffer_state,
+            offset,
+            range
+        );
+        return error_from_internal(kind, internal.bind_group_error_code(&*self.state));
+    }
+
+    public function update_image_sampler(
+        uint32 binding,
+        borrow ptr ImageView view,
+        borrow ptr Sampler sampler
+    ) -> GraphicsError {
+        if (self.state == nullptr || (*view).state == nullptr ||
+            (*sampler).state == nullptr) {
+            return invalid_state_error();
+        }
+        let ptr internal.GfxImageViewState view_state = &*(*view).state;
+        let ptr internal.GfxSamplerState sampler_state = &*(*sampler).state;
+        let int32 kind = internal.bind_group_update_image_sampler(
+            &*self.state,
+            binding,
+            &*view_state,
+            &*sampler_state
+        );
+        return error_from_internal(kind, internal.bind_group_error_code(&*self.state));
+    }
+
+    public function update_image(
+        uint32 binding,
+        borrow ptr ImageView view
+    ) -> GraphicsError {
+        if (self.state == nullptr || (*view).state == nullptr) {
+            return invalid_state_error();
+        }
+        let ptr internal.GfxImageViewState view_state = &*(*view).state;
+        let int32 kind = internal.bind_group_update_image(
+            &*self.state,
+            binding,
+            &*view_state
+        );
+        return error_from_internal(kind, internal.bind_group_error_code(&*self.state));
+    }
+
+    public function update_sampler(
+        uint32 binding,
+        borrow ptr Sampler sampler
+    ) -> GraphicsError {
+        if (self.state == nullptr || (*sampler).state == nullptr) {
+            return invalid_state_error();
+        }
+        let ptr internal.GfxSamplerState sampler_state = &*(*sampler).state;
+        let int32 kind = internal.bind_group_update_sampler(
+            &*self.state,
+            binding,
+            &*sampler_state
+        );
+        return error_from_internal(kind, internal.bind_group_error_code(&*self.state));
+    }
+
+    public function destroy() -> void {
+        if (self.state != nullptr) {
+            internal.bind_group_destroy(&*self.state);
+        }
+    }
+}
+
+impl Drop for BindGroup {
     void function drop() {
         if (self.state != nullptr) {
             self.destroy();

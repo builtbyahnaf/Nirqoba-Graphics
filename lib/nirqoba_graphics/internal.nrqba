@@ -161,6 +161,7 @@ public struct GfxDeviceState {
     public vk_ext.GfxVkDeviceExt ext;
     public vk_ext.GfxVkPhysicalDeviceMemoryProperties memory_properties;
     public vt.VkCommandPool transfer_pool;
+    public uint64 next_serial;
     public GfxDeferredEntry[64] deferred;
     public int32 deferred_count;
     public GfxPendingWork[16] pending;
@@ -440,7 +441,15 @@ vk_ext.GfxVkDeviceExt function empty_device_ext() {
         pfn_create_fence: nullptr,
         pfn_destroy_fence: nullptr,
         pfn_wait_for_fences: nullptr,
-        pfn_get_fence_status: nullptr
+        pfn_get_fence_status: nullptr,
+        pfn_create_descriptor_set_layout: nullptr,
+        pfn_destroy_descriptor_set_layout: nullptr,
+        pfn_create_descriptor_pool: nullptr,
+        pfn_destroy_descriptor_pool: nullptr,
+        pfn_reset_descriptor_pool: nullptr,
+        pfn_allocate_descriptor_sets: nullptr,
+        pfn_free_descriptor_sets: nullptr,
+        pfn_update_descriptor_sets: nullptr
     };
 }
 
@@ -475,7 +484,15 @@ bool function device_ext_complete(borrow ptr vk_ext.GfxVkDeviceExt ext) {
         (*ext).pfn_create_fence != nullptr &&
         (*ext).pfn_destroy_fence != nullptr &&
         (*ext).pfn_wait_for_fences != nullptr &&
-        (*ext).pfn_get_fence_status != nullptr;
+        (*ext).pfn_get_fence_status != nullptr &&
+        (*ext).pfn_create_descriptor_set_layout != nullptr &&
+        (*ext).pfn_destroy_descriptor_set_layout != nullptr &&
+        (*ext).pfn_create_descriptor_pool != nullptr &&
+        (*ext).pfn_destroy_descriptor_pool != nullptr &&
+        (*ext).pfn_reset_descriptor_pool != nullptr &&
+        (*ext).pfn_allocate_descriptor_sets != nullptr &&
+        (*ext).pfn_free_descriptor_sets != nullptr &&
+        (*ext).pfn_update_descriptor_sets != nullptr;
 }
 
 string_owned function record_name(borrow ptr GfxAdapterRecord record) {
@@ -1077,6 +1094,7 @@ void function clear_device_state(borrow mut ptr GfxDeviceState state) {
     (*state).supports_timeline_semaphores = false;
     (*state).ext = empty_device_ext();
     (*state).transfer_pool = nullptr;
+    (*state).next_serial = 0 as uint64;
     (*state).deferred_count = 0 as int32;
     (*state).pending_count = 0 as int32;
     var int di = 0;
@@ -4678,4 +4696,1167 @@ public int32 function shader_stage(borrow ptr GfxShaderState state) {
 
 public uint32 function shader_word_count(borrow ptr GfxShaderState state) {
     return (*state).word_count;
+}
+
+// ---------------------------------------------------------------------------
+// Descriptor set layouts, pipeline layouts, and bind groups (Phase 4)
+// ---------------------------------------------------------------------------
+
+public const int32 GFX_DESCRIPTOR_KIND_UNIFORM_BUFFER = 0;
+public const int32 GFX_DESCRIPTOR_KIND_STORAGE_BUFFER = 1;
+public const int32 GFX_DESCRIPTOR_KIND_SAMPLED_IMAGE = 2;
+public const int32 GFX_DESCRIPTOR_KIND_SAMPLER = 3;
+public const int32 GFX_DESCRIPTOR_KIND_COMBINED_IMAGE_SAMPLER = 4;
+public const int32 GFX_DESCRIPTOR_KIND_STORAGE_IMAGE = 5;
+
+public const int32 GFX_MAX_BINDINGS = 8;
+public const int32 GFX_MAX_SETS = 3;
+public const int32 GFX_SET_BINDINGS_STRIDE = 8;
+public const int32 GFX_BINDING_ENTRIES = 24;
+public const uint32 GFX_DESCRIPTOR_POOL_MAX_SETS = 16;
+
+public struct GfxBindingIn {
+    public uint32 binding;
+    public int32 kind;
+    public int32 stage;
+}
+
+public struct GfxBindGroupLayoutIn {
+    public int32 binding_count;
+    public GfxBindingIn[8] bindings;
+}
+
+GfxBindingIn function empty_binding_in() {
+    return GfxBindingIn {
+        binding: 0 as uint32,
+        kind: GFX_DESCRIPTOR_KIND_UNIFORM_BUFFER,
+        stage: GFX_SHADER_STAGE_VERTEX
+    };
+}
+
+public GfxBindGroupLayoutIn function empty_bind_group_layout_in() {
+    let GfxBindingIn b = empty_binding_in();
+    return GfxBindGroupLayoutIn {
+        binding_count: 0 as int32,
+        bindings: [b, b, b, b, b, b, b, b]
+    };
+}
+
+public struct GfxBindingEntry {
+    public uint32 binding;
+    public int32 kind;
+    public int32 vk_type;
+    public int32 stage;
+    public uint32 stage_flags;
+}
+
+GfxBindingEntry function empty_binding_entry() {
+    return GfxBindingEntry {
+        binding: 0 as uint32,
+        kind: GFX_DESCRIPTOR_KIND_UNIFORM_BUFFER,
+        vk_type: vt.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        stage: GFX_SHADER_STAGE_VERTEX,
+        stage_flags: vt.VK_SHADER_STAGE_VERTEX_BIT
+    };
+}
+
+public struct GfxSetLayoutEntry {
+    public vt.VkDescriptorSetLayout layout;
+    public uint64 serial;
+    public int32 binding_count;
+}
+
+GfxSetLayoutEntry function empty_set_layout_entry() {
+    return GfxSetLayoutEntry {
+        layout: nullptr,
+        serial: 0 as uint64,
+        binding_count: 0 as int32
+    };
+}
+
+public struct GfxBindGroupLayoutState {
+    public ptr void device_owner;
+    public vt.VkDevice device;
+    public vk.VulkanDevice dispatch;
+    public vk_ext.GfxVkDeviceExt ext;
+    public vt.VkDescriptorSetLayout layout;
+    public int32 binding_count;
+    public GfxBindingEntry[8] bindings;
+    public uint64 serial;
+    public bool alive;
+    public bool destroyed;
+    public int32 error_kind;
+    public int32 error_code;
+}
+
+public struct GfxPipelineLayoutState {
+    public ptr void device_owner;
+    public vt.VkDevice device;
+    public vk.VulkanDevice dispatch;
+    public vk_ext.GfxVkDeviceExt ext;
+    public vt.VkPipelineLayout layout;
+    public vt.VkDescriptorPool pool;
+    public int32 set_count;
+    public GfxSetLayoutEntry[3] sets;
+    public GfxBindingEntry[24] bindings;
+    public int32[3] set_binding_counts;
+    public uint32 push_constant_size;
+    public bool alive;
+    public bool destroyed;
+    public int32 error_kind;
+    public int32 error_code;
+}
+
+public struct GfxBindGroupState {
+    public ptr void device_owner;
+    public vt.VkDevice device;
+    public vk.VulkanDevice dispatch;
+    public vk_ext.GfxVkDeviceExt ext;
+    public vt.VkDescriptorSet descriptor_set;
+    public vt.VkDescriptorPool descriptor_pool;
+    public vt.VkPipelineLayout pipeline_layout;
+    public uint32 set_index;
+    public vt.VkDescriptorSetLayout set_layout;
+    public uint64 serial;
+    public int32 binding_count;
+    public GfxBindingEntry[8] bindings;
+    public uint32 bound_mask;
+    public bool alive;
+    public bool destroyed;
+    public int32 error_kind;
+    public int32 error_code;
+}
+
+int32 function descriptor_vk_type(int32 kind) {
+    if (kind == GFX_DESCRIPTOR_KIND_STORAGE_BUFFER) {
+        return vt.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    }
+    if (kind == GFX_DESCRIPTOR_KIND_SAMPLED_IMAGE) {
+        return vt.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    }
+    if (kind == GFX_DESCRIPTOR_KIND_SAMPLER) {
+        return vt.VK_DESCRIPTOR_TYPE_SAMPLER;
+    }
+    if (kind == GFX_DESCRIPTOR_KIND_COMBINED_IMAGE_SAMPLER) {
+        return vt.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    }
+    if (kind == GFX_DESCRIPTOR_KIND_STORAGE_IMAGE) {
+        return vt.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    }
+    return vt.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+}
+
+uint32 function descriptor_stage_flags(int32 stage) {
+    if (stage == GFX_SHADER_STAGE_FRAGMENT) {
+        return vt.VK_SHADER_STAGE_FRAGMENT_BIT;
+    }
+    if (stage == GFX_SHADER_STAGE_COMPUTE) {
+        return vt.VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    return vt.VK_SHADER_STAGE_VERTEX_BIT;
+}
+
+// --- Bind group layouts ---
+
+void function bind_group_layout_reset(borrow mut ptr GfxBindGroupLayoutState state) {
+    (*state).device_owner = nullptr;
+    (*state).device = nullptr;
+    (*state).dispatch = empty_device_dispatch();
+    (*state).ext = empty_device_ext();
+    (*state).layout = nullptr;
+    (*state).binding_count = 0 as int32;
+    let GfxBindingEntry empty_entry = empty_binding_entry();
+    var int i = 0;
+    while (i < (GFX_MAX_BINDINGS as int)) {
+        (*state).bindings[i] = empty_entry;
+        i = i + 1;
+    }
+    (*state).serial = 0 as uint64;
+    (*state).alive = false;
+    (*state).destroyed = false;
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+int32 function bind_group_layout_fail(
+    borrow mut ptr GfxBindGroupLayoutState state,
+    int32 kind,
+    int32 code
+) {
+    (*state).error_kind = kind;
+    (*state).error_code = code;
+    return kind;
+}
+
+public void function bind_group_layout_init_invalid(
+    borrow mut ptr GfxBindGroupLayoutState state
+) {
+    bind_group_layout_reset(state);
+    (*state).destroyed = true;
+    (*state).error_kind = GFX_ERR_INVALID_STATE;
+}
+
+public void function bind_group_layout_init(
+    borrow mut ptr GfxBindGroupLayoutState state,
+    borrow mut ptr GfxDeviceState device,
+    borrow ptr GfxBindGroupLayoutIn input
+) {
+    bind_group_layout_reset(state);
+    if (!device_is_valid(device)) {
+        bind_group_layout_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    let int32 count = (*input).binding_count;
+    if (count < (1 as int32) || count > GFX_MAX_BINDINGS) {
+        bind_group_layout_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    var bool unsupported_image = false;
+    var int i = 0;
+    while (i < (count as int)) {
+        let int32 kind = (*input).bindings[i].kind;
+        let int32 stage = (*input).bindings[i].stage;
+        if (kind < GFX_DESCRIPTOR_KIND_UNIFORM_BUFFER ||
+            kind > GFX_DESCRIPTOR_KIND_STORAGE_IMAGE) {
+            bind_group_layout_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+            return;
+        }
+        if (stage < GFX_SHADER_STAGE_VERTEX || stage > GFX_SHADER_STAGE_COMPUTE) {
+            bind_group_layout_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+            return;
+        }
+        if (kind == GFX_DESCRIPTOR_KIND_STORAGE_IMAGE) {
+            unsupported_image = true;
+        }
+        var int j = 0;
+        while (j < i) {
+            if ((*input).bindings[j].binding == (*input).bindings[i].binding) {
+                bind_group_layout_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+                return;
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    if (unsupported_image) {
+        bind_group_layout_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+        return;
+    }
+
+    let vk_ext.GfxPfnCreateDescriptorSetLayout fn_create =
+        (*device).ext.pfn_create_descriptor_set_layout;
+    if (fn_create == nullptr) {
+        bind_group_layout_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+        return;
+    }
+    var ptr vt.VkDescriptorSetLayoutBinding vk_bindings =
+        memory.allocate<vt.VkDescriptorSetLayoutBinding>(
+            sizeof(vt.VkDescriptorSetLayoutBinding) * (count as int)
+        );
+    if (vk_bindings == nullptr) {
+        bind_group_layout_fail(state, GFX_ERR_OUT_OF_MEMORY, 0 as int32);
+        return;
+    }
+    i = 0;
+    while (i < (count as int)) {
+        let int32 kind = (*input).bindings[i].kind;
+        let int32 stage = (*input).bindings[i].stage;
+        vk_bindings[i] = vt.VkDescriptorSetLayoutBinding {
+            binding: (*input).bindings[i].binding,
+            descriptorType: descriptor_vk_type(kind),
+            descriptorCount: 1 as uint32,
+            stageFlags: descriptor_stage_flags(stage),
+            pImmutableSamplers: nullptr
+        };
+        i = i + 1;
+    }
+    var vt.VkDescriptorSetLayoutCreateInfo info = vt.VkDescriptorSetLayoutCreateInfo {
+        sType: vt.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        pNext: nullptr,
+        flags: 0 as uint32,
+        bindingCount: count as uint32,
+        pBindings: vk_bindings
+    };
+    @Nullable var vt.VkDescriptorSetLayout created_layout = nullptr;
+    let int32 res = fn_create((*device).device, &info, nullptr, &created_layout) as int32;
+    memory.deallocate(vk_bindings);
+    if (res != vt.VK_SUCCESS || created_layout == nullptr) {
+        let int32 mapped = map_creation_error(res);
+        if (mapped == GFX_ERR_UNKNOWN) {
+            bind_group_layout_fail(state, GFX_ERR_PIPELINE_CREATION_FAILED, res);
+        } else {
+            bind_group_layout_fail(state, mapped, res);
+        }
+        return;
+    }
+
+    (*state).device_owner = (&*device) as ptr void;
+    (*state).device = (*device).device;
+    (*state).dispatch = (*device).dispatch;
+    (*state).ext = (*device).ext;
+    (*state).layout = created_layout;
+    (*state).binding_count = count;
+    i = 0;
+    while (i < (count as int)) {
+        let int32 kind = (*input).bindings[i].kind;
+        let int32 stage = (*input).bindings[i].stage;
+        (*state).bindings[i] = GfxBindingEntry {
+            binding: (*input).bindings[i].binding,
+            kind: kind,
+            vk_type: descriptor_vk_type(kind),
+            stage: stage,
+            stage_flags: descriptor_stage_flags(stage)
+        };
+        i = i + 1;
+    }
+    (*device).next_serial = (*device).next_serial + (1 as uint64);
+    (*state).serial = (*device).next_serial;
+    (*state).alive = true;
+    (*state).destroyed = false;
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+public void function bind_group_layout_destroy(borrow mut ptr GfxBindGroupLayoutState state) {
+    if ((*state).destroyed) {
+        return;
+    }
+    (*state).destroyed = true;
+    (*state).alive = false;
+    if ((*state).layout != nullptr && (*state).device != nullptr) {
+        let vk_ext.GfxPfnDestroyDescriptorSetLayout fn_destroy =
+            (*state).ext.pfn_destroy_descriptor_set_layout;
+        if (fn_destroy != nullptr) {
+            fn_destroy((*state).device, (*state).layout, nullptr);
+        }
+    }
+    (*state).layout = nullptr;
+}
+
+public bool function bind_group_layout_is_valid(borrow ptr GfxBindGroupLayoutState state) {
+    return (*state).alive && !(*state).destroyed && (*state).layout != nullptr;
+}
+
+public int32 function bind_group_layout_error_kind(borrow ptr GfxBindGroupLayoutState state) {
+    return (*state).error_kind;
+}
+
+public int32 function bind_group_layout_error_code(borrow ptr GfxBindGroupLayoutState state) {
+    return (*state).error_code;
+}
+
+public int32 function bind_group_layout_binding_count(borrow ptr GfxBindGroupLayoutState state) {
+    return (*state).binding_count;
+}
+
+// --- Pipeline layouts ---
+
+void function pipeline_layout_reset(borrow mut ptr GfxPipelineLayoutState state) {
+    (*state).device_owner = nullptr;
+    (*state).device = nullptr;
+    (*state).dispatch = empty_device_dispatch();
+    (*state).ext = empty_device_ext();
+    (*state).layout = nullptr;
+    (*state).pool = nullptr;
+    (*state).set_count = 0 as int32;
+    let GfxSetLayoutEntry empty_set = empty_set_layout_entry();
+    let GfxBindingEntry empty_entry = empty_binding_entry();
+    var int i = 0;
+    while (i < (GFX_MAX_SETS as int)) {
+        (*state).sets[i] = empty_set;
+        (*state).set_binding_counts[i] = 0 as int32;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < (GFX_BINDING_ENTRIES as int)) {
+        (*state).bindings[i] = empty_entry;
+        i = i + 1;
+    }
+    (*state).push_constant_size = 0 as uint32;
+    (*state).alive = false;
+    (*state).destroyed = false;
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+int32 function pipeline_layout_fail(
+    borrow mut ptr GfxPipelineLayoutState state,
+    int32 kind,
+    int32 code
+) {
+    (*state).error_kind = kind;
+    (*state).error_code = code;
+    return kind;
+}
+
+public void function pipeline_layout_init_invalid(
+    borrow mut ptr GfxPipelineLayoutState state
+) {
+    pipeline_layout_reset(state);
+    (*state).destroyed = true;
+    (*state).error_kind = GFX_ERR_INVALID_STATE;
+}
+
+bool function pipeline_layout_begin(
+    borrow mut ptr GfxPipelineLayoutState state,
+    borrow mut ptr GfxDeviceState device,
+    uint32 push_constant_size
+) {
+    pipeline_layout_reset(state);
+    if (!device_is_valid(device)) {
+        pipeline_layout_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return false;
+    }
+    if ((push_constant_size % (4 as uint32)) != (0 as uint32) ||
+        push_constant_size > ((*device).max_push_constant_size as uint32)) {
+        pipeline_layout_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return false;
+    }
+    (*state).device_owner = (&*device) as ptr void;
+    (*state).device = (*device).device;
+    (*state).dispatch = (*device).dispatch;
+    (*state).ext = (*device).ext;
+    (*state).push_constant_size = push_constant_size;
+    return true;
+}
+
+int32 function pipeline_layout_add_set(
+    borrow mut ptr GfxPipelineLayoutState state,
+    borrow mut ptr GfxDeviceState device,
+    borrow ptr GfxBindGroupLayoutState layout
+) {
+    if ((*state).set_count >= GFX_MAX_SETS) {
+        return pipeline_layout_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if (!bind_group_layout_is_valid(layout)) {
+        return pipeline_layout_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*layout).device != (*device).device) {
+        return pipeline_layout_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    let int s = (*state).set_count as int;
+    (*state).sets[s] = GfxSetLayoutEntry {
+        layout: (*layout).layout,
+        serial: (*layout).serial,
+        binding_count: (*layout).binding_count
+    };
+    (*state).set_binding_counts[s] = (*layout).binding_count;
+    var int i = 0;
+    while (i < ((*layout).binding_count as int)) {
+        let int dst = s * (GFX_SET_BINDINGS_STRIDE as int) + i;
+        let GfxBindingEntry entry = (*layout).bindings[i];
+        (*state).bindings[dst] = entry;
+        i = i + 1;
+    }
+    (*state).set_count = (s + 1) as int32;
+    return GFX_ERR_NONE;
+}
+
+// Builds the descriptor pool and pipeline layout from the accumulated set
+// layouts. Any partial native object is destroyed before returning an error.
+void function pipeline_layout_finish(
+    borrow mut ptr GfxPipelineLayoutState state,
+    borrow mut ptr GfxDeviceState device
+) {
+    if ((*state).ext.pfn_create_descriptor_pool == nullptr ||
+        (*state).dispatch.pfn_create_pipeline_layout == nullptr) {
+        pipeline_layout_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+        return;
+    }
+
+    var uint32[6] counts = [
+        0 as uint32, 0 as uint32, 0 as uint32, 0 as uint32, 0 as uint32, 0 as uint32
+    ];
+    var int s = 0;
+    while (s < ((*state).set_count as int)) {
+        var int i = 0;
+        while (i < ((*state).set_binding_counts[s] as int)) {
+            let GfxBindingEntry entry =
+                (*state).bindings[s * (GFX_SET_BINDINGS_STRIDE as int) + i];
+            counts[entry.kind] = counts[entry.kind] + (1 as uint32);
+            i = i + 1;
+        }
+        s = s + 1;
+    }
+
+    var ptr vt.VkDescriptorPoolSize sizes =
+        memory.allocate<vt.VkDescriptorPoolSize>(sizeof(vt.VkDescriptorPoolSize) * 6);
+    if (sizes == nullptr) {
+        pipeline_layout_fail(state, GFX_ERR_OUT_OF_MEMORY, 0 as int32);
+        return;
+    }
+    // One pooled set per slot plus headroom for bind groups created over the
+    // layout's lifetime; unused kinds still get a positive minimum count.
+    sizes[0] = vt.VkDescriptorPoolSize {
+        descriptor_type: vt.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        descriptorCount: (counts[0] + (1 as uint32)) * GFX_DESCRIPTOR_POOL_MAX_SETS
+    };
+    sizes[1] = vt.VkDescriptorPoolSize {
+        descriptor_type: vt.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        descriptorCount: (counts[1] + (1 as uint32)) * GFX_DESCRIPTOR_POOL_MAX_SETS
+    };
+    sizes[2] = vt.VkDescriptorPoolSize {
+        descriptor_type: vt.VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+        descriptorCount: (counts[2] + (1 as uint32)) * GFX_DESCRIPTOR_POOL_MAX_SETS
+    };
+    sizes[3] = vt.VkDescriptorPoolSize {
+        descriptor_type: vt.VK_DESCRIPTOR_TYPE_SAMPLER,
+        descriptorCount: (counts[3] + (1 as uint32)) * GFX_DESCRIPTOR_POOL_MAX_SETS
+    };
+    sizes[4] = vt.VkDescriptorPoolSize {
+        descriptor_type: vt.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        descriptorCount: (counts[4] + (1 as uint32)) * GFX_DESCRIPTOR_POOL_MAX_SETS
+    };
+    sizes[5] = vt.VkDescriptorPoolSize {
+        descriptor_type: vt.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        descriptorCount: (counts[5] + (1 as uint32)) * GFX_DESCRIPTOR_POOL_MAX_SETS
+    };
+    var vt.VkDescriptorPoolCreateInfo pool_info = vt.VkDescriptorPoolCreateInfo {
+        sType: vt.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        pNext: nullptr,
+        flags: vt.VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+        maxSets: GFX_DESCRIPTOR_POOL_MAX_SETS,
+        poolSizeCount: 6 as uint32,
+        pPoolSizes: sizes
+    };
+    @Nullable var vt.VkDescriptorPool created_pool = nullptr;
+    let vk_ext.GfxPfnCreateDescriptorPool fn_create_pool =
+        (*state).ext.pfn_create_descriptor_pool;
+    let int32 pool_res = fn_create_pool(
+        (*state).device, &pool_info, nullptr, &created_pool
+    ) as int32;
+    memory.deallocate(sizes);
+    if (pool_res != vt.VK_SUCCESS || created_pool == nullptr) {
+        let int32 mapped = map_creation_error(pool_res);
+        if (mapped == GFX_ERR_UNKNOWN) {
+            pipeline_layout_fail(state, GFX_ERR_PIPELINE_CREATION_FAILED, pool_res);
+        } else {
+            pipeline_layout_fail(state, mapped, pool_res);
+        }
+        return;
+    }
+    let vk_ext.GfxPfnDestroyDescriptorPool fn_destroy_pool =
+        (*state).ext.pfn_destroy_descriptor_pool;
+
+    let int set_count = (*state).set_count as int;
+    var int alloc_count = set_count;
+    if (alloc_count < 1) {
+        alloc_count = 1;
+    }
+    var ptr vt.VkDescriptorSetLayout set_layouts =
+        memory.allocate<vt.VkDescriptorSetLayout>(
+            sizeof(vt.VkDescriptorSetLayout) * alloc_count
+        );
+    if (set_layouts == nullptr) {
+        fn_destroy_pool((*state).device, created_pool, nullptr);
+        pipeline_layout_fail(state, GFX_ERR_OUT_OF_MEMORY, 0 as int32);
+        return;
+    }
+    s = 0;
+    while (s < set_count) {
+        set_layouts[s] = (*state).sets[s].layout;
+        s = s + 1;
+    }
+    let ptr void set_layouts_raw = set_layouts as ptr void;
+
+    let vk.PFN_vkCreatePipelineLayout fn_create_layout =
+        (*state).dispatch.pfn_create_pipeline_layout;
+    @Nullable var vt.VkPipelineLayout created_layout = nullptr;
+    var int32 layout_res = 0 as int32;
+    if ((*state).push_constant_size > (0 as uint32)) {
+        var vt.VkPushConstantRange push_range = vt.VkPushConstantRange {
+            stageFlags: vt.VK_SHADER_STAGE_VERTEX_BIT | vt.VK_SHADER_STAGE_FRAGMENT_BIT,
+            offset: 0 as uint32,
+            size: (*state).push_constant_size
+        };
+        var vt.VkPipelineLayoutCreateInfo layout_info = vt.VkPipelineLayoutCreateInfo {
+            sType: vt.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            pNext: nullptr,
+            flags: 0 as uint32,
+            setLayoutCount: set_count as uint32,
+            pSetLayouts: set_layouts_raw,
+            pushConstantRangeCount: 1 as uint32,
+            pPushConstantRanges: &push_range
+        };
+        layout_res = fn_create_layout(
+            (*state).device, &layout_info, nullptr, &created_layout
+        ) as int32;
+    } else {
+        var vt.VkPipelineLayoutCreateInfo layout_info = vt.VkPipelineLayoutCreateInfo {
+            sType: vt.VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            pNext: nullptr,
+            flags: 0 as uint32,
+            setLayoutCount: set_count as uint32,
+            pSetLayouts: set_layouts_raw,
+            pushConstantRangeCount: 0 as uint32,
+            pPushConstantRanges: nullptr
+        };
+        layout_res = fn_create_layout(
+            (*state).device, &layout_info, nullptr, &created_layout
+        ) as int32;
+    }
+    memory.deallocate(set_layouts);
+    if (layout_res != vt.VK_SUCCESS || created_layout == nullptr) {
+        fn_destroy_pool((*state).device, created_pool, nullptr);
+        let int32 mapped = map_creation_error(layout_res);
+        if (mapped == GFX_ERR_UNKNOWN) {
+            pipeline_layout_fail(state, GFX_ERR_PIPELINE_CREATION_FAILED, layout_res);
+        } else {
+            pipeline_layout_fail(state, mapped, layout_res);
+        }
+        return;
+    }
+
+    (*state).pool = created_pool;
+    (*state).layout = created_layout;
+    (*state).alive = true;
+    (*state).destroyed = false;
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+public void function pipeline_layout_init(
+    borrow mut ptr GfxPipelineLayoutState state,
+    borrow mut ptr GfxDeviceState device,
+    uint32 push_constant_size
+) {
+    if (!pipeline_layout_begin(state, device, push_constant_size)) {
+        return;
+    }
+    pipeline_layout_finish(state, device);
+}
+
+public void function pipeline_layout_init_1(
+    borrow mut ptr GfxPipelineLayoutState state,
+    borrow mut ptr GfxDeviceState device,
+    borrow ptr GfxBindGroupLayoutState l0,
+    uint32 push_constant_size
+) {
+    if (!pipeline_layout_begin(state, device, push_constant_size)) {
+        return;
+    }
+    if (pipeline_layout_add_set(state, device, l0) != GFX_ERR_NONE) {
+        return;
+    }
+    pipeline_layout_finish(state, device);
+}
+
+public void function pipeline_layout_init_2(
+    borrow mut ptr GfxPipelineLayoutState state,
+    borrow mut ptr GfxDeviceState device,
+    borrow ptr GfxBindGroupLayoutState l0,
+    borrow ptr GfxBindGroupLayoutState l1,
+    uint32 push_constant_size
+) {
+    if (!pipeline_layout_begin(state, device, push_constant_size)) {
+        return;
+    }
+    if (pipeline_layout_add_set(state, device, l0) != GFX_ERR_NONE) {
+        return;
+    }
+    if (pipeline_layout_add_set(state, device, l1) != GFX_ERR_NONE) {
+        return;
+    }
+    pipeline_layout_finish(state, device);
+}
+
+public void function pipeline_layout_init_3(
+    borrow mut ptr GfxPipelineLayoutState state,
+    borrow mut ptr GfxDeviceState device,
+    borrow ptr GfxBindGroupLayoutState l0,
+    borrow ptr GfxBindGroupLayoutState l1,
+    borrow ptr GfxBindGroupLayoutState l2,
+    uint32 push_constant_size
+) {
+    if (!pipeline_layout_begin(state, device, push_constant_size)) {
+        return;
+    }
+    if (pipeline_layout_add_set(state, device, l0) != GFX_ERR_NONE) {
+        return;
+    }
+    if (pipeline_layout_add_set(state, device, l1) != GFX_ERR_NONE) {
+        return;
+    }
+    if (pipeline_layout_add_set(state, device, l2) != GFX_ERR_NONE) {
+        return;
+    }
+    pipeline_layout_finish(state, device);
+}
+
+public void function pipeline_layout_destroy(borrow mut ptr GfxPipelineLayoutState state) {
+    if ((*state).destroyed) {
+        return;
+    }
+    (*state).destroyed = true;
+    (*state).alive = false;
+    if ((*state).device != nullptr) {
+        if ((*state).layout != nullptr &&
+            (*state).dispatch.pfn_destroy_pipeline_layout != nullptr) {
+            let vk.PFN_vkDestroyPipelineLayout fn_destroy =
+                (*state).dispatch.pfn_destroy_pipeline_layout;
+            fn_destroy((*state).device, (*state).layout, nullptr);
+        }
+        if ((*state).pool != nullptr &&
+            (*state).ext.pfn_destroy_descriptor_pool != nullptr) {
+            let vk_ext.GfxPfnDestroyDescriptorPool fn_destroy_pool =
+                (*state).ext.pfn_destroy_descriptor_pool;
+            fn_destroy_pool((*state).device, (*state).pool, nullptr);
+        }
+    }
+    (*state).layout = nullptr;
+    (*state).pool = nullptr;
+}
+
+public bool function pipeline_layout_is_valid(borrow ptr GfxPipelineLayoutState state) {
+    return (*state).alive && !(*state).destroyed && (*state).layout != nullptr &&
+        (*state).pool != nullptr;
+}
+
+public int32 function pipeline_layout_error_kind(borrow ptr GfxPipelineLayoutState state) {
+    return (*state).error_kind;
+}
+
+public int32 function pipeline_layout_error_code(borrow ptr GfxPipelineLayoutState state) {
+    return (*state).error_code;
+}
+
+public int32 function pipeline_layout_set_count(borrow ptr GfxPipelineLayoutState state) {
+    return (*state).set_count;
+}
+
+public uint32 function pipeline_layout_push_constant_size(
+    borrow ptr GfxPipelineLayoutState state
+) {
+    return (*state).push_constant_size;
+}
+
+// --- Bind groups ---
+
+void function bind_group_reset(borrow mut ptr GfxBindGroupState state) {
+    (*state).device_owner = nullptr;
+    (*state).device = nullptr;
+    (*state).dispatch = empty_device_dispatch();
+    (*state).ext = empty_device_ext();
+    (*state).descriptor_set = nullptr;
+    (*state).descriptor_pool = nullptr;
+    (*state).pipeline_layout = nullptr;
+    (*state).set_index = 0 as uint32;
+    (*state).set_layout = nullptr;
+    (*state).serial = 0 as uint64;
+    (*state).binding_count = 0 as int32;
+    let GfxBindingEntry empty_entry = empty_binding_entry();
+    var int i = 0;
+    while (i < (GFX_MAX_BINDINGS as int)) {
+        (*state).bindings[i] = empty_entry;
+        i = i + 1;
+    }
+    (*state).bound_mask = 0 as uint32;
+    (*state).alive = false;
+    (*state).destroyed = false;
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+int32 function bind_group_fail(
+    borrow mut ptr GfxBindGroupState state,
+    int32 kind,
+    int32 code
+) {
+    (*state).error_kind = kind;
+    (*state).error_code = code;
+    return kind;
+}
+
+public void function bind_group_init_invalid(borrow mut ptr GfxBindGroupState state) {
+    bind_group_reset(state);
+    (*state).destroyed = true;
+    (*state).error_kind = GFX_ERR_INVALID_STATE;
+}
+
+public void function bind_group_init(
+    borrow mut ptr GfxBindGroupState state,
+    borrow mut ptr GfxDeviceState device,
+    borrow ptr GfxPipelineLayoutState layout,
+    uint32 set_index
+) {
+    bind_group_reset(state);
+    if (!device_is_valid(device)) {
+        bind_group_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    if (!pipeline_layout_is_valid(layout)) {
+        bind_group_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    if ((*layout).device != (*device).device) {
+        bind_group_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    if (set_index >= ((*layout).set_count as uint32)) {
+        bind_group_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    if ((*device).ext.pfn_allocate_descriptor_sets == nullptr) {
+        bind_group_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+        return;
+    }
+
+    let int si = set_index as int;
+    let GfxSetLayoutEntry set_entry = (*layout).sets[si];
+    (*state).device_owner = (&*device) as ptr void;
+    (*state).device = (*device).device;
+    (*state).dispatch = (*device).dispatch;
+    (*state).ext = (*device).ext;
+    (*state).descriptor_pool = (*layout).pool;
+    (*state).pipeline_layout = (*layout).layout;
+    (*state).set_index = set_index;
+    (*state).set_layout = set_entry.layout;
+    (*state).serial = set_entry.serial;
+    (*state).binding_count = (*layout).set_binding_counts[si];
+    var int i = 0;
+    while (i < ((*state).binding_count as int)) {
+        let GfxBindingEntry entry =
+            (*layout).bindings[si * (GFX_SET_BINDINGS_STRIDE as int) + i];
+        (*state).bindings[i] = entry;
+        i = i + 1;
+    }
+
+    var ptr vt.VkDescriptorSetLayout layouts =
+        memory.allocate<vt.VkDescriptorSetLayout>(sizeof(vt.VkDescriptorSetLayout));
+    if (layouts == nullptr) {
+        bind_group_fail(state, GFX_ERR_OUT_OF_MEMORY, 0 as int32);
+        return;
+    }
+    layouts[0] = (*state).set_layout;
+    var vt.VkDescriptorSetAllocateInfo alloc_info = vt.VkDescriptorSetAllocateInfo {
+        sType: vt.VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        pNext: nullptr,
+        descriptorPool: (*state).descriptor_pool,
+        descriptorSetCount: 1 as uint32,
+        pSetLayouts: layouts
+    };
+    @Nullable var vt.VkDescriptorSet created_set = nullptr;
+    let vk_ext.GfxPfnAllocateDescriptorSets fn_allocate =
+        (*device).ext.pfn_allocate_descriptor_sets;
+    let int32 res = fn_allocate((*device).device, &alloc_info, &created_set) as int32;
+    memory.deallocate(layouts);
+    if (res != vt.VK_SUCCESS || created_set == nullptr) {
+        let int32 mapped = map_creation_error(res);
+        if (res == vk_ext.GFX_VK_ERROR_OUT_OF_POOL_MEMORY ||
+            mapped == GFX_ERR_UNKNOWN) {
+            bind_group_fail(state, GFX_ERR_OUT_OF_MEMORY, res);
+        } else {
+            bind_group_fail(state, mapped, res);
+        }
+        return;
+    }
+    (*state).descriptor_set = created_set;
+    (*state).bound_mask = 0 as uint32;
+    (*state).alive = true;
+    (*state).destroyed = false;
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+public void function bind_group_destroy(borrow mut ptr GfxBindGroupState state) {
+    if ((*state).destroyed) {
+        return;
+    }
+    (*state).destroyed = true;
+    (*state).alive = false;
+    if ((*state).descriptor_set != nullptr &&
+        (*state).descriptor_pool != nullptr &&
+        (*state).device != nullptr &&
+        (*state).ext.pfn_free_descriptor_sets != nullptr) {
+        var vt.VkDescriptorSet local_set = (*state).descriptor_set;
+        let vk_ext.GfxPfnFreeDescriptorSets fn_free =
+            (*state).ext.pfn_free_descriptor_sets;
+        fn_free((*state).device, (*state).descriptor_pool, 1 as uint32, &local_set);
+    }
+    (*state).descriptor_set = nullptr;
+}
+
+public bool function bind_group_is_valid(borrow ptr GfxBindGroupState state) {
+    return (*state).alive && !(*state).destroyed &&
+        (*state).descriptor_set != nullptr;
+}
+
+public int32 function bind_group_error_kind(borrow ptr GfxBindGroupState state) {
+    return (*state).error_kind;
+}
+
+public int32 function bind_group_error_code(borrow ptr GfxBindGroupState state) {
+    return (*state).error_code;
+}
+
+public uint32 function bind_group_set_index(borrow ptr GfxBindGroupState state) {
+    return (*state).set_index;
+}
+
+public bool function bind_group_is_complete(borrow ptr GfxBindGroupState state) {
+    if (!bind_group_is_valid(state) || (*state).binding_count < (1 as int32)) {
+        return false;
+    }
+    let uint32 full =
+        ((1 as uint32) << ((*state).binding_count as uint32)) - (1 as uint32);
+    return ((*state).bound_mask & full) == full;
+}
+
+int32 function bind_group_find_binding(
+    borrow ptr GfxBindGroupState state,
+    uint32 binding
+) {
+    var int i = 0;
+    while (i < ((*state).binding_count as int)) {
+        if ((*state).bindings[i].binding == binding) {
+            return i as int32;
+        }
+        i = i + 1;
+    }
+    return (0 - 1) as int32;
+}
+
+void function bind_group_mark_bound(borrow mut ptr GfxBindGroupState state, int index) {
+    let uint32 bit = (1 as uint32) << (index as uint32);
+    (*state).bound_mask = (*state).bound_mask | bit;
+}
+
+int32 function bind_group_buffer_kind_for_descriptor(int32 kind) {
+    if (kind == GFX_DESCRIPTOR_KIND_UNIFORM_BUFFER) {
+        return GFX_BUFFER_KIND_UNIFORM;
+    }
+    if (kind == GFX_DESCRIPTOR_KIND_STORAGE_BUFFER) {
+        return GFX_BUFFER_KIND_STORAGE;
+    }
+    return (0 - 1) as int32;
+}
+
+public int32 function bind_group_update_buffer(
+    borrow mut ptr GfxBindGroupState state,
+    uint32 binding,
+    borrow ptr GfxBufferState buffer,
+    uint64 offset,
+    uint64 range
+) {
+    if (!bind_group_is_valid(state)) {
+        return bind_group_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    let int32 index = bind_group_find_binding(state, binding);
+    if (index < (0 as int32)) {
+        return bind_group_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    let int idx = index as int;
+    let GfxBindingEntry entry = (*state).bindings[idx];
+    let int32 expected_buffer_kind = bind_group_buffer_kind_for_descriptor(entry.kind);
+    if (expected_buffer_kind < (0 as int32)) {
+        return bind_group_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if (!buffer_is_valid(buffer)) {
+        return bind_group_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*buffer).device != (*state).device ||
+        (*buffer).kind != expected_buffer_kind) {
+        return bind_group_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    let uint64 size = (*buffer).size;
+    if (offset > size) {
+        return bind_group_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    var uint64 effective_range = range;
+    if (effective_range == (0 as uint64)) {
+        effective_range = size - offset;
+    }
+    if (effective_range > size - offset) {
+        return bind_group_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if ((*state).ext.pfn_update_descriptor_sets == nullptr) {
+        return bind_group_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+    }
+    var vt.VkDescriptorBufferInfo buffer_info = vt.VkDescriptorBufferInfo {
+        buffer: (*buffer).buffer,
+        offset: offset,
+        range: effective_range
+    };
+    var vt.VkWriteDescriptorSet write = vt.VkWriteDescriptorSet {
+        sType: vt.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        pNext: nullptr,
+        dstSet: (*state).descriptor_set,
+        dstBinding: binding,
+        dstArrayElement: 0 as uint32,
+        descriptorCount: 1 as uint32,
+        descriptorType: entry.vk_type,
+        pImageInfo: nullptr,
+        pBufferInfo: &buffer_info,
+        pTexelBufferView: nullptr
+    };
+    let vk_ext.GfxPfnUpdateDescriptorSets fn_update =
+        (*state).ext.pfn_update_descriptor_sets;
+    fn_update((*state).device, 1 as uint32, &write, 0 as uint32, nullptr);
+    bind_group_mark_bound(state, idx);
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+    return GFX_ERR_NONE;
+}
+
+public int32 function bind_group_update_image_sampler(
+    borrow mut ptr GfxBindGroupState state,
+    uint32 binding,
+    borrow ptr GfxImageViewState view,
+    borrow ptr GfxSamplerState sampler
+) {
+    if (!bind_group_is_valid(state)) {
+        return bind_group_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    let int32 index = bind_group_find_binding(state, binding);
+    if (index < (0 as int32)) {
+        return bind_group_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    let int idx = index as int;
+    let GfxBindingEntry entry = (*state).bindings[idx];
+    if (entry.kind != GFX_DESCRIPTOR_KIND_COMBINED_IMAGE_SAMPLER) {
+        return bind_group_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if (!image_view_is_valid(view) || !sampler_is_valid(sampler)) {
+        return bind_group_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*view).device != (*state).device || (*sampler).device != (*state).device) {
+        return bind_group_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if (image_format_is_depth((*view).format)) {
+        return bind_group_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if ((*state).ext.pfn_update_descriptor_sets == nullptr) {
+        return bind_group_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+    }
+    var vt.VkDescriptorImageInfo image_info = vt.VkDescriptorImageInfo {
+        sampler: (*sampler).sampler,
+        imageView: (*view).view,
+        imageLayout: vt.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    };
+    var vt.VkWriteDescriptorSet write = vt.VkWriteDescriptorSet {
+        sType: vt.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        pNext: nullptr,
+        dstSet: (*state).descriptor_set,
+        dstBinding: binding,
+        dstArrayElement: 0 as uint32,
+        descriptorCount: 1 as uint32,
+        descriptorType: entry.vk_type,
+        pImageInfo: &image_info,
+        pBufferInfo: nullptr,
+        pTexelBufferView: nullptr
+    };
+    let vk_ext.GfxPfnUpdateDescriptorSets fn_update =
+        (*state).ext.pfn_update_descriptor_sets;
+    fn_update((*state).device, 1 as uint32, &write, 0 as uint32, nullptr);
+    bind_group_mark_bound(state, idx);
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+    return GFX_ERR_NONE;
+}
+
+public int32 function bind_group_update_image(
+    borrow mut ptr GfxBindGroupState state,
+    uint32 binding,
+    borrow ptr GfxImageViewState view
+) {
+    if (!bind_group_is_valid(state)) {
+        return bind_group_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    let int32 index = bind_group_find_binding(state, binding);
+    if (index < (0 as int32)) {
+        return bind_group_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    let int idx = index as int;
+    let GfxBindingEntry entry = (*state).bindings[idx];
+    if (entry.kind != GFX_DESCRIPTOR_KIND_SAMPLED_IMAGE) {
+        return bind_group_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if (!image_view_is_valid(view)) {
+        return bind_group_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*view).device != (*state).device) {
+        return bind_group_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if (image_format_is_depth((*view).format)) {
+        return bind_group_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if ((*state).ext.pfn_update_descriptor_sets == nullptr) {
+        return bind_group_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+    }
+    var vt.VkDescriptorImageInfo image_info = vt.VkDescriptorImageInfo {
+        sampler: nullptr,
+        imageView: (*view).view,
+        imageLayout: vt.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    };
+    var vt.VkWriteDescriptorSet write = vt.VkWriteDescriptorSet {
+        sType: vt.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        pNext: nullptr,
+        dstSet: (*state).descriptor_set,
+        dstBinding: binding,
+        dstArrayElement: 0 as uint32,
+        descriptorCount: 1 as uint32,
+        descriptorType: entry.vk_type,
+        pImageInfo: &image_info,
+        pBufferInfo: nullptr,
+        pTexelBufferView: nullptr
+    };
+    let vk_ext.GfxPfnUpdateDescriptorSets fn_update =
+        (*state).ext.pfn_update_descriptor_sets;
+    fn_update((*state).device, 1 as uint32, &write, 0 as uint32, nullptr);
+    bind_group_mark_bound(state, idx);
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+    return GFX_ERR_NONE;
+}
+
+public int32 function bind_group_update_sampler(
+    borrow mut ptr GfxBindGroupState state,
+    uint32 binding,
+    borrow ptr GfxSamplerState sampler
+) {
+    if (!bind_group_is_valid(state)) {
+        return bind_group_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    let int32 index = bind_group_find_binding(state, binding);
+    if (index < (0 as int32)) {
+        return bind_group_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    let int idx = index as int;
+    let GfxBindingEntry entry = (*state).bindings[idx];
+    if (entry.kind != GFX_DESCRIPTOR_KIND_SAMPLER) {
+        return bind_group_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if (!sampler_is_valid(sampler)) {
+        return bind_group_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*sampler).device != (*state).device) {
+        return bind_group_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if ((*state).ext.pfn_update_descriptor_sets == nullptr) {
+        return bind_group_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+    }
+    var vt.VkDescriptorImageInfo image_info = vt.VkDescriptorImageInfo {
+        sampler: (*sampler).sampler,
+        imageView: nullptr,
+        imageLayout: vt.VK_IMAGE_LAYOUT_UNDEFINED
+    };
+    var vt.VkWriteDescriptorSet write = vt.VkWriteDescriptorSet {
+        sType: vt.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        pNext: nullptr,
+        dstSet: (*state).descriptor_set,
+        dstBinding: binding,
+        dstArrayElement: 0 as uint32,
+        descriptorCount: 1 as uint32,
+        descriptorType: entry.vk_type,
+        pImageInfo: &image_info,
+        pBufferInfo: nullptr,
+        pTexelBufferView: nullptr
+    };
+    let vk_ext.GfxPfnUpdateDescriptorSets fn_update =
+        (*state).ext.pfn_update_descriptor_sets;
+    fn_update((*state).device, 1 as uint32, &write, 0 as uint32, nullptr);
+    bind_group_mark_bound(state, idx);
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+    return GFX_ERR_NONE;
 }

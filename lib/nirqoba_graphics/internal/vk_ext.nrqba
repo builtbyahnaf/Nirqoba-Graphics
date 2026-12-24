@@ -674,6 +674,48 @@ public type GfxPfnWaitForFences = ptr fn(
 
 public type GfxPfnGetFenceStatus = ptr fn(vt.VkDevice, vt.VkFence) -> int32;
 
+public type GfxPfnCreateDescriptorSetLayout = ptr fn(
+    vt.VkDevice,
+    ptr vt.VkDescriptorSetLayoutCreateInfo,
+    ptr void,
+    ptr vt.VkDescriptorSetLayout
+) -> int32;
+
+public type GfxPfnDestroyDescriptorSetLayout = ptr fn(
+    vt.VkDevice, vt.VkDescriptorSetLayout, ptr void
+) -> void;
+
+public type GfxPfnCreateDescriptorPool = ptr fn(
+    vt.VkDevice,
+    ptr vt.VkDescriptorPoolCreateInfo,
+    ptr void,
+    ptr vt.VkDescriptorPool
+) -> int32;
+
+public type GfxPfnDestroyDescriptorPool = ptr fn(
+    vt.VkDevice, vt.VkDescriptorPool, ptr void
+) -> void;
+
+public type GfxPfnResetDescriptorPool = ptr fn(
+    vt.VkDevice, vt.VkDescriptorPool, uint32
+) -> int32;
+
+public type GfxPfnAllocateDescriptorSets = ptr fn(
+    vt.VkDevice,
+    ptr vt.VkDescriptorSetAllocateInfo,
+    ptr vt.VkDescriptorSet
+) -> int32;
+
+public type GfxPfnFreeDescriptorSets = ptr fn(
+    vt.VkDevice, vt.VkDescriptorPool, uint32, ptr vt.VkDescriptorSet
+) -> int32;
+
+public type GfxPfnUpdateDescriptorSets = ptr fn(
+    vt.VkDevice, uint32, ptr vt.VkWriteDescriptorSet, uint32, ptr void
+) -> void;
+
+public const int32 GFX_VK_ERROR_OUT_OF_POOL_MEMORY = -1000069000;
+
 // Device-level entry points beyond `vulkan.VulkanDevice`, loaded through
 // `vkGetDeviceProcAddr`.
 public class GfxVkDeviceExt {
@@ -708,6 +750,14 @@ public class GfxVkDeviceExt {
     public GfxPfnDestroyFence pfn_destroy_fence;
     public GfxPfnWaitForFences pfn_wait_for_fences;
     public GfxPfnGetFenceStatus pfn_get_fence_status;
+    public GfxPfnCreateDescriptorSetLayout pfn_create_descriptor_set_layout;
+    public GfxPfnDestroyDescriptorSetLayout pfn_destroy_descriptor_set_layout;
+    public GfxPfnCreateDescriptorPool pfn_create_descriptor_pool;
+    public GfxPfnDestroyDescriptorPool pfn_destroy_descriptor_pool;
+    public GfxPfnResetDescriptorPool pfn_reset_descriptor_pool;
+    public GfxPfnAllocateDescriptorSets pfn_allocate_descriptor_sets;
+    public GfxPfnFreeDescriptorSets pfn_free_descriptor_sets;
+    public GfxPfnUpdateDescriptorSets pfn_update_descriptor_sets;
 
     public static function load(vt.VkDevice dev) -> GfxVkDeviceExt {
         return GfxVkDeviceExt {
@@ -775,7 +825,31 @@ public class GfxVkDeviceExt {
             pfn_wait_for_fences:
                 vk.vkGetDeviceProcAddr(dev, "vkWaitForFences") as GfxPfnWaitForFences,
             pfn_get_fence_status:
-                vk.vkGetDeviceProcAddr(dev, "vkGetFenceStatus") as GfxPfnGetFenceStatus
+                vk.vkGetDeviceProcAddr(dev, "vkGetFenceStatus") as GfxPfnGetFenceStatus,
+            pfn_create_descriptor_set_layout:
+                vk.vkGetDeviceProcAddr(dev, "vkCreateDescriptorSetLayout")
+                    as GfxPfnCreateDescriptorSetLayout,
+            pfn_destroy_descriptor_set_layout:
+                vk.vkGetDeviceProcAddr(dev, "vkDestroyDescriptorSetLayout")
+                    as GfxPfnDestroyDescriptorSetLayout,
+            pfn_create_descriptor_pool:
+                vk.vkGetDeviceProcAddr(dev, "vkCreateDescriptorPool")
+                    as GfxPfnCreateDescriptorPool,
+            pfn_destroy_descriptor_pool:
+                vk.vkGetDeviceProcAddr(dev, "vkDestroyDescriptorPool")
+                    as GfxPfnDestroyDescriptorPool,
+            pfn_reset_descriptor_pool:
+                vk.vkGetDeviceProcAddr(dev, "vkResetDescriptorPool")
+                    as GfxPfnResetDescriptorPool,
+            pfn_allocate_descriptor_sets:
+                vk.vkGetDeviceProcAddr(dev, "vkAllocateDescriptorSets")
+                    as GfxPfnAllocateDescriptorSets,
+            pfn_free_descriptor_sets:
+                vk.vkGetDeviceProcAddr(dev, "vkFreeDescriptorSets")
+                    as GfxPfnFreeDescriptorSets,
+            pfn_update_descriptor_sets:
+                vk.vkGetDeviceProcAddr(dev, "vkUpdateDescriptorSets")
+                    as GfxPfnUpdateDescriptorSets
         };
     }
 }

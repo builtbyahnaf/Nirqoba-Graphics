@@ -8,7 +8,26 @@ public type GraphicsError = gfx.GraphicsError;
 public type ErrorKind = gfx.ErrorKind;
 public type Shader = gfx.Shader;
 public type ShaderStage = gfx.ShaderStage;
+public type DescriptorKind = gfx.DescriptorKind;
+public type DescriptorBindingDesc = gfx.DescriptorBindingDesc;
+public type BindGroupLayoutDesc = gfx.BindGroupLayoutDesc;
+public type BindGroupLayout = gfx.BindGroupLayout;
+public type PipelineLayout = gfx.PipelineLayout;
+public type BindGroup = gfx.BindGroup;
 
 public int32 function shader_module_version() {
     return 2 as int32;
+}
+
+public BindGroupLayoutDesc function empty_bind_group_layout_desc() {
+    return gfx.empty_bind_group_layout_desc();
+}
+
+public void function bind_group_layout_add_binding(
+    borrow mut ptr gfx.BindGroupLayoutDesc desc,
+    uint32 binding,
+    gfx.DescriptorKind kind,
+    gfx.ShaderStage stage
+) {
+    gfx.bind_group_layout_add_binding(desc, binding, kind, stage);
 }
