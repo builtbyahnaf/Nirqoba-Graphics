@@ -271,3 +271,406 @@ GraphicsError function invalid_state_error() {
 // lexical nesting matches the required lifetime order. destroy() is idempotent
 // and Drop calls it when a handle is not explicitly destroyed.
 
+public class Instance {
+    private owned ptr internal.GfxInstanceState state;
+
+    public static function create() -> Instance {
+        return Instance.create_with(BackendKind.Auto);
+    }
+
+    public static function create_with(BackendKind backend) -> Instance {
+        var ptr internal.GfxInstanceState state =
+            memory.allocate<internal.GfxInstanceState>(sizeof(internal.GfxInstanceState));
+        if (state != nullptr) {
+            internal.instance_init(state, backend as int32);
+        }
+        return Instance { state: state };
+    }
+
+    public function is_valid() -> bool {
+        return self.state != nullptr && internal.instance_is_valid(&*self.state);
+    }
+
+    public function last_error() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        return error_from_internal(
+            internal.instance_error_kind(&*self.state),
+            internal.instance_error_code(&*self.state)
+        );
+    }
+
+    public function backend_kind() -> BackendKind {
+        if (self.state == nullptr) {
+            return BackendKind.Auto;
+        }
+        let int32 kind = internal.instance_backend_kind(&*self.state);
+        if (kind == internal.GFX_BACKEND_VULKAN) {
+            return BackendKind.Vulkan;
+        }
+        if (kind == internal.GFX_BACKEND_NULL) {
+            return BackendKind.Null;
+        }
+        return BackendKind.Auto;
+    }
+
+    public function adapter_count() -> int32 {
+        if (self.state == nullptr) {
+            return 0 as int32;
+        }
+        return internal.instance_adapter_count(&*self.state);
+    }
+
+    public function adapter_info(int32 index) -> AdapterInfo {
+        if (self.state == nullptr) {
+            return AdapterInfo {
+                name: "" + "",
+                vendor_id: 0 as uint32,
+                device_id: 0 as uint32,
+                device_type: 0 as int32,
+                api_version: 0 as uint32,
+                driver_version: 0 as uint32,
+                memory_heap_count: 0 as uint32,
+                memory_size: 0 as uint64,
+                has_graphics: false,
+                has_compute: false,
+                has_transfer: false
+            };
+        }
+        let internal.GfxAdapterInfoOut out = internal.instance_adapter_info(&*self.state, index);
+        return AdapterInfo {
+            name: out.name,
+            vendor_id: out.vendor_id,
+            device_id: out.device_id,
+            device_type: out.device_type,
+            api_version: out.api_version,
+            driver_version: out.driver_version,
+            memory_heap_count: out.memory_heap_count,
+            memory_size: out.memory_size,
+            has_graphics: out.has_graphics,
+            has_compute: out.has_compute,
+            has_transfer: out.has_transfer
+        };
+    }
+
+    public function request_adapter() -> Adapter {
+        return self.select_adapter((0 - 1) as int32);
+    }
+
+    public function select_adapter(int32 index) -> Adapter {
+        var ptr internal.GfxAdapterState adapter_state =
+            memory.allocate<internal.GfxAdapterState>(sizeof(internal.GfxAdapterState));
+        if (adapter_state != nullptr) {
+            if (self.state != nullptr) {
+                internal.adapter_init(adapter_state, &*self.state, index);
+            } else {
+                internal.adapter_init_invalid(adapter_state);
+            }
+        }
+        return Adapter { state: adapter_state };
+    }
+
+    public function create_surface(ptr void native_handle) -> Surface {
+        var ptr internal.GfxSurfaceState surface_state =
+            memory.allocate<internal.GfxSurfaceState>(sizeof(internal.GfxSurfaceState));
+        if (surface_state != nullptr) {
+            if (self.state != nullptr) {
+                internal.surface_init(surface_state, &*self.state, native_handle);
+            } else {
+                internal.surface_init_invalid(surface_state);
+            }
+        }
+        return Surface { state: surface_state };
+    }
+
+    public function destroy() -> void {
+        if (self.state != nullptr) {
+            internal.instance_destroy(&*self.state);
+        }
+    }
+}
+
+impl Drop for Instance {
+    void function drop() {
+        if (self.state != nullptr) {
+            self.destroy();
+        }
+    }
+}
+
+public class Adapter {
+    private owned ptr internal.GfxAdapterState state;
+
+    public function is_valid() -> bool {
+        return self.state != nullptr && internal.adapter_is_valid(&*self.state);
+    }
+
+    public function last_error() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        return error_from_internal(
+            internal.adapter_error_kind(&*self.state),
+            internal.adapter_error_code(&*self.state)
+        );
+    }
+
+    public function index() -> int32 {
+        if (self.state == nullptr) {
+            return (0 - 1) as int32;
+        }
+        return internal.adapter_index(&*self.state);
+    }
+
+    public function info() -> AdapterInfo {
+        if (self.state == nullptr) {
+            return AdapterInfo {
+                name: "" + "",
+                vendor_id: 0 as uint32,
+                device_id: 0 as uint32,
+                device_type: 0 as int32,
+                api_version: 0 as uint32,
+                driver_version: 0 as uint32,
+                memory_heap_count: 0 as uint32,
+                memory_size: 0 as uint64,
+                has_graphics: false,
+                has_compute: false,
+                has_transfer: false
+            };
+        }
+        let internal.GfxAdapterInfoOut out = internal.adapter_info(&*self.state);
+        return AdapterInfo {
+            name: out.name,
+            vendor_id: out.vendor_id,
+            device_id: out.device_id,
+            device_type: out.device_type,
+            api_version: out.api_version,
+            driver_version: out.driver_version,
+            memory_heap_count: out.memory_heap_count,
+            memory_size: out.memory_size,
+            has_graphics: out.has_graphics,
+            has_compute: out.has_compute,
+            has_transfer: out.has_transfer
+        };
+    }
+
+    public function request_device() -> Device {
+        return self.request_device_with_priority(1.0 as float);
+    }
+
+    public function request_device_with_priority(float priority) -> Device {
+        var ptr internal.GfxDeviceState device_state =
+            memory.allocate<internal.GfxDeviceState>(sizeof(internal.GfxDeviceState));
+        if (device_state != nullptr) {
+            if (self.state != nullptr) {
+                internal.device_init(device_state, &*self.state, priority);
+            } else {
+                internal.device_init_invalid(device_state, priority);
+            }
+        }
+        return Device { state: device_state };
+    }
+
+    public function destroy() -> void {
+        if (self.state != nullptr) {
+            internal.adapter_destroy(&*self.state);
+        }
+    }
+}
+
+impl Drop for Adapter {
+    void function drop() {
+        if (self.state != nullptr) {
+            self.destroy();
+        }
+    }
+}
+
+public class Device {
+    private owned ptr internal.GfxDeviceState state;
+
+    public function is_valid() -> bool {
+        return self.state != nullptr && internal.device_is_valid(&*self.state);
+    }
+
+    public function last_error() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        return error_from_internal(
+            internal.device_error_kind(&*self.state),
+            internal.device_error_code(&*self.state)
+        );
+    }
+
+    public function capabilities() -> DeviceCapabilities {
+        if (self.state == nullptr || !internal.device_is_valid(&*self.state)) {
+            return empty_capabilities();
+        }
+        let internal.GfxDeviceInfoOut out = internal.device_info(&*self.state);
+        return DeviceCapabilities {
+            api_major: out.api_major,
+            api_minor: out.api_minor,
+            max_push_constant_size: out.max_push_constant_size,
+            max_image_dimension_2d: out.max_image_dimension_2d,
+            max_color_attachments: out.max_color_attachments,
+            supports_compute: out.supports_compute,
+            supports_sampled_images: out.supports_sampled_images,
+            supports_depth: out.supports_depth,
+            supports_swapchain: out.supports_swapchain,
+            supports_timeline_semaphores: out.supports_timeline_semaphores
+        };
+    }
+
+    public function info() -> DeviceInfo {
+        var DeviceCapabilities capabilities = self.capabilities();
+        if (self.state == nullptr || !internal.device_is_valid(&*self.state)) {
+            return DeviceInfo {
+                adapter_name: "" + "",
+                vendor_id: 0 as uint32,
+                device_id: 0 as uint32,
+                device_type: 0 as int32,
+                api_major: 0 as int32,
+                api_minor: 0 as int32,
+                driver_version: 0 as uint32,
+                capabilities: capabilities
+            };
+        }
+        let internal.GfxDeviceInfoOut out = internal.device_info(&*self.state);
+        return DeviceInfo {
+            adapter_name: out.adapter_name,
+            vendor_id: out.vendor_id,
+            device_id: out.device_id,
+            device_type: out.device_type,
+            api_major: out.api_major,
+            api_minor: out.api_minor,
+            driver_version: out.driver_version,
+            capabilities: capabilities
+        };
+    }
+
+    public function graphics_queue() -> Queue {
+        return self.create_queue(internal.GFX_QUEUE_GRAPHICS);
+    }
+
+    public function compute_queue() -> Queue {
+        return self.create_queue(internal.GFX_QUEUE_COMPUTE);
+    }
+
+    public function transfer_queue() -> Queue {
+        return self.create_queue(internal.GFX_QUEUE_TRANSFER);
+    }
+
+    function create_queue(int32 kind) -> Queue {
+        var ptr internal.GfxQueueState queue_state =
+            memory.allocate<internal.GfxQueueState>(sizeof(internal.GfxQueueState));
+        if (queue_state != nullptr) {
+            if (self.state != nullptr) {
+                internal.queue_init(queue_state, &*self.state, kind);
+            } else {
+                internal.queue_init_invalid(queue_state, kind);
+            }
+        }
+        return Queue { state: queue_state };
+    }
+
+    public function wait_idle() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        return error_from_internal(
+            internal.device_wait_idle(&*self.state),
+            0 as int32
+        );
+    }
+
+    public function destroy() -> void {
+        if (self.state != nullptr) {
+            internal.device_destroy(&*self.state);
+        }
+    }
+}
+
+impl Drop for Device {
+    void function drop() {
+        if (self.state != nullptr) {
+            self.destroy();
+        }
+    }
+}
+
+public class Queue {
+    private owned ptr internal.GfxQueueState state;
+
+    public function is_valid() -> bool {
+        return self.state != nullptr && internal.queue_is_valid(&*self.state);
+    }
+
+    public function kind() -> QueueKind {
+        if (self.state == nullptr) {
+            return QueueKind.Graphics;
+        }
+        let int32 kind = internal.queue_kind(&*self.state);
+        if (kind == internal.GFX_QUEUE_COMPUTE) {
+            return QueueKind.Compute;
+        }
+        if (kind == internal.GFX_QUEUE_TRANSFER) {
+            return QueueKind.Transfer;
+        }
+        return QueueKind.Graphics;
+    }
+
+    public function family_index() -> int32 {
+        if (self.state == nullptr) {
+            return (0 - 1) as int32;
+        }
+        return internal.queue_family_index(&*self.state);
+    }
+
+    public function destroy() -> void {
+        if (self.state != nullptr) {
+            internal.queue_destroy(&*self.state);
+        }
+    }
+}
+
+impl Drop for Queue {
+    void function drop() {
+        if (self.state != nullptr) {
+            self.destroy();
+        }
+    }
+}
+
+public class Surface {
+    private owned ptr internal.GfxSurfaceState state;
+
+    public function is_valid() -> bool {
+        return self.state != nullptr && internal.surface_is_valid(&*self.state);
+    }
+
+    public function last_error() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        return error_from_internal(
+            internal.surface_error_kind(&*self.state),
+            internal.surface_error_code(&*self.state)
+        );
+    }
+
+    public function destroy() -> void {
+        if (self.state != nullptr) {
+            internal.surface_destroy(&*self.state);
+        }
+    }
+}
+
+impl Drop for Surface {
+    void function drop() {
+        if (self.state != nullptr) {
+            self.destroy();
+        }
+    }
+}
