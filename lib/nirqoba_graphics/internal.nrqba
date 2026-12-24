@@ -6994,6 +6994,346 @@ public bool function pipeline_from_cache(borrow ptr GfxPipelineState state) {
     return (*state).from_cache;
 }
 // ---------------------------------------------------------------------------
+// Render targets
+// ---------------------------------------------------------------------------
+// A render target owns its color image/view, optional depth image/view, and a
+// sampler in one state block so one root-owned allocation carries the whole
+// handle. Render passes write the color and depth attachments; read_color()
+// and read_depth() copy them back and leave the images sample-ready.
+public struct GfxRenderTargetState {
+    public ptr void device_owner;
+    public ptr void device;
+    public GfxImageState color_image;
+    public GfxImageViewState color_view;
+    public GfxImageState depth_image;
+    public GfxImageViewState depth_view;
+    public GfxSamplerState sampler;
+    public int32 width;
+    public int32 height;
+    public int32 color_format;
+    public int32 depth_format;
+    public bool has_depth;
+    public bool alive;
+    public bool destroyed;
+    public int32 error_kind;
+    public int32 error_code;
+}
+
+void function render_target_clear_error(borrow mut ptr GfxRenderTargetState state) {
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+int32 function render_target_fail(borrow mut ptr GfxRenderTargetState state, int32 kind, int32 code) {
+    (*state).error_kind = kind;
+    (*state).error_code = code;
+    return kind;
+}
+
+void function render_target_reset_fields(borrow mut ptr GfxRenderTargetState state) {
+    (*state).device_owner = nullptr;
+    (*state).device = nullptr;
+    (*state).width = 0 as int32;
+    (*state).height = 0 as int32;
+    (*state).color_format = GFX_IMAGE_FORMAT_RGBA8_UNORM;
+    (*state).depth_format = GFX_IMAGE_FORMAT_DEPTH32_FLOAT;
+    (*state).has_depth = false;
+    (*state).alive = false;
+    (*state).destroyed = false;
+    render_target_clear_error(state);
+    // Mark the embedded sub-states destroyed until an initializer takes
+    // ownership of its native object, so teardown after a failed create is a
+    // no-op.
+    (*state).color_image.device_owner = nullptr;
+    (*state).color_image.image = nullptr;
+    (*state).color_image.alive = false;
+    (*state).color_image.destroyed = true;
+    (*state).color_view.device_owner = nullptr;
+    (*state).color_view.image_owner = nullptr;
+    (*state).color_view.view = nullptr;
+    (*state).color_view.alive = false;
+    (*state).color_view.destroyed = true;
+    (*state).depth_image.device_owner = nullptr;
+    (*state).depth_image.image = nullptr;
+    (*state).depth_image.alive = false;
+    (*state).depth_image.destroyed = true;
+    (*state).depth_view.device_owner = nullptr;
+    (*state).depth_view.image_owner = nullptr;
+    (*state).depth_view.view = nullptr;
+    (*state).depth_view.alive = false;
+    (*state).depth_view.destroyed = true;
+    (*state).sampler.device_owner = nullptr;
+    (*state).sampler.sampler = nullptr;
+    (*state).sampler.alive = false;
+    (*state).sampler.destroyed = true;
+}
+
+// Releases whichever embedded objects were created. Each destroy call is a
+// no-op for a sub-state that was never initialized, so this is safe to run
+// after any partial creation failure.
+void function render_target_release_objects(borrow mut ptr GfxRenderTargetState state) {
+    var ptr GfxImageViewState color_view = &(*state).color_view;
+    var ptr GfxImageViewState depth_view = &(*state).depth_view;
+    var ptr GfxSamplerState samp = &(*state).sampler;
+    var ptr GfxImageState depth_img = &(*state).depth_image;
+    var ptr GfxImageState color_img = &(*state).color_image;
+    image_view_destroy(color_view);
+    image_view_destroy(depth_view);
+    sampler_destroy(samp);
+    image_destroy(depth_img);
+    image_destroy(color_img);
+}
+
+void function render_target_rollback(
+    borrow mut ptr GfxRenderTargetState state,
+    int32 kind,
+    int32 code
+) {
+    render_target_release_objects(state);
+    (*state).alive = false;
+    (*state).destroyed = true;
+    (*state).error_kind = kind;
+    (*state).error_code = code;
+}
+
+public void function render_target_init_invalid(borrow mut ptr GfxRenderTargetState state) {
+    render_target_reset_fields(state);
+    (*state).destroyed = true;
+    (*state).error_kind = GFX_ERR_INVALID_STATE;
+}
+
+public void function render_target_init(
+    borrow mut ptr GfxRenderTargetState state,
+    borrow mut ptr GfxDeviceState device,
+    int32 width,
+    int32 height,
+    int32 color_format,
+    bool has_depth,
+    int32 depth_format,
+    int32 min_filter,
+    int32 mag_filter,
+    int32 address_u,
+    int32 address_v,
+    int32 address_w,
+    bool anisotropy_enable,
+    float max_anisotropy
+) {
+    var ptr GfxImageState color_img = &(*state).color_image;
+    var ptr GfxImageViewState color_view = &(*state).color_view;
+    var ptr GfxImageState depth_img = &(*state).depth_image;
+    var ptr GfxImageViewState depth_view = &(*state).depth_view;
+    var ptr GfxSamplerState samp = &(*state).sampler;
+    render_target_reset_fields(state);
+    if (!device_is_valid(device)) {
+        render_target_rollback(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    if (width <= (0 as int32) || height <= (0 as int32)) {
+        render_target_rollback(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    if (image_format_vk(color_format) < (0 as int32) ||
+        image_format_is_depth(color_format)) {
+        render_target_rollback(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    if (depth_format != GFX_IMAGE_FORMAT_DEPTH32_FLOAT) {
+        render_target_rollback(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    image_init(color_img, device, width, height, 1 as int32, color_format);
+    if (!image_is_valid(color_img)) {
+        render_target_rollback(
+            state, image_error_kind(color_img), image_error_code(color_img)
+        );
+        return;
+    }
+    image_view_init_from_image(color_view, color_img);
+    if (!image_view_is_valid(color_view)) {
+        render_target_rollback(
+            state,
+            image_view_error_kind(color_view),
+            image_view_error_code(color_view)
+        );
+        return;
+    }
+    sampler_init(
+        samp,
+        device,
+        min_filter,
+        mag_filter,
+        address_u,
+        address_v,
+        address_w,
+        anisotropy_enable,
+        max_anisotropy
+    );
+    if (!sampler_is_valid(samp)) {
+        render_target_rollback(
+            state, sampler_error_kind(samp), sampler_error_code(samp)
+        );
+        return;
+    }
+    if (has_depth) {
+        image_init(depth_img, device, width, height, 1 as int32, depth_format);
+        if (!image_is_valid(depth_img)) {
+            render_target_rollback(
+                state, image_error_kind(depth_img), image_error_code(depth_img)
+            );
+            return;
+        }
+        image_view_init_from_image(depth_view, depth_img);
+        if (!image_view_is_valid(depth_view)) {
+            render_target_rollback(
+                state,
+                image_view_error_kind(depth_view),
+                image_view_error_code(depth_view)
+            );
+            return;
+        }
+    }
+    (*state).device_owner = (&*device) as ptr void;
+    (*state).device = (*device).device;
+    (*state).width = width;
+    (*state).height = height;
+    (*state).color_format = color_format;
+    (*state).depth_format = depth_format;
+    (*state).has_depth = has_depth;
+    (*state).alive = true;
+}
+
+public void function render_target_destroy(borrow mut ptr GfxRenderTargetState state) {
+    if ((*state).destroyed) {
+        return;
+    }
+    render_target_release_objects(state);
+    (*state).alive = false;
+    (*state).destroyed = true;
+    render_target_clear_error(state);
+}
+
+public bool function render_target_is_valid(borrow ptr GfxRenderTargetState state) {
+    var ptr GfxImageState color_img = &(*state).color_image;
+    var ptr GfxImageViewState color_view = &(*state).color_view;
+    var ptr GfxSamplerState samp = &(*state).sampler;
+    if (!(*state).alive || (*state).destroyed ||
+        !image_is_valid(color_img) || !image_view_is_valid(color_view) ||
+        !sampler_is_valid(samp)) {
+        return false;
+    }
+    if ((*state).has_depth) {
+        var ptr GfxImageState depth_img = &(*state).depth_image;
+        var ptr GfxImageViewState depth_view = &(*state).depth_view;
+        if (!image_is_valid(depth_img) || !image_view_is_valid(depth_view)) {
+            return false;
+        }
+    }
+    return handle_device_live((*state).device_owner, (*state).device);
+}
+
+public int32 function render_target_error_kind(borrow ptr GfxRenderTargetState state) {
+    return (*state).error_kind;
+}
+
+public int32 function render_target_error_code(borrow ptr GfxRenderTargetState state) {
+    return (*state).error_code;
+}
+
+public int32 function render_target_width(borrow ptr GfxRenderTargetState state) {
+    return (*state).width;
+}
+
+public int32 function render_target_height(borrow ptr GfxRenderTargetState state) {
+    return (*state).height;
+}
+
+public int32 function render_target_color_format(borrow ptr GfxRenderTargetState state) {
+    return (*state).color_format;
+}
+
+public int32 function render_target_depth_format(borrow ptr GfxRenderTargetState state) {
+    return (*state).depth_format;
+}
+
+public bool function render_target_has_depth(borrow ptr GfxRenderTargetState state) {
+    return (*state).has_depth;
+}
+
+public int32 function render_target_upload_color(
+    borrow mut ptr GfxRenderTargetState state,
+    borrow ptr uint8 pixels,
+    uint64 byte_count
+) {
+    var ptr GfxImageState color_img = &(*state).color_image;
+    if (!render_target_is_valid(state)) {
+        return render_target_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    let int32 kind = image_upload(color_img, pixels, byte_count);
+    if (kind != GFX_ERR_NONE) {
+        return render_target_fail(state, kind, image_error_code(color_img));
+    }
+    render_target_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+public int32 function render_target_read_color(
+    borrow mut ptr GfxRenderTargetState state,
+    borrow mut ptr uint8 out_data,
+    uint64 byte_count
+) {
+    var ptr GfxImageState color_img = &(*state).color_image;
+    if (!render_target_is_valid(state)) {
+        return render_target_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    let int32 kind = image_readback(color_img, out_data, byte_count);
+    if (kind != GFX_ERR_NONE) {
+        return render_target_fail(state, kind, image_error_code(color_img));
+    }
+    render_target_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+public int32 function render_target_read_depth(
+    borrow mut ptr GfxRenderTargetState state,
+    borrow mut ptr uint8 out_data,
+    uint64 byte_count
+) {
+    if (!render_target_is_valid(state)) {
+        return render_target_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if (!(*state).has_depth) {
+        return render_target_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    var ptr GfxImageState depth_img = &(*state).depth_image;
+    let int32 kind = image_readback(depth_img, out_data, byte_count);
+    if (kind != GFX_ERR_NONE) {
+        return render_target_fail(state, kind, image_error_code(depth_img));
+    }
+    render_target_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+public int32 function render_target_bind_color_texture(
+    borrow mut ptr GfxRenderTargetState state,
+    borrow mut ptr GfxBindGroupState group,
+    uint32 binding
+) {
+    var ptr GfxImageViewState color_view = &(*state).color_view;
+    var ptr GfxSamplerState samp = &(*state).sampler;
+    if (!render_target_is_valid(state) || !bind_group_is_valid(group)) {
+        return render_target_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    let int32 kind = bind_group_update_image_sampler(
+        group, binding, color_view, samp
+    );
+    if (kind != GFX_ERR_NONE) {
+        return render_target_fail(state, kind, bind_group_error_code(group));
+    }
+    render_target_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+// ---------------------------------------------------------------------------
 // Command encoders and draw commands
 // ---------------------------------------------------------------------------
 
@@ -7788,6 +8128,43 @@ public void function command_encoder_begin_render_pass_with_depth(
         depth.present = true;
     }
     encoder_begin_pass(state, color_view, depth, desc, true);
+}
+
+// Begins a pass that renders into a RenderTarget's embedded color attachment
+// and, when the target has one, its embedded depth attachment. The render pass
+// description's use_depth flag must match the target's has_depth flag;
+// encoder_begin_pass reports the mismatch as an invalid argument.
+public void function command_encoder_begin_render_target_pass(
+    borrow mut ptr GfxCommandEncoderState state,
+    borrow mut ptr GfxRenderTargetState target,
+    borrow ptr GfxRenderPassIn desc
+) {
+    let int32 rec_err = command_encoder_check_recording(state);
+    if (rec_err != GFX_ERR_NONE) {
+        return;
+    }
+    if ((*state).in_render_pass) {
+        command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    if (!render_target_is_valid(target)) {
+        command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    let bool with_depth = (*target).has_depth;
+    var ptr GfxImageViewState color_view = &(*target).color_view;
+    var GfxEncoderDepthInput depth = GfxEncoderDepthInput {
+        native_view: nullptr,
+        owner: nullptr,
+        present: false
+    };
+    if (with_depth) {
+        var ptr GfxImageViewState depth_view = &(*target).depth_view;
+        depth.native_view = (*depth_view).view;
+        depth.owner = (*depth_view).image_owner;
+        depth.present = true;
+    }
+    encoder_begin_pass(state, color_view, depth, desc, with_depth);
 }
 
 public int32 function command_encoder_end_render_pass(

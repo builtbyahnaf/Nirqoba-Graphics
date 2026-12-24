@@ -1,0 +1,774 @@
+import nirqoba_graphics as gfx;
+
+// Reusable render targets on real hardware: creation with and without depth,
+// descriptor validation and rollback, clear and depth readback, depth-tested
+// draws, sampling a completed target into another target, and teardown.
+
+bool function pixel_is(
+    borrow ptr uint8 data,
+    int index,
+    uint8 r,
+    uint8 g,
+    uint8 b,
+    uint8 a
+) {
+    let int o = index * 4;
+    if (data[o] != r) { return false; }
+    if (data[o + 1] != g) { return false; }
+    if (data[o + 2] != b) { return false; }
+    if (data[o + 3] != a) { return false; }
+    return true;
+}
+
+bool function all_pixels_are(
+    borrow ptr uint8 data,
+    int count,
+    uint8 r,
+    uint8 g,
+    uint8 b,
+    uint8 a
+) {
+    var int i = 0;
+    while (i < count) {
+        if (!pixel_is(data, i, r, g, b, a)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+bool function depth_is(borrow ptr float depths, int index, float expected) {
+    let float diff = depths[index] - expected;
+    let float tolerance = 0.001 as float;
+    if (diff < (0.0 as float)) {
+        if ((0.0 as float) - diff > tolerance) { return false; }
+        return true;
+    }
+    if (diff > tolerance) { return false; }
+    return true;
+}
+
+bool function all_depths_are(
+    borrow ptr float depths,
+    int count,
+    float expected
+) {
+    var int i = 0;
+    while (i < count) {
+        if (!depth_is(depths, i, expected)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+bool function same_live(gfx.ResourceStats a, gfx.ResourceStats b) {
+    return a.live_buffers == b.live_buffers &&
+        a.live_images == b.live_images &&
+        a.live_image_views == b.live_image_views &&
+        a.live_samplers == b.live_samplers &&
+        a.allocation_count == b.allocation_count &&
+        a.allocated_bytes == b.allocated_bytes &&
+        a.deferred_bytes == b.deferred_bytes;
+}
+
+bool function failed_with(gfx.GraphicsError error, gfx.ErrorKind kind) {
+    return gfx.graphics_failed(error) && error.kind == kind;
+}
+
+int function check(bool condition, int failures) {
+    print(condition);
+    if (!condition) { return failures + 1; }
+    return failures;
+}
+
+int function main() {
+    var int failures = 0;
+
+    var gfx.Instance instance = gfx.Instance.create();
+    var gfx.Adapter adapter = instance.request_adapter();
+    var gfx.Device device = adapter.request_device();
+    if (!device.is_valid()) {
+        print("device-invalid");
+        return 1;
+    }
+
+    let float f_zero = 0.0 as float;
+    let float f_one = 1.0 as float;
+    let float f_c20 = 0.2 as float;
+    let float f_c40 = 0.4 as float;
+    let float f_c60 = 0.6 as float;
+    let float f_c80 = 0.8 as float;
+    let float f_c10 = 0.1 as float;
+    let float f_c30 = 0.3 as float;
+    let float f_depth_clear = 0.75 as float;
+    let uint8 px_r = 51 as uint8;
+    let uint8 px_g = 102 as uint8;
+    let uint8 px_b = 153 as uint8;
+    let uint8 px_a = 204 as uint8;
+    let uint8 red_r = 255 as uint8;
+    let uint8 zero_u8 = 0 as uint8;
+    let uint8 full_a = 255 as uint8;
+    let int pixel_count = 64;
+
+    let gfx.ResourceStats base = device.resource_stats();
+    failures = check(base.live_images == (0 as int64), failures);
+    failures = check(base.live_image_views == (0 as int64), failures);
+    failures = check(base.live_samplers == (0 as int64), failures);
+
+    // Description defaults and helper constructors.
+    let gfx.RenderTargetDesc defaults = gfx.default_render_target_desc();
+    failures = check(defaults.width == (0 as int32), failures);
+    failures = check(defaults.height == (0 as int32), failures);
+    failures = check(defaults.color_format == gfx.ImageFormat.Rgba8Unorm, failures);
+    failures = check(defaults.has_depth, failures);
+    failures = check(defaults.depth_format == gfx.ImageFormat.Depth32Float, failures);
+
+    let gfx.RenderTargetDesc with_depth_desc = gfx.render_target_desc(
+        8 as int32, 8 as int32, gfx.ImageFormat.Rgba8Unorm, true
+    );
+    failures = check(with_depth_desc.width == (8 as int32), failures);
+    failures = check(with_depth_desc.height == (8 as int32), failures);
+    failures = check(with_depth_desc.has_depth, failures);
+    failures = check(
+        with_depth_desc.depth_format == gfx.ImageFormat.Depth32Float, failures
+    );
+    let gfx.RenderTargetDesc without_depth_desc = gfx.render_target_desc(
+        8 as int32, 8 as int32, gfx.ImageFormat.Rgba8Unorm, false
+    );
+    failures = check(!without_depth_desc.has_depth, failures);
+
+    // Default description has no extent and is rejected.
+    {
+        var gfx.RenderTarget zero_target = device.create_render_target(defaults);
+        failures = check(!zero_target.is_valid(), failures);
+        failures = check(
+            failed_with(zero_target.last_error(), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+        zero_target.destroy();
+        failures = check(same_live(base, device.resource_stats()), failures);
+    }
+
+    // A target with depth owns two images, two views, and one sampler.
+    var gfx.RenderTarget target_a = device.create_render_target(with_depth_desc);
+    failures = check(target_a.is_valid(), failures);
+    failures = check(target_a.width() == (8 as int32), failures);
+    failures = check(target_a.height() == (8 as int32), failures);
+    failures = check(target_a.color_format() == gfx.ImageFormat.Rgba8Unorm, failures);
+    failures = check(target_a.has_depth(), failures);
+    failures = check(
+        target_a.depth_format() == gfx.ImageFormat.Depth32Float, failures
+    );
+    failures = check(target_a.last_error().kind == gfx.ErrorKind.None, failures);
+    let gfx.ResourceStats stats_a = device.resource_stats();
+    failures = check(
+        stats_a.live_images == base.live_images + (2 as int64), failures
+    );
+    failures = check(
+        stats_a.live_image_views == base.live_image_views + (2 as int64), failures
+    );
+    failures = check(
+        stats_a.live_samplers == base.live_samplers + (1 as int64), failures
+    );
+    failures = check(
+        stats_a.allocation_count == base.allocation_count + (2 as int64), failures
+    );
+    failures = check(stats_a.allocated_bytes > base.allocated_bytes, failures);
+
+    // A color-only target with nearest, clamped sampling for exact lookups.
+    let gfx.SamplerDesc nearest_sampler = gfx.sampler_desc(
+        gfx.Filter.Nearest, gfx.Filter.Nearest,
+        gfx.AddressMode.ClampToEdge, gfx.AddressMode.ClampToEdge,
+        gfx.AddressMode.ClampToEdge,
+        false, f_one
+    );
+    var gfx.RenderTarget target_b = device.create_render_target_with_sampler(
+        without_depth_desc, nearest_sampler
+    );
+    failures = check(target_b.is_valid(), failures);
+    failures = check(!target_b.has_depth(), failures);
+    failures = check(
+        target_b.depth_format() == gfx.ImageFormat.Depth32Float, failures
+    );
+    let gfx.ResourceStats stats_b = device.resource_stats();
+    failures = check(
+        stats_b.live_images == stats_a.live_images + (1 as int64), failures
+    );
+    failures = check(
+        stats_b.live_image_views == stats_a.live_image_views + (1 as int64), failures
+    );
+    failures = check(
+        stats_b.live_samplers == stats_a.live_samplers + (1 as int64), failures
+    );
+    failures = check(
+        stats_b.allocation_count == stats_a.allocation_count + (1 as int64),
+        failures
+    );
+
+    // Reading depth from a color-only target is rejected; a later successful
+    // operation clears the stored error.
+    var ptr uint8 depth_raw = memory.allocate<uint8>(256);
+    var ptr float depth_floats = depth_raw as ptr float;
+    failures = check(
+        failed_with(
+            target_b.read_depth(depth_raw, 256 as uint64),
+            gfx.ErrorKind.InvalidState
+        ),
+        failures
+    );
+    failures = check(
+        target_b.last_error().kind == gfx.ErrorKind.InvalidState, failures
+    );
+
+    // Invalid descriptions fail without leaving any allocation behind, even
+    // before destroy() is called.
+    {
+        let gfx.ResourceStats before = device.resource_stats();
+        var gfx.RenderTarget bad = device.create_render_target(
+            gfx.render_target_desc(0 as int32, 8 as int32, gfx.ImageFormat.Rgba8Unorm, true)
+        );
+        failures = check(!bad.is_valid(), failures);
+        failures = check(
+            failed_with(bad.last_error(), gfx.ErrorKind.InvalidArgument), failures
+        );
+        failures = check(same_live(before, device.resource_stats()), failures);
+        bad.destroy();
+        bad.destroy();
+        failures = check(same_live(before, device.resource_stats()), failures);
+    }
+    {
+        let gfx.ResourceStats before = device.resource_stats();
+        var gfx.RenderTarget bad = device.create_render_target(
+            gfx.render_target_desc((0 - 1) as int32, 8 as int32, gfx.ImageFormat.Rgba8Unorm, false)
+        );
+        failures = check(!bad.is_valid(), failures);
+        failures = check(
+            failed_with(bad.last_error(), gfx.ErrorKind.InvalidArgument), failures
+        );
+        failures = check(same_live(before, device.resource_stats()), failures);
+        bad.destroy();
+    }
+    {
+        let gfx.ResourceStats before = device.resource_stats();
+        var gfx.RenderTarget bad = device.create_render_target(
+            gfx.render_target_desc(8 as int32, 0 as int32, gfx.ImageFormat.Rgba8Unorm, false)
+        );
+        failures = check(!bad.is_valid(), failures);
+        failures = check(
+            failed_with(bad.last_error(), gfx.ErrorKind.InvalidArgument), failures
+        );
+        failures = check(same_live(before, device.resource_stats()), failures);
+        bad.destroy();
+    }
+    {
+        let gfx.ResourceStats before = device.resource_stats();
+        var gfx.RenderTarget bad = device.create_render_target(
+            gfx.render_target_desc(8 as int32, 8 as int32, gfx.ImageFormat.Depth32Float, false)
+        );
+        failures = check(!bad.is_valid(), failures);
+        failures = check(
+            failed_with(bad.last_error(), gfx.ErrorKind.InvalidArgument), failures
+        );
+        failures = check(same_live(before, device.resource_stats()), failures);
+        bad.destroy();
+    }
+    {
+        let gfx.ResourceStats before = device.resource_stats();
+        var gfx.RenderTargetDesc bad_desc = gfx.render_target_desc(
+            8 as int32, 8 as int32, gfx.ImageFormat.Rgba8Unorm, true
+        );
+        bad_desc.depth_format = gfx.ImageFormat.Rgba8Unorm;
+        var gfx.RenderTarget bad = device.create_render_target(bad_desc);
+        failures = check(!bad.is_valid(), failures);
+        failures = check(
+            failed_with(bad.last_error(), gfx.ErrorKind.InvalidArgument), failures
+        );
+        failures = check(same_live(before, device.resource_stats()), failures);
+        bad.destroy();
+    }
+    {
+        let gfx.ResourceStats before = device.resource_stats();
+        var gfx.RenderTargetDesc bad_desc = gfx.render_target_desc(
+            8 as int32, 8 as int32, gfx.ImageFormat.Rgba8Unorm, false
+        );
+        bad_desc.color_format = 42 as gfx.ImageFormat;
+        var gfx.RenderTarget bad = device.create_render_target(bad_desc);
+        failures = check(!bad.is_valid(), failures);
+        failures = check(
+            failed_with(bad.last_error(), gfx.ErrorKind.InvalidArgument), failures
+        );
+        failures = check(same_live(before, device.resource_stats()), failures);
+        bad.destroy();
+    }
+    {
+        let gfx.ResourceStats before = device.resource_stats();
+        let int32 too_wide = device.capabilities().max_image_dimension_2d +
+            (1 as int32);
+        var gfx.RenderTarget bad = device.create_render_target(
+            gfx.render_target_desc(too_wide, 8 as int32, gfx.ImageFormat.Rgba8Unorm, true)
+        );
+        failures = check(!bad.is_valid(), failures);
+        failures = check(
+            failed_with(bad.last_error(), gfx.ErrorKind.Unsupported), failures
+        );
+        failures = check(same_live(before, device.resource_stats()), failures);
+        bad.destroy();
+    }
+    {
+        // The sampler is created after the color image and view; an
+        // unsupported anisotropy request rolls those partial objects back.
+        let gfx.ResourceStats before = device.resource_stats();
+        let gfx.SamplerDesc aniso = gfx.sampler_desc(
+            gfx.Filter.Linear, gfx.Filter.Linear,
+            gfx.AddressMode.Repeat, gfx.AddressMode.Repeat,
+            gfx.AddressMode.Repeat,
+            true, 4.0 as float
+        );
+        var gfx.RenderTarget bad = device.create_render_target_with_sampler(
+            with_depth_desc, aniso
+        );
+        failures = check(!bad.is_valid(), failures);
+        failures = check(
+            failed_with(bad.last_error(), gfx.ErrorKind.Unsupported), failures
+        );
+        // The color attachment was really allocated before the sampler was
+        // rejected, so rollback releases every live handle and byte
+        // immediately while the cumulative counters record that allocation.
+        let gfx.ResourceStats after_aniso = device.resource_stats();
+        failures = check(after_aniso.live_images == before.live_images, failures);
+        failures = check(
+            after_aniso.live_image_views == before.live_image_views, failures
+        );
+        failures = check(
+            after_aniso.live_samplers == before.live_samplers, failures
+        );
+        failures = check(
+            after_aniso.allocated_bytes == before.allocated_bytes, failures
+        );
+        failures = check(after_aniso.deferred_bytes == (0 as uint64), failures);
+        failures = check(
+            after_aniso.allocation_count == before.allocation_count + (1 as int64),
+            failures
+        );
+        failures = check(
+            after_aniso.total_allocated_bytes > before.total_allocated_bytes,
+            failures
+        );
+        // Rollback already marked the handle torn down, so destroy() is a
+        // no-op and leaves the accounting untouched.
+        bad.destroy();
+        let gfx.ResourceStats after_aniso_destroy = device.resource_stats();
+        failures = check(
+            after_aniso_destroy.live_images == before.live_images, failures
+        );
+        failures = check(
+            after_aniso_destroy.live_image_views == before.live_image_views,
+            failures
+        );
+        failures = check(
+            after_aniso_destroy.live_samplers == before.live_samplers, failures
+        );
+        failures = check(
+            after_aniso_destroy.allocated_bytes == before.allocated_bytes,
+            failures
+        );
+        failures = check(
+            after_aniso_destroy.allocation_count ==
+                before.allocation_count + (1 as int64),
+            failures
+        );
+    }
+
+    // Pipelines: full-screen solid color, the same with depth test/write, and
+    // full-screen textured sampling.
+    var gfx.Shader vs_full = device.create_shader("tests/shaders/fullscreen.vert.spv");
+    var gfx.Shader vs_uv = device.create_shader("tests/shaders/fullscreen_uv.vert.spv");
+    var gfx.Shader fs_solid = device.create_shader("tests/shaders/solid.frag.spv");
+    var gfx.Shader fs_texture = device.create_shader("tests/shaders/texture.frag.spv");
+    failures = check(
+        vs_full.is_valid() && vs_uv.is_valid() &&
+        fs_solid.is_valid() && fs_texture.is_valid(),
+        failures
+    );
+
+    var gfx.PipelineLayout empty_layout = device.create_pipeline_layout(0 as uint32);
+    var gfx.Pipeline p_solid = device.create_graphics_pipeline(
+        &empty_layout, &vs_full, &fs_solid, gfx.default_pipeline_desc()
+    );
+    var gfx.PipelineDesc depth_pipe_desc = gfx.default_pipeline_desc();
+    depth_pipe_desc.depth_test = true;
+    depth_pipe_desc.depth_write = true;
+    var gfx.Pipeline p_depth = device.create_graphics_pipeline(
+        &empty_layout, &vs_full, &fs_solid, depth_pipe_desc
+    );
+    var gfx.BindGroupLayoutDesc tbgl_desc = gfx.empty_bind_group_layout_desc();
+    gfx.bind_group_layout_add_binding(
+        &tbgl_desc, 0 as uint32, gfx.DescriptorKind.CombinedImageSampler,
+        gfx.ShaderStage.Fragment
+    );
+    var gfx.BindGroupLayout bgl_tex = device.create_bind_group_layout(tbgl_desc);
+    var gfx.PipelineLayout pl_tex = device.create_pipeline_layout_1(
+        &bgl_tex, 0 as uint32
+    );
+    var gfx.Pipeline p_tex = device.create_graphics_pipeline(
+        &pl_tex, &vs_uv, &fs_texture, gfx.default_pipeline_desc()
+    );
+    failures = check(empty_layout.is_valid() && p_solid.is_valid(), failures);
+    failures = check(p_depth.is_valid(), failures);
+    failures = check(
+        bgl_tex.is_valid() && pl_tex.is_valid() && p_tex.is_valid(), failures
+    );
+
+    var gfx.RenderPassDesc rp_depth = gfx.default_render_pass_desc();
+    rp_depth.clear_r = f_c20;
+    rp_depth.clear_g = f_c40;
+    rp_depth.clear_b = f_c60;
+    rp_depth.clear_a = f_c80;
+    rp_depth.clear_depth_value = f_depth_clear;
+
+    // Mismatched use_depth descriptions are rejected without starting a pass
+    // or poisoning the encoder, and the next valid begin clears the error.
+    {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        failures = check(enc.is_valid(), failures);
+        var gfx.RenderPassDesc rp_mismatch = gfx.default_render_pass_desc();
+        rp_mismatch.use_depth = false;
+        failures = check(
+            failed_with(
+                enc.begin_render_target_pass(&target_a, rp_mismatch),
+                gfx.ErrorKind.InvalidArgument
+            ),
+            failures
+        );
+        failures = check(
+            enc.last_error().kind == gfx.ErrorKind.InvalidArgument, failures
+        );
+        let gfx.RenderPassDesc rp_b_clear = default_color_only_pass();
+        failures = check(
+            failed_with(
+                enc.begin_render_target_pass(&target_b, rp_depth),
+                gfx.ErrorKind.InvalidArgument
+            ),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(enc.begin_render_target_pass(&target_a, rp_depth)),
+            failures
+        );
+        failures = check(enc.last_error().kind == gfx.ErrorKind.None, failures);
+        // Nested target passes are rejected while the first pass is open.
+        failures = check(
+            failed_with(
+                enc.begin_render_target_pass(&target_b, rp_b_clear),
+                gfx.ErrorKind.InvalidState
+            ),
+            failures
+        );
+        failures = check(!gfx.graphics_failed(enc.end_render_pass()), failures);
+        failures = check(!gfx.graphics_failed(enc.end()), failures);
+        failures = check(!gfx.graphics_failed(enc.submit_and_wait()), failures);
+        enc.destroy();
+    }
+
+    // Clear-only pass: color and depth hold the requested clear values.
+    var ptr uint8 dst_color = memory.allocate<uint8>(256);
+    var ptr uint8 dst_other = memory.allocate<uint8>(256);
+    failures = check(
+        !gfx.graphics_failed(target_a.read_color(dst_color, 256 as uint64)),
+        failures
+    );
+    failures = check(
+        all_pixels_are(dst_color, pixel_count, px_r, px_g, px_b, px_a), failures
+    );
+    failures = check(
+        !gfx.graphics_failed(target_a.read_depth(depth_raw, 256 as uint64)),
+        failures
+    );
+    failures = check(
+        all_depths_are(depth_floats, pixel_count, f_depth_clear), failures
+    );
+    failures = check(target_a.last_error().kind == gfx.ErrorKind.None, failures);
+
+    // Byte counts must match the attachment size; a later success clears the
+    // stored error.
+    failures = check(
+        failed_with(
+            target_a.read_color(dst_color, 63 as uint64),
+            gfx.ErrorKind.InvalidArgument
+        ),
+        failures
+    );
+    failures = check(
+        target_a.last_error().kind == gfx.ErrorKind.InvalidArgument, failures
+    );
+    failures = check(
+        !gfx.graphics_failed(target_a.read_color(dst_color, 256 as uint64)),
+        failures
+    );
+    failures = check(target_a.last_error().kind == gfx.ErrorKind.None, failures);
+    failures = check(
+        failed_with(
+            target_a.read_depth(depth_raw, 255 as uint64),
+            gfx.ErrorKind.InvalidArgument
+        ),
+        failures
+    );
+    failures = check(
+        !gfx.graphics_failed(target_a.read_depth(depth_raw, 256 as uint64)),
+        failures
+    );
+
+    // A depth-tested full-screen draw writes depth 0.0 over the 0.75 clear and
+    // outputs the solid red fragment color.
+    {
+        var gfx.RenderPassDesc rp_depth_c = gfx.default_render_pass_desc();
+        rp_depth_c.clear_r = f_c10;
+        rp_depth_c.clear_g = f_c20;
+        rp_depth_c.clear_b = f_c30;
+        rp_depth_c.clear_a = f_one;
+        rp_depth_c.clear_depth_value = f_depth_clear;
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        failures = check(
+            !gfx.graphics_failed(
+                enc.begin_render_target_pass(&target_a, rp_depth_c)
+            ),
+            failures
+        );
+        failures = check(!gfx.graphics_failed(enc.bind_pipeline(&p_depth)), failures);
+        failures = check(
+            !gfx.graphics_failed(
+                enc.draw(3 as uint32, 1 as uint32, 0 as uint32, 0 as uint32)
+            ),
+            failures
+        );
+        failures = check(!gfx.graphics_failed(enc.end_render_pass()), failures);
+        failures = check(!gfx.graphics_failed(enc.end()), failures);
+        failures = check(!gfx.graphics_failed(enc.submit_and_wait()), failures);
+        enc.destroy();
+    }
+    failures = check(
+        !gfx.graphics_failed(target_a.read_color(dst_color, 256 as uint64)),
+        failures
+    );
+    failures = check(
+        all_pixels_are(dst_color, pixel_count, red_r, zero_u8, zero_u8, full_a),
+        failures
+    );
+    failures = check(
+        !gfx.graphics_failed(target_a.read_depth(depth_raw, 256 as uint64)),
+        failures
+    );
+    failures = check(all_depths_are(depth_floats, pixel_count, f_zero), failures);
+
+    // Restore target_a's known color through a clear-only pass so the sampling
+    // step below reads deterministic texels.
+    {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        failures = check(
+            !gfx.graphics_failed(
+                enc.begin_render_target_pass(&target_a, rp_depth)
+            ),
+            failures
+        );
+        failures = check(!gfx.graphics_failed(enc.end_render_pass()), failures);
+        failures = check(!gfx.graphics_failed(enc.end()), failures);
+        failures = check(!gfx.graphics_failed(enc.submit_and_wait()), failures);
+        enc.destroy();
+    }
+    failures = check(
+        !gfx.graphics_failed(target_a.read_color(dst_color, 256 as uint64)),
+        failures
+    );
+    failures = check(
+        all_pixels_are(dst_color, pixel_count, px_r, px_g, px_b, px_a), failures
+    );
+
+    // Sample target_a's color attachment into the color-only target_b using a
+    // full-screen textured draw. read_color() above left target_a's color in a
+    // shader-readable layout.
+    var gfx.BindGroup group = device.create_bind_group(&pl_tex, 0 as uint32);
+    failures = check(group.is_valid(), failures);
+    failures = check(!group.is_complete(), failures);
+    failures = check(
+        !gfx.graphics_failed(target_a.bind_color_texture(&group, 0 as uint32)),
+        failures
+    );
+    failures = check(group.is_complete(), failures);
+    failures = check(target_a.last_error().kind == gfx.ErrorKind.None, failures);
+    // Binding to a descriptor the layout does not declare is rejected.
+    failures = check(
+        failed_with(
+            target_a.bind_color_texture(&group, 3 as uint32),
+            gfx.ErrorKind.InvalidArgument
+        ),
+        failures
+    );
+    failures = check(
+        target_a.last_error().kind == gfx.ErrorKind.InvalidArgument, failures
+    );
+    failures = check(
+        !gfx.graphics_failed(target_a.bind_color_texture(&group, 0 as uint32)),
+        failures
+    );
+    failures = check(target_a.last_error().kind == gfx.ErrorKind.None, failures);
+
+    {
+        var gfx.RenderPassDesc rp_b = gfx.default_render_pass_desc();
+        rp_b.use_depth = false;
+        rp_b.clear_r = f_zero;
+        rp_b.clear_g = f_zero;
+        rp_b.clear_b = f_zero;
+        rp_b.clear_a = f_one;
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        failures = check(
+            !gfx.graphics_failed(enc.begin_render_target_pass(&target_b, rp_b)),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(enc.bind_group(0 as uint32, &group)), failures
+        );
+        failures = check(!gfx.graphics_failed(enc.bind_pipeline(&p_tex)), failures);
+        failures = check(
+            !gfx.graphics_failed(
+                enc.draw(3 as uint32, 1 as uint32, 0 as uint32, 0 as uint32)
+            ),
+            failures
+        );
+        failures = check(!gfx.graphics_failed(enc.end_render_pass()), failures);
+        failures = check(!gfx.graphics_failed(enc.end()), failures);
+        failures = check(!gfx.graphics_failed(enc.submit_and_wait()), failures);
+        enc.destroy();
+    }
+    failures = check(
+        !gfx.graphics_failed(target_b.read_color(dst_other, 256 as uint64)),
+        failures
+    );
+    failures = check(
+        all_pixels_are(dst_other, pixel_count, px_r, px_g, px_b, px_a), failures
+    );
+    failures = check(target_b.last_error().kind == gfx.ErrorKind.None, failures);
+    failures = check(group.last_error().kind == gfx.ErrorKind.None, failures);
+
+    // A color-only target works without any use_depth mismatch when the
+    // description disables depth.
+    {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        var gfx.RenderPassDesc rp_b = default_color_only_pass();
+        rp_b.clear_r = f_c80;
+        rp_b.clear_g = f_c60;
+        rp_b.clear_b = f_c40;
+        rp_b.clear_a = f_c20;
+        failures = check(
+            !gfx.graphics_failed(enc.begin_render_target_pass(&target_b, rp_b)),
+            failures
+        );
+        failures = check(!gfx.graphics_failed(enc.end_render_pass()), failures);
+        failures = check(!gfx.graphics_failed(enc.end()), failures);
+        failures = check(!gfx.graphics_failed(enc.submit_and_wait()), failures);
+        enc.destroy();
+    }
+    failures = check(
+        !gfx.graphics_failed(target_b.read_color(dst_other, 256 as uint64)),
+        failures
+    );
+    failures = check(
+        all_pixels_are(
+            dst_other, pixel_count, px_a, px_b, px_g, px_r
+        ),
+        failures
+    );
+
+    // Teardown releases each target's images, views, and sampler. Destroy is
+    // idempotent, and destroyed targets are rejected by encoders and methods.
+    let gfx.ResourceStats before_destroy = device.resource_stats();
+    target_a.destroy();
+    target_a.destroy();
+    failures = check(!target_a.is_valid(), failures);
+    failures = check(
+        failed_with(
+            target_a.read_color(dst_color, 256 as uint64),
+            gfx.ErrorKind.InvalidState
+        ),
+        failures
+    );
+    failures = check(
+        failed_with(
+            target_a.bind_color_texture(&group, 0 as uint32),
+            gfx.ErrorKind.InvalidState
+        ),
+        failures
+    );
+    let gfx.ResourceStats after_a = device.resource_stats();
+    failures = check(
+        after_a.live_images == before_destroy.live_images - (2 as int64), failures
+    );
+    failures = check(
+        after_a.live_image_views == before_destroy.live_image_views - (2 as int64),
+        failures
+    );
+    failures = check(
+        after_a.live_samplers == before_destroy.live_samplers - (1 as int64),
+        failures
+    );
+    {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        failures = check(
+            failed_with(
+                enc.begin_render_target_pass(&target_a, rp_depth),
+                gfx.ErrorKind.InvalidState
+            ),
+            failures
+        );
+        failures = check(
+            enc.last_error().kind == gfx.ErrorKind.InvalidState, failures
+        );
+        failures = check(!gfx.graphics_failed(enc.end()), failures);
+        enc.destroy();
+    }
+
+    target_b.destroy();
+    target_b.destroy();
+    failures = check(!target_b.is_valid(), failures);
+    let gfx.ResourceStats after_b = device.resource_stats();
+    failures = check(
+        after_b.live_images == base.live_images, failures
+    );
+    failures = check(
+        after_b.live_image_views == base.live_image_views, failures
+    );
+    failures = check(
+        after_b.live_samplers == base.live_samplers, failures
+    );
+    failures = check(
+        after_b.allocated_bytes == base.allocated_bytes, failures
+    );
+    failures = check(
+        after_b.deferred_bytes == base.deferred_bytes, failures
+    );
+
+    // Every live resource is released. allocation_count is cumulative, so it
+    // records the three target attachments that were created and destroyed
+    // (two for target_a, one for target_b) plus the single color attachment
+    // allocated by the rolled-back anisotropy attempt above.
+    let gfx.ResourceStats final_stats = device.resource_stats();
+    failures = check(
+        final_stats.allocation_count == base.allocation_count + (4 as int64),
+        failures
+    );
+    failures = check(
+        final_stats.total_allocated_bytes > base.total_allocated_bytes,
+        failures
+    );
+
+    print(failures == 0);
+    return failures;
+}
+
+gfx.RenderPassDesc function default_color_only_pass() {
+    var gfx.RenderPassDesc rp = gfx.default_render_pass_desc();
+    rp.use_depth = false;
+    rp.clear_r = 0.0 as float;
+    rp.clear_g = 0.0 as float;
+    rp.clear_b = 0.0 as float;
+    rp.clear_a = 1.0 as float;
+    return rp;
+}

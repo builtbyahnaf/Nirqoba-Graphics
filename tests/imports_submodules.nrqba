@@ -61,6 +61,15 @@ int function main() {
     let ngr.RenderPassDesc rdesc = ngr.default_render_pass_desc();
     print(rdesc.clear_color);
 
+    let ngr.RenderTargetDesc rt = ngr.render_target_desc(
+        (8 as int32), (8 as int32), gfx.ImageFormat.Rgba8Unorm, true
+    );
+    print(rt.width);
+    print(rt.height);
+    print(rt.has_depth);
+    let ngr.RenderTargetDesc rt_default = ngr.default_render_target_desc();
+    print(rt_default.depth_format == gfx.ImageFormat.Depth32Float);
+
     print(vk.is_compiled_in());
     print(vk.backend_name());
     return 0;
@@ -70,4 +79,10 @@ int function main() {
 // handle type; no device is created in this test.
 bool function render_encoder_alias_is_valid(ngr.CommandEncoder encoder) {
     return encoder.is_valid();
+}
+
+// Compile-time check that the render module re-exports the RenderTarget handle
+// type; no device is created in this test.
+bool function render_target_alias_is_valid(ngr.RenderTarget target) {
+    return target.is_valid();
 }

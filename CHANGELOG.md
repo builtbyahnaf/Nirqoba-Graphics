@@ -170,6 +170,33 @@ uses its own release version, independent of the Nirqoba compiler version.
   `mat4_ortho_vk` for Y-down Vulkan clip space). `nirqoba_graphics.math` is now
   module version 2 and re-exports the `math3d` vector/matrix helpers together
   with the new quaternion, transform, and camera helpers.
+- Reusable offscreen render targets: `RenderTargetDesc`,
+  `default_render_target_desc`, `render_target_desc`,
+  `Device.create_render_target`, and `Device.create_render_target_with_sampler`.
+  A `RenderTarget` owns a color image/view, an optional Depth32Float
+  image/view, and a sampler behind one handle. Creation validates extent,
+  formats, and the sampler, and rolls back every partially created object
+  immediately on failure so no live resource or byte remains. The cumulative
+  `allocation_count`/`total_allocated_bytes` counters record an attachment that
+  was genuinely allocated before a later step failed.
+  `CommandEncoder.begin_render_target_pass(target, desc)` renders into the
+  target's embedded attachments after checking that `desc.use_depth` matches
+  `target.has_depth()`. `upload_color`, `read_color`, `read_depth`, and
+  `bind_color_texture` upload pixels, copy color or Depth32Float data back to
+  host memory, and expose the color attachment through a combined image
+  sampler. Destroying a target releases its images, views, and sampler
+  immediately when no transfer work is pending; destroyed handles reject
+  later operations and pass recording with `InvalidState`.
+- `nirqoba_graphics.render` is now module version 4 and re-exports
+  `RenderTarget`, `RenderTargetDesc`, `default_render_target_desc`, and
+  `render_target_desc`.
+- Phase 6 render-target validation: `tests/render_target.nrqba` covers
+  descriptor defaults and rejections, rollback on failed creation (including
+  unsupported anisotropy after the color attachment has been allocated),
+  clear-only color and depth readback, byte-count validation, depth-tested
+  draws, sampling a completed target into a second color-only target,
+  destroyed-handle behavior, and exact resource accounting on real Vulkan
+  hardware.
 
 ### Fixed
 

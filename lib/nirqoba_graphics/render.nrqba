@@ -11,6 +11,8 @@ public type ErrorKind = gfx.ErrorKind;
 public type DeviceCapabilities = gfx.DeviceCapabilities;
 public type IndexType = gfx.IndexType;
 public type RenderPassDesc = gfx.RenderPassDesc;
+public type RenderTarget = gfx.RenderTarget;
+public type RenderTargetDesc = gfx.RenderTargetDesc;
 public type CommandEncoder = gfx.CommandEncoder;
 public type Frame = gfx.Frame;
 public type Swapchain = gfx.Swapchain;
@@ -21,10 +23,27 @@ public RenderPassDesc function default_render_pass_desc() {
     return gfx.default_render_pass_desc();
 }
 
+// Default offscreen target description: Rgba8Unorm color and a Depth32Float
+// attachment, with zero extent until the caller sets width and height.
+public RenderTargetDesc function default_render_target_desc() {
+    return gfx.default_render_target_desc();
+}
+
+// Offscreen target description with a color attachment and optional
+// Depth32Float attachment.
+public RenderTargetDesc function render_target_desc(
+    int32 width,
+    int32 height,
+    gfx.ImageFormat color_format,
+    bool with_depth
+) {
+    return gfx.render_target_desc(width, height, color_format, with_depth);
+}
+
 public SwapchainDesc function default_swapchain_desc(int32 width, int32 height) {
     return gfx.default_swapchain_desc(width, height);
 }
 
 public int32 function render_module_version() {
-    return 3 as int32;
+    return 4 as int32;
 }

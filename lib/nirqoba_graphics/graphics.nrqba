@@ -578,6 +578,17 @@ public struct SamplerDesc {
     public float max_anisotropy;
 }
 
+// Attachment description for an offscreen render target. color_format must be
+// a color format; depth_format must be Depth32Float. The depth attachment is
+// created only when has_depth is true.
+public struct RenderTargetDesc {
+    public int32 width;
+    public int32 height;
+    public ImageFormat color_format;
+    public bool has_depth;
+    public ImageFormat depth_format;
+}
+
 // Shader modules are compiled SPIR-V binaries. The stage is declared when
 // creating from bytes and derived from the entry point when loading a file.
 public enum ShaderStage {
@@ -661,6 +672,36 @@ public SamplerDesc function default_sampler_desc() {
         false,
         1.0 as float
     );
+}
+
+// Default render-target description: Rgba8Unorm color and a Depth32Float
+// attachment. Callers set width and height after default_render_target_desc().
+public RenderTargetDesc function default_render_target_desc() {
+    return RenderTargetDesc {
+        width: 0 as int32,
+        height: 0 as int32,
+        color_format: ImageFormat.Rgba8Unorm,
+        has_depth: true,
+        depth_format: ImageFormat.Depth32Float
+    };
+}
+
+// Convenience constructor for a single-attachment target. with_depth adds a
+// Depth32Float attachment; omit it (false) for a color-only target whose
+// passes use use_depth = false.
+public RenderTargetDesc function render_target_desc(
+    int32 width,
+    int32 height,
+    ImageFormat color_format,
+    bool with_depth
+) {
+    return RenderTargetDesc {
+        width: width,
+        height: height,
+        color_format: color_format,
+        has_depth: with_depth,
+        depth_format: ImageFormat.Depth32Float
+    };
 }
 
 // Graphics pipeline configuration. These types are backend-independent; the
@@ -1537,6 +1578,46 @@ public class Device {
             }
         }
         return Texture { state: texture_state };
+    }
+
+    // Creates an offscreen render target with the default sampler (linear
+    // filtering, repeat addressing) used when binding its color attachment as
+    // a texture. Use create_render_target_with_sampler() to choose a sampler.
+    public function create_render_target(RenderTargetDesc desc) -> RenderTarget {
+        return self.create_render_target_with_sampler(desc, default_sampler_desc());
+    }
+
+    public function create_render_target_with_sampler(
+        RenderTargetDesc desc,
+        SamplerDesc sampler
+    ) -> RenderTarget {
+        var ptr internal.GfxRenderTargetState target_state =
+            memory.allocate<internal.GfxRenderTargetState>(
+                sizeof(internal.GfxRenderTargetState)
+            );
+        if (target_state != nullptr) {
+            if (self.state != nullptr) {
+                internal.render_target_init(
+                    target_state,
+                    &*self.state,
+                    desc.width,
+                    desc.height,
+                    desc.color_format as int32,
+                    desc.has_depth,
+                    desc.depth_format as int32,
+                    sampler.min_filter as int32,
+                    sampler.mag_filter as int32,
+                    sampler.address_u as int32,
+                    sampler.address_v as int32,
+                    sampler.address_w as int32,
+                    sampler.anisotropy_enable,
+                    sampler.max_anisotropy
+                );
+            } else {
+                internal.render_target_init_invalid(target_state);
+            }
+        }
+        return RenderTarget { state: target_state };
     }
 
     public function create_depth_image(int32 width, int32 height) -> Image {
@@ -2890,6 +2971,155 @@ impl Drop for Texture {
     }
 }
 
+// An offscreen render target: a color attachment, an optional Depth32Float
+// attachment, and a sampler used when the color attachment is bound as a
+// texture. Created with Device.create_render_target(); draw into it with
+// CommandEncoder.begin_render_target_pass(). read_color() copies the color
+// attachment to host memory and returns both attachments to a shader-readable
+// layout, so a completed target can be sampled through bind_color_texture()
+// afterwards. It must be destroyed before the Device used to create it.
+public class RenderTarget {
+    private owned ptr internal.GfxRenderTargetState state;
+
+    public function is_valid() -> bool {
+        return self.state != nullptr && internal.render_target_is_valid(&*self.state);
+    }
+
+    public function last_error() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        return error_from_internal(
+            internal.render_target_error_kind(&*self.state),
+            internal.render_target_error_code(&*self.state)
+        );
+    }
+
+    public function width() -> int32 {
+        if (self.state == nullptr) {
+            return 0 as int32;
+        }
+        return internal.render_target_width(&*self.state);
+    }
+
+    public function height() -> int32 {
+        if (self.state == nullptr) {
+            return 0 as int32;
+        }
+        return internal.render_target_height(&*self.state);
+    }
+
+    public function color_format() -> ImageFormat {
+        if (self.state == nullptr) {
+            return ImageFormat.Rgba8Unorm;
+        }
+        return image_format_from_internal(
+            internal.render_target_color_format(&*self.state)
+        );
+    }
+
+    public function depth_format() -> ImageFormat {
+        if (self.state == nullptr) {
+            return ImageFormat.Depth32Float;
+        }
+        return image_format_from_internal(
+            internal.render_target_depth_format(&*self.state)
+        );
+    }
+
+    public function has_depth() -> bool {
+        return self.state != nullptr && internal.render_target_has_depth(&*self.state);
+    }
+
+    // Uploads host pixels into the color attachment. byte_count must equal
+    // width * height * bytes-per-pixel for the target's color format.
+    public function upload_color(
+        borrow ptr uint8 pixels,
+        uint64 byte_count
+    ) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.render_target_upload_color(
+            &*self.state, pixels, byte_count
+        );
+        return error_from_internal(
+            kind, internal.render_target_error_code(&*self.state)
+        );
+    }
+
+    // Copies the color attachment back to host memory. Call this only after
+    // the encoder that rendered the target has completed (wait() or
+    // submit_and_wait()). On success the color image is left in a
+    // shader-readable layout and can be sampled through bind_color_texture().
+    public function read_color(
+        borrow mut ptr uint8 out_data,
+        uint64 byte_count
+    ) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.render_target_read_color(
+            &*self.state, out_data, byte_count
+        );
+        return error_from_internal(
+            kind, internal.render_target_error_code(&*self.state)
+        );
+    }
+
+    // Copies the Depth32Float attachment back to host memory as float32
+    // depth values. Rejected with invalid-state when the target has no depth
+    // attachment and when called before the rendering submission completed.
+    public function read_depth(
+        borrow mut ptr uint8 out_data,
+        uint64 byte_count
+    ) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.render_target_read_depth(
+            &*self.state, out_data, byte_count
+        );
+        return error_from_internal(
+            kind, internal.render_target_error_code(&*self.state)
+        );
+    }
+
+    // Binds the color attachment and the target's sampler to a combined image
+    // sampler descriptor. After rendering completes, call read_color() once
+    // (or otherwise leave the image in a shader-readable layout) before the
+    // passes that sample this target are recorded.
+    public function bind_color_texture(
+        borrow ptr BindGroup group,
+        uint32 binding
+    ) -> GraphicsError {
+        if (self.state == nullptr || (*group).state == nullptr) {
+            return invalid_state_error();
+        }
+        var ptr internal.GfxBindGroupState group_state = &*(*group).state;
+        let int32 kind = internal.render_target_bind_color_texture(
+            &*self.state, &*group_state, binding
+        );
+        return error_from_internal(
+            kind, internal.render_target_error_code(&*self.state)
+        );
+    }
+
+    public function destroy() -> void {
+        if (self.state != nullptr) {
+            internal.render_target_destroy(&*self.state);
+        }
+    }
+}
+
+impl Drop for RenderTarget {
+    void function drop() {
+        if (self.state != nullptr) {
+            self.destroy();
+        }
+    }
+}
+
 // An optional pipeline cache. It can be created empty, loaded from a blob on
 // disk, saved for reuse, and passed to create_graphics_pipeline_cached().
 // It must be destroyed before the Device that created it.
@@ -3070,6 +3300,32 @@ public class CommandEncoder {
         let ptr internal.GfxImageViewState depth_state = &*(*depth).state;
         internal.command_encoder_begin_render_pass_with_depth(
             &*self.state, &*color_state, &*depth_state, &input
+        );
+        return error_from_internal(
+            internal.command_encoder_error_kind(&*self.state),
+            internal.command_encoder_error_code(&*self.state)
+        );
+    }
+
+    // Begins a pass into a render target's embedded attachments. desc.use_depth
+    // must equal target.has_depth(); a mismatch fails with invalid-argument
+    // without starting the pass. Passes using a target last for one pair of
+    // begin/end calls and may be followed by other target or frame passes.
+    public function begin_render_target_pass(
+        borrow ptr RenderTarget target,
+        RenderPassDesc desc
+    ) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        var internal.GfxRenderPassIn input = render_pass_in_from_public(desc);
+        if ((*target).state == nullptr) {
+            let int32 kind = internal.command_encoder_fail_invalid_state(&*self.state);
+            return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+        }
+        var ptr internal.GfxRenderTargetState target_state = &*(*target).state;
+        internal.command_encoder_begin_render_target_pass(
+            &*self.state, &*target_state, &input
         );
         return error_from_internal(
             internal.command_encoder_error_kind(&*self.state),
