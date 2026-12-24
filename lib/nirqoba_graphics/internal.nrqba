@@ -42,8 +42,36 @@ public const int32 GFX_QUEUE_TRANSFER = 2;
 
 public const int32 GFX_MAX_ADAPTERS = 16;
 
+// GPU resource constants (Phase 3).
+public const int32 GFX_BUFFER_KIND_VERTEX = 0;
+public const int32 GFX_BUFFER_KIND_INDEX = 1;
+public const int32 GFX_BUFFER_KIND_UNIFORM = 2;
+public const int32 GFX_BUFFER_KIND_STORAGE = 3;
+public const int32 GFX_BUFFER_KIND_STAGING = 4;
+
+public const int32 GFX_IMAGE_FORMAT_RGBA8_UNORM = 0;
+public const int32 GFX_IMAGE_FORMAT_RGBA8_SRGB = 1;
+public const int32 GFX_IMAGE_FORMAT_BGRA8_UNORM = 2;
+public const int32 GFX_IMAGE_FORMAT_BGRA8_SRGB = 3;
+public const int32 GFX_IMAGE_FORMAT_RGBA32_FLOAT = 4;
+public const int32 GFX_IMAGE_FORMAT_DEPTH32_FLOAT = 5;
+
+public const int32 GFX_FILTER_NEAREST = 0;
+public const int32 GFX_FILTER_LINEAR = 1;
+public const int32 GFX_ADDRESS_REPEAT = 0;
+public const int32 GFX_ADDRESS_MIRRORED_REPEAT = 1;
+public const int32 GFX_ADDRESS_CLAMP_TO_EDGE = 2;
+public const int32 GFX_ADDRESS_CLAMP_TO_BORDER = 3;
+
+public const int32 GFX_DEFERRED_MAX = 64;
+public const int32 GFX_PENDING_MAX = 16;
+public const int32 GFX_DEFERRED_BUFFER = 1;
+public const int32 GFX_DEFERRED_IMAGE = 2;
+public const int32 GFX_DEFERRED_VIEW = 3;
+public const int32 GFX_DEFERRED_SAMPLER = 4;
+
 public int32 function internal_module_version() {
-    return 2 as int32;
+    return 3 as int32;
 }
 
 // A snapshot of one enumerated physical device.
@@ -123,6 +151,21 @@ public struct GfxDeviceState {
     public bool supports_depth;
     public bool supports_swapchain;
     public bool supports_timeline_semaphores;
+    public vk_ext.GfxVkDeviceExt ext;
+    public vk_ext.GfxVkPhysicalDeviceMemoryProperties memory_properties;
+    public vt.VkCommandPool transfer_pool;
+    public GfxDeferredEntry[64] deferred;
+    public int32 deferred_count;
+    public GfxPendingWork[16] pending;
+    public int32 pending_count;
+    public int64 live_buffers;
+    public int64 live_images;
+    public int64 live_image_views;
+    public int64 live_samplers;
+    public int64 allocation_count;
+    public uint64 allocated_bytes;
+    public uint64 deferred_bytes;
+    public uint64 total_allocated_bytes;
     public bool alive;
     public bool destroyed;
     public int32 error_kind;
@@ -179,6 +222,111 @@ public struct GfxDeviceInfoOut {
     public bool supports_timeline_semaphores;
 }
 
+// One GPU object waiting for verified completion before native destruction.
+public struct GfxDeferredEntry {
+    public int32 kind;
+    public bool in_use;
+    public vt.VkBuffer buffer;
+    public vt.VkImage image;
+    public vt.VkImageView view;
+    public vk_ext.GfxVkSampler sampler;
+    public vt.VkDeviceMemory memory;
+    public uint64 bytes;
+}
+
+// One in-flight one-time transfer submission.
+public struct GfxPendingWork {
+    public bool in_use;
+    public vt.VkFence fence;
+    public vt.VkCommandBuffer command_buffer;
+    public vt.VkBuffer staging_buffer;
+    public vt.VkDeviceMemory staging_memory;
+}
+
+// Intermediate result of a raw buffer/image allocation helper.
+public struct GfxRawAllocation {
+    public vt.VkBuffer buffer;
+    public vt.VkImage image;
+    public vt.VkDeviceMemory memory;
+    public uint64 size;
+    public uint64 alignment;
+    public int32 memory_type_index;
+    public int32 error_kind;
+    public int32 error_code;
+    public ptr void mapped;
+}
+
+public struct GfxBufferState {
+    public ptr void device_owner;
+    public vt.VkDevice device;
+    public vk.VulkanDevice dispatch;
+    public vk_ext.GfxVkDeviceExt ext;
+    public vt.VkBuffer buffer;
+    public vt.VkDeviceMemory memory;
+    public uint64 size;
+    public uint64 allocation_size;
+    public uint64 alignment;
+    public int32 kind;
+    public int32 memory_type_index;
+    public bool host_visible;
+    public bool device_local;
+    public bool requested_host_visible;
+    public bool is_mapped;
+    public ptr void mapped_ptr;
+    public bool alive;
+    public bool destroyed;
+    public int32 error_kind;
+    public int32 error_code;
+}
+
+public struct GfxImageState {
+    public ptr void device_owner;
+    public vt.VkDevice device;
+    public vk.VulkanDevice dispatch;
+    public vk_ext.GfxVkDeviceExt ext;
+    public vt.VkImage image;
+    public vt.VkDeviceMemory memory;
+    public int32 width;
+    public int32 height;
+    public int32 mip_levels;
+    public int32 format;
+    public uint64 allocation_size;
+    public int32 memory_type_index;
+    public int32 layout;
+    public bool alive;
+    public bool destroyed;
+    public int32 error_kind;
+    public int32 error_code;
+}
+
+public struct GfxImageViewState {
+    public ptr void device_owner;
+    public vt.VkDevice device;
+    public vk.VulkanDevice dispatch;
+    public vk_ext.GfxVkDeviceExt ext;
+    public vt.VkImageView view;
+    public int32 width;
+    public int32 height;
+    public int32 format;
+    public bool alive;
+    public bool destroyed;
+    public int32 error_kind;
+    public int32 error_code;
+}
+
+public struct GfxSamplerState {
+    public ptr void device_owner;
+    public vt.VkDevice device;
+    public vk.VulkanDevice dispatch;
+    public vk_ext.GfxVkDeviceExt ext;
+    public vk_ext.GfxVkSampler sampler;
+    public float max_anisotropy;
+    public bool alive;
+    public bool destroyed;
+    public int32 error_kind;
+    public int32 error_code;
+}
+
 // ---------------------------------------------------------------------------
 // Small internal helpers
 // ---------------------------------------------------------------------------
@@ -205,6 +353,122 @@ vk_ext.GfxVkInstanceExt function empty_instance_ext() {
         pfn_enumerate_device_extension_properties: nullptr,
         pfn_get_physical_device_features2: nullptr
     };
+}
+
+vk.VulkanDevice function empty_device_dispatch() {
+    return vk.VulkanDevice {
+        handle: nullptr,
+        pfn_destroy_device: nullptr,
+        pfn_device_wait_idle: nullptr,
+        pfn_get_device_queue: nullptr,
+        pfn_create_swapchain: nullptr,
+        pfn_destroy_swapchain: nullptr,
+        pfn_get_swapchain_images: nullptr,
+        pfn_acquire_next_image: nullptr,
+        pfn_queue_present: nullptr,
+        pfn_create_image_view: nullptr,
+        pfn_destroy_image_view: nullptr,
+        pfn_create_shader_module: nullptr,
+        pfn_destroy_shader_module: nullptr,
+        pfn_create_pipeline_layout: nullptr,
+        pfn_destroy_pipeline_layout: nullptr,
+        pfn_create_render_pass: nullptr,
+        pfn_destroy_render_pass: nullptr,
+        pfn_create_graphics_pipelines: nullptr,
+        pfn_destroy_pipeline: nullptr,
+        pfn_create_framebuffer: nullptr,
+        pfn_destroy_framebuffer: nullptr,
+        pfn_create_command_pool: nullptr,
+        pfn_destroy_command_pool: nullptr,
+        pfn_allocate_command_buffers: nullptr,
+        pfn_reset_command_buffer: nullptr,
+        pfn_begin_command_buffer: nullptr,
+        pfn_end_command_buffer: nullptr,
+        pfn_cmd_begin_render_pass: nullptr,
+        pfn_cmd_end_render_pass: nullptr,
+        pfn_cmd_bind_pipeline: nullptr,
+        pfn_cmd_set_viewport: nullptr,
+        pfn_cmd_set_scissor: nullptr,
+        pfn_cmd_push_constants: nullptr,
+        pfn_cmd_draw: nullptr,
+        pfn_create_semaphore: nullptr,
+        pfn_destroy_semaphore: nullptr,
+        pfn_create_fence: nullptr,
+        pfn_destroy_fence: nullptr,
+        pfn_wait_for_fences: nullptr,
+        pfn_reset_fences: nullptr,
+        pfn_queue_submit: nullptr
+    };
+}
+
+vk_ext.GfxVkDeviceExt function empty_device_ext() {
+    return vk_ext.GfxVkDeviceExt {
+        pfn_create_buffer: nullptr,
+        pfn_destroy_buffer: nullptr,
+        pfn_get_buffer_memory_requirements: nullptr,
+        pfn_bind_buffer_memory: nullptr,
+        pfn_create_image: nullptr,
+        pfn_destroy_image: nullptr,
+        pfn_get_image_memory_requirements: nullptr,
+        pfn_bind_image_memory: nullptr,
+        pfn_create_image_view: nullptr,
+        pfn_destroy_image_view: nullptr,
+        pfn_create_sampler: nullptr,
+        pfn_destroy_sampler: nullptr,
+        pfn_allocate_memory: nullptr,
+        pfn_free_memory: nullptr,
+        pfn_map_memory: nullptr,
+        pfn_unmap_memory: nullptr,
+        pfn_create_command_pool: nullptr,
+        pfn_destroy_command_pool: nullptr,
+        pfn_allocate_command_buffers: nullptr,
+        pfn_free_command_buffers: nullptr,
+        pfn_begin_command_buffer: nullptr,
+        pfn_end_command_buffer: nullptr,
+        pfn_cmd_copy_buffer: nullptr,
+        pfn_cmd_copy_buffer_to_image: nullptr,
+        pfn_cmd_copy_image_to_buffer: nullptr,
+        pfn_cmd_pipeline_barrier: nullptr,
+        pfn_queue_submit: nullptr,
+        pfn_create_fence: nullptr,
+        pfn_destroy_fence: nullptr,
+        pfn_wait_for_fences: nullptr,
+        pfn_get_fence_status: nullptr
+    };
+}
+
+bool function device_ext_complete(borrow ptr vk_ext.GfxVkDeviceExt ext) {
+    return (*ext).pfn_create_buffer != nullptr &&
+        (*ext).pfn_destroy_buffer != nullptr &&
+        (*ext).pfn_get_buffer_memory_requirements != nullptr &&
+        (*ext).pfn_bind_buffer_memory != nullptr &&
+        (*ext).pfn_create_image != nullptr &&
+        (*ext).pfn_destroy_image != nullptr &&
+        (*ext).pfn_get_image_memory_requirements != nullptr &&
+        (*ext).pfn_bind_image_memory != nullptr &&
+        (*ext).pfn_create_image_view != nullptr &&
+        (*ext).pfn_destroy_image_view != nullptr &&
+        (*ext).pfn_create_sampler != nullptr &&
+        (*ext).pfn_destroy_sampler != nullptr &&
+        (*ext).pfn_allocate_memory != nullptr &&
+        (*ext).pfn_free_memory != nullptr &&
+        (*ext).pfn_map_memory != nullptr &&
+        (*ext).pfn_unmap_memory != nullptr &&
+        (*ext).pfn_create_command_pool != nullptr &&
+        (*ext).pfn_destroy_command_pool != nullptr &&
+        (*ext).pfn_allocate_command_buffers != nullptr &&
+        (*ext).pfn_free_command_buffers != nullptr &&
+        (*ext).pfn_begin_command_buffer != nullptr &&
+        (*ext).pfn_end_command_buffer != nullptr &&
+        (*ext).pfn_cmd_copy_buffer != nullptr &&
+        (*ext).pfn_cmd_copy_buffer_to_image != nullptr &&
+        (*ext).pfn_cmd_copy_image_to_buffer != nullptr &&
+        (*ext).pfn_cmd_pipeline_barrier != nullptr &&
+        (*ext).pfn_queue_submit != nullptr &&
+        (*ext).pfn_create_fence != nullptr &&
+        (*ext).pfn_destroy_fence != nullptr &&
+        (*ext).pfn_wait_for_fences != nullptr &&
+        (*ext).pfn_get_fence_status != nullptr;
 }
 
 string_owned function record_name(borrow ptr GfxAdapterRecord record) {
@@ -804,6 +1068,39 @@ void function clear_device_state(borrow mut ptr GfxDeviceState state) {
     (*state).supports_depth = false;
     (*state).supports_swapchain = false;
     (*state).supports_timeline_semaphores = false;
+    (*state).ext = empty_device_ext();
+    (*state).transfer_pool = nullptr;
+    (*state).deferred_count = 0 as int32;
+    (*state).pending_count = 0 as int32;
+    var int di = 0;
+    while (di < (GFX_DEFERRED_MAX as int)) {
+        (*state).deferred[di].kind = 0 as int32;
+        (*state).deferred[di].in_use = false;
+        (*state).deferred[di].buffer = nullptr;
+        (*state).deferred[di].image = nullptr;
+        (*state).deferred[di].view = nullptr;
+        (*state).deferred[di].sampler = nullptr;
+        (*state).deferred[di].memory = nullptr;
+        (*state).deferred[di].bytes = 0 as uint64;
+        di = di + 1;
+    }
+    var int pi = 0;
+    while (pi < (GFX_PENDING_MAX as int)) {
+        (*state).pending[pi].in_use = false;
+        (*state).pending[pi].fence = nullptr;
+        (*state).pending[pi].command_buffer = nullptr;
+        (*state).pending[pi].staging_buffer = nullptr;
+        (*state).pending[pi].staging_memory = nullptr;
+        pi = pi + 1;
+    }
+    (*state).live_buffers = 0 as int64;
+    (*state).live_images = 0 as int64;
+    (*state).live_image_views = 0 as int64;
+    (*state).live_samplers = 0 as int64;
+    (*state).allocation_count = 0 as int64;
+    (*state).allocated_bytes = 0 as uint64;
+    (*state).deferred_bytes = 0 as uint64;
+    (*state).total_allocated_bytes = 0 as uint64;
     (*state).alive = false;
     (*state).destroyed = false;
     (*state).error_kind = GFX_ERR_NONE;
@@ -1374,3 +1671,760 @@ public int32 function surface_error_kind(borrow ptr GfxSurfaceState state) {
 public int32 function surface_error_code(borrow ptr GfxSurfaceState state) {
     return (*state).error_code;
 }
+
+// ---------------------------------------------------------------------------
+// GPU resource and memory helpers (Phase 3)
+// ---------------------------------------------------------------------------
+
+void function clear_raw_allocation(borrow mut ptr GfxRawAllocation out) {
+    (*out).buffer = nullptr;
+    (*out).image = nullptr;
+    (*out).memory = nullptr;
+    (*out).size = 0 as uint64;
+    (*out).alignment = 0 as uint64;
+    (*out).memory_type_index = (0 - 1) as int32;
+    (*out).error_kind = GFX_ERR_NONE;
+    (*out).error_code = 0 as int32;
+    (*out).mapped = nullptr;
+}
+
+int32 function pick_memory_type(
+    borrow mut ptr GfxDeviceState dev,
+    uint32 type_bits,
+    bool want_device_local,
+    bool want_host_visible
+) {
+    var int32 best = (0 - 1) as int32;
+    var int32 best_score = (0 - 1) as int32;
+    var uint32 count = (*dev).memory_properties.memoryTypeCount;
+    if (count > (32 as uint32)) {
+        count = 32 as uint32;
+    }
+    var uint32 i = 0 as uint32;
+    while (i < count) {
+        let bool usable = (type_bits & ((1 as uint32) << i)) != (0 as uint32);
+        if (usable) {
+            let uint32 flags = (*dev).memory_properties.memoryTypes[i as int].propertyFlags;
+            let bool has_local =
+                (flags & vk_ext.GFX_VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != (0 as uint32);
+            let bool has_visible =
+                (flags & vk_ext.GFX_VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != (0 as uint32);
+            let bool has_coherent =
+                (flags & vk_ext.GFX_VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != (0 as uint32);
+            var bool ok = true;
+            if (want_device_local && !has_local) {
+                ok = false;
+            }
+            if (want_host_visible && (!has_visible || !has_coherent)) {
+                ok = false;
+            }
+            if (ok) {
+                var int32 score = 0 as int32;
+                if (want_device_local && has_local) {
+                    score = score + (4 as int32);
+                }
+                if (want_host_visible && has_visible) {
+                    score = score + (2 as int32);
+                }
+                if (has_coherent) {
+                    score = score + (1 as int32);
+                }
+                if (score > best_score) {
+                    best_score = score;
+                    best = i as int32;
+                }
+            }
+        }
+        i = i + (1 as uint32);
+    }
+    return best;
+}
+
+int32 function raw_allocate_buffer(
+    borrow mut ptr GfxDeviceState dev,
+    uint64 size,
+    uint32 usage,
+    bool want_device_local,
+    bool want_host_visible,
+    bool map_it,
+    borrow mut ptr GfxRawAllocation out
+) {
+    clear_raw_allocation(out);
+    if (size == (0 as uint64)) {
+        (*out).error_kind = GFX_ERR_INVALID_ARGUMENT;
+        return (*out).error_kind;
+    }
+    let vt.VkDevice vkdev = (*dev).device;
+    var ptr vk_ext.GfxVkBufferCreateInfo info =
+        memory.allocate<vk_ext.GfxVkBufferCreateInfo>(sizeof(vk_ext.GfxVkBufferCreateInfo));
+    if (info == nullptr) {
+        (*out).error_kind = GFX_ERR_OUT_OF_MEMORY;
+        return (*out).error_kind;
+    }
+    info[0] = vk_ext.GfxVkBufferCreateInfo {
+        sType: vk_ext.GFX_VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        pNext: nullptr,
+        flags: 0 as uint32,
+        size: size,
+        usage: usage,
+        sharingMode: vk_ext.GFX_VK_SHARING_MODE_EXCLUSIVE,
+        queueFamilyIndexCount: 0 as uint32,
+        pQueueFamilyIndices: nullptr
+    };
+    let vk_ext.GfxPfnCreateBuffer fn_create = (*dev).ext.pfn_create_buffer;
+    @Nullable var vt.VkBuffer buffer = nullptr;
+    let int32 create_result = fn_create(vkdev, info, nullptr, &buffer);
+    memory.deallocate(info);
+    if (create_result != vt.VK_SUCCESS || buffer == nullptr) {
+        (*out).error_kind = map_creation_error(create_result);
+        if ((*out).error_kind == GFX_ERR_UNKNOWN) {
+            (*out).error_kind = GFX_ERR_OUT_OF_MEMORY;
+        }
+        (*out).error_code = create_result;
+        return (*out).error_kind;
+    }
+
+    var ptr vk_ext.GfxVkMemoryRequirements req =
+        memory.allocate<vk_ext.GfxVkMemoryRequirements>(sizeof(vk_ext.GfxVkMemoryRequirements));
+    if (req == nullptr) {
+        let vk_ext.GfxPfnDestroyBuffer fn_destroy = (*dev).ext.pfn_destroy_buffer;
+        fn_destroy(vkdev, buffer, nullptr);
+        (*out).error_kind = GFX_ERR_OUT_OF_MEMORY;
+        return (*out).error_kind;
+    }
+    req[0] = vk_ext.GfxVkMemoryRequirements {
+        size: 0 as uint64,
+        alignment: 0 as uint64,
+        memoryTypeBits: 0 as uint32
+    };
+    let vk_ext.GfxPfnGetBufferMemoryRequirements fn_req =
+        (*dev).ext.pfn_get_buffer_memory_requirements;
+    fn_req(vkdev, buffer, req);
+    let uint64 alloc_size = (*req).size;
+    let uint64 alignment = (*req).alignment;
+    let uint32 type_bits = (*req).memoryTypeBits;
+    memory.deallocate(req);
+
+    let int32 mem_type = pick_memory_type(dev, type_bits, want_device_local, want_host_visible);
+    if (mem_type < (0 as int32)) {
+        let vk_ext.GfxPfnDestroyBuffer fn_destroy = (*dev).ext.pfn_destroy_buffer;
+        fn_destroy(vkdev, buffer, nullptr);
+        (*out).error_kind = GFX_ERR_UNSUPPORTED;
+        return (*out).error_kind;
+    }
+
+    var ptr vk_ext.GfxVkMemoryAllocateInfo minfo =
+        memory.allocate<vk_ext.GfxVkMemoryAllocateInfo>(sizeof(vk_ext.GfxVkMemoryAllocateInfo));
+    if (minfo == nullptr) {
+        let vk_ext.GfxPfnDestroyBuffer fn_destroy = (*dev).ext.pfn_destroy_buffer;
+        fn_destroy(vkdev, buffer, nullptr);
+        (*out).error_kind = GFX_ERR_OUT_OF_MEMORY;
+        return (*out).error_kind;
+    }
+    minfo[0] = vk_ext.GfxVkMemoryAllocateInfo {
+        sType: vk_ext.GFX_VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        pNext: nullptr,
+        allocationSize: alloc_size,
+        memoryTypeIndex: mem_type as uint32
+    };
+    let vk_ext.GfxPfnAllocateMemory fn_alloc = (*dev).ext.pfn_allocate_memory;
+    @Nullable var vt.VkDeviceMemory memory = nullptr;
+    let int32 alloc_result = fn_alloc(vkdev, minfo, nullptr, &memory);
+    memory.deallocate(minfo);
+    if (alloc_result != vt.VK_SUCCESS || memory == nullptr) {
+        let vk_ext.GfxPfnDestroyBuffer fn_destroy = (*dev).ext.pfn_destroy_buffer;
+        fn_destroy(vkdev, buffer, nullptr);
+        (*out).error_kind = map_creation_error(alloc_result);
+        if ((*out).error_kind == GFX_ERR_UNKNOWN) {
+            (*out).error_kind = GFX_ERR_OUT_OF_MEMORY;
+        }
+        (*out).error_code = alloc_result;
+        return (*out).error_kind;
+    }
+    let vk_ext.GfxPfnBindBufferMemory fn_bind = (*dev).ext.pfn_bind_buffer_memory;
+    let int32 bind_result = fn_bind(vkdev, buffer, memory, 0 as uint64);
+    if (bind_result != vt.VK_SUCCESS) {
+        let vk_ext.GfxPfnFreeMemory fn_free = (*dev).ext.pfn_free_memory;
+        fn_free(vkdev, memory, nullptr);
+        let vk_ext.GfxPfnDestroyBuffer fn_destroy = (*dev).ext.pfn_destroy_buffer;
+        fn_destroy(vkdev, buffer, nullptr);
+        (*out).error_kind = map_creation_error(bind_result);
+        if ((*out).error_kind == GFX_ERR_UNKNOWN) {
+            (*out).error_kind = GFX_ERR_OUT_OF_MEMORY;
+        }
+        (*out).error_code = bind_result;
+        return (*out).error_kind;
+    }
+
+    @Nullable var ptr void mapped = nullptr;
+    if (map_it) {
+        let vk_ext.GfxPfnMapMemory fn_map = (*dev).ext.pfn_map_memory;
+        let int32 map_result = fn_map(
+            vkdev, memory, 0 as uint64, alloc_size, 0 as uint32, (&mapped) as ptr void
+        );
+        if (map_result != vt.VK_SUCCESS || mapped == nullptr) {
+            let vk_ext.GfxPfnFreeMemory fn_free = (*dev).ext.pfn_free_memory;
+            fn_free(vkdev, memory, nullptr);
+            let vk_ext.GfxPfnDestroyBuffer fn_destroy = (*dev).ext.pfn_destroy_buffer;
+            fn_destroy(vkdev, buffer, nullptr);
+            (*out).error_kind = GFX_ERR_OUT_OF_MEMORY;
+            (*out).error_code = map_result;
+            return (*out).error_kind;
+        }
+    }
+
+    (*out).buffer = buffer;
+    (*out).memory = memory;
+    (*out).size = alloc_size;
+    (*out).alignment = alignment;
+    (*out).memory_type_index = mem_type;
+    (*out).mapped = mapped;
+    return GFX_ERR_NONE;
+}
+
+int32 function raw_allocate_image(
+    borrow mut ptr GfxDeviceState dev,
+    int32 width,
+    int32 height,
+    int32 mip_levels,
+    int32 format_vk,
+    uint32 usage,
+    borrow mut ptr GfxRawAllocation out
+) {
+    clear_raw_allocation(out);
+    if (width <= (0 as int32) || height <= (0 as int32) || mip_levels <= (0 as int32)) {
+        (*out).error_kind = GFX_ERR_INVALID_ARGUMENT;
+        return (*out).error_kind;
+    }
+    let vt.VkDevice vkdev = (*dev).device;
+    var ptr vk_ext.GfxVkImageCreateInfo info =
+        memory.allocate<vk_ext.GfxVkImageCreateInfo>(sizeof(vk_ext.GfxVkImageCreateInfo));
+    if (info == nullptr) {
+        (*out).error_kind = GFX_ERR_OUT_OF_MEMORY;
+        return (*out).error_kind;
+    }
+    info[0] = vk_ext.GfxVkImageCreateInfo {
+        sType: vk_ext.GFX_VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        pNext: nullptr,
+        flags: 0 as uint32,
+        imageType: vk_ext.GFX_VK_IMAGE_TYPE_2D,
+        format: format_vk,
+        extent: vk_ext.GfxVkExtent3D {
+            width: width as uint32,
+            height: height as uint32,
+            depth: 1 as uint32
+        },
+        mipLevels: mip_levels as uint32,
+        arrayLayers: 1 as uint32,
+        samples: vk_ext.GFX_VK_SAMPLE_COUNT_1_BIT,
+        tiling: vk_ext.GFX_VK_IMAGE_TILING_OPTIMAL,
+        usage: usage,
+        sharingMode: vk_ext.GFX_VK_SHARING_MODE_EXCLUSIVE,
+        queueFamilyIndexCount: 0 as uint32,
+        pQueueFamilyIndices: nullptr,
+        initialLayout: vk_ext.GFX_VK_IMAGE_LAYOUT_UNDEFINED
+    };
+    let vk_ext.GfxPfnCreateImage fn_create = (*dev).ext.pfn_create_image;
+    @Nullable var vt.VkImage image = nullptr;
+    let int32 create_result = fn_create(vkdev, info, nullptr, &image);
+    memory.deallocate(info);
+    if (create_result != vt.VK_SUCCESS || image == nullptr) {
+        (*out).error_kind = map_creation_error(create_result);
+        if ((*out).error_kind == GFX_ERR_UNKNOWN) {
+            (*out).error_kind = GFX_ERR_OUT_OF_MEMORY;
+        }
+        (*out).error_code = create_result;
+        return (*out).error_kind;
+    }
+
+    var ptr vk_ext.GfxVkMemoryRequirements req =
+        memory.allocate<vk_ext.GfxVkMemoryRequirements>(sizeof(vk_ext.GfxVkMemoryRequirements));
+    if (req == nullptr) {
+        let vk_ext.GfxPfnDestroyImage fn_destroy = (*dev).ext.pfn_destroy_image;
+        fn_destroy(vkdev, image, nullptr);
+        (*out).error_kind = GFX_ERR_OUT_OF_MEMORY;
+        return (*out).error_kind;
+    }
+    req[0] = vk_ext.GfxVkMemoryRequirements {
+        size: 0 as uint64,
+        alignment: 0 as uint64,
+        memoryTypeBits: 0 as uint32
+    };
+    let vk_ext.GfxPfnGetImageMemoryRequirements fn_req =
+        (*dev).ext.pfn_get_image_memory_requirements;
+    fn_req(vkdev, image, req);
+    let uint64 alloc_size = (*req).size;
+    let uint64 alignment = (*req).alignment;
+    let uint32 type_bits = (*req).memoryTypeBits;
+    memory.deallocate(req);
+
+    let int32 mem_type = pick_memory_type(dev, type_bits, true, false);
+    if (mem_type < (0 as int32)) {
+        let vk_ext.GfxPfnDestroyImage fn_destroy = (*dev).ext.pfn_destroy_image;
+        fn_destroy(vkdev, image, nullptr);
+        (*out).error_kind = GFX_ERR_UNSUPPORTED;
+        return (*out).error_kind;
+    }
+
+    var ptr vk_ext.GfxVkMemoryAllocateInfo minfo =
+        memory.allocate<vk_ext.GfxVkMemoryAllocateInfo>(sizeof(vk_ext.GfxVkMemoryAllocateInfo));
+    if (minfo == nullptr) {
+        let vk_ext.GfxPfnDestroyImage fn_destroy = (*dev).ext.pfn_destroy_image;
+        fn_destroy(vkdev, image, nullptr);
+        (*out).error_kind = GFX_ERR_OUT_OF_MEMORY;
+        return (*out).error_kind;
+    }
+    minfo[0] = vk_ext.GfxVkMemoryAllocateInfo {
+        sType: vk_ext.GFX_VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        pNext: nullptr,
+        allocationSize: alloc_size,
+        memoryTypeIndex: mem_type as uint32
+    };
+    let vk_ext.GfxPfnAllocateMemory fn_alloc = (*dev).ext.pfn_allocate_memory;
+    @Nullable var vt.VkDeviceMemory memory = nullptr;
+    let int32 alloc_result = fn_alloc(vkdev, minfo, nullptr, &memory);
+    memory.deallocate(minfo);
+    if (alloc_result != vt.VK_SUCCESS || memory == nullptr) {
+        let vk_ext.GfxPfnDestroyImage fn_destroy = (*dev).ext.pfn_destroy_image;
+        fn_destroy(vkdev, image, nullptr);
+        (*out).error_kind = map_creation_error(alloc_result);
+        if ((*out).error_kind == GFX_ERR_UNKNOWN) {
+            (*out).error_kind = GFX_ERR_OUT_OF_MEMORY;
+        }
+        (*out).error_code = alloc_result;
+        return (*out).error_kind;
+    }
+    let vk_ext.GfxPfnBindImageMemory fn_bind = (*dev).ext.pfn_bind_image_memory;
+    let int32 bind_result = fn_bind(vkdev, image, memory, 0 as uint64);
+    if (bind_result != vt.VK_SUCCESS) {
+        let vk_ext.GfxPfnFreeMemory fn_free = (*dev).ext.pfn_free_memory;
+        fn_free(vkdev, memory, nullptr);
+        let vk_ext.GfxPfnDestroyImage fn_destroy = (*dev).ext.pfn_destroy_image;
+        fn_destroy(vkdev, image, nullptr);
+        (*out).error_kind = map_creation_error(bind_result);
+        if ((*out).error_kind == GFX_ERR_UNKNOWN) {
+            (*out).error_kind = GFX_ERR_OUT_OF_MEMORY;
+        }
+        (*out).error_code = bind_result;
+        return (*out).error_kind;
+    }
+
+    (*out).image = image;
+    (*out).memory = memory;
+    (*out).size = alloc_size;
+    (*out).alignment = alignment;
+    (*out).memory_type_index = mem_type;
+    return GFX_ERR_NONE;
+}
+
+int32 function raw_allocate_staging(
+    borrow mut ptr GfxDeviceState dev,
+    uint64 size,
+    borrow mut ptr GfxRawAllocation out
+) {
+    return raw_allocate_buffer(
+        dev,
+        size,
+        vk_ext.GFX_VK_BUFFER_USAGE_TRANSFER_SRC_BIT | vk_ext.GFX_VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        false,
+        true,
+        true,
+        out
+    );
+}
+
+void function raw_destroy_buffer(
+    borrow mut ptr GfxDeviceState dev,
+    vt.VkBuffer buffer,
+    vt.VkDeviceMemory memory
+) {
+    if (buffer != nullptr) {
+        let vk_ext.GfxPfnDestroyBuffer fn_destroy = (*dev).ext.pfn_destroy_buffer;
+        fn_destroy((*dev).device, buffer, nullptr);
+    }
+    if (memory != nullptr) {
+        let vk_ext.GfxPfnFreeMemory fn_free = (*dev).ext.pfn_free_memory;
+        fn_free((*dev).device, memory, nullptr);
+    }
+}
+
+void function raw_destroy_image(
+    borrow mut ptr GfxDeviceState dev,
+    vt.VkImage image,
+    vt.VkDeviceMemory memory
+) {
+    if (image != nullptr) {
+        let vk_ext.GfxPfnDestroyImage fn_destroy = (*dev).ext.pfn_destroy_image;
+        fn_destroy((*dev).device, image, nullptr);
+    }
+    if (memory != nullptr) {
+        let vk_ext.GfxPfnFreeMemory fn_free = (*dev).ext.pfn_free_memory;
+        fn_free((*dev).device, memory, nullptr);
+    }
+}
+
+int32 function raw_alloc_command(
+    borrow mut ptr GfxDeviceState dev,
+    borrow mut ptr vt.VkCommandBuffer out_cmd
+) {
+    let vt.VkDevice vkdev = (*dev).device;
+    var ptr vk_ext.GfxVkCommandBufferAllocateInfo ai =
+        memory.allocate<vk_ext.GfxVkCommandBufferAllocateInfo>(
+            sizeof(vk_ext.GfxVkCommandBufferAllocateInfo)
+        );
+    if (ai == nullptr) {
+        return GFX_ERR_OUT_OF_MEMORY;
+    }
+    ai[0] = vk_ext.GfxVkCommandBufferAllocateInfo {
+        sType: vk_ext.GFX_VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        pNext: nullptr,
+        commandPool: (*dev).transfer_pool,
+        level: 0 as int32,
+        commandBufferCount: 1 as uint32
+    };
+    let vk_ext.GfxPfnAllocateCommandBuffers fn_alloc =
+        (*dev).ext.pfn_allocate_command_buffers;
+    @Nullable var vt.VkCommandBuffer cmd = nullptr;
+    let int32 alloc_result = fn_alloc(vkdev, ai, &cmd);
+    memory.deallocate(ai);
+    if (alloc_result != vt.VK_SUCCESS || cmd == nullptr) {
+        let int32 err = map_creation_error(alloc_result);
+        if (err == GFX_ERR_UNKNOWN) { return GFX_ERR_OUT_OF_MEMORY; }
+        return err;
+    }
+    var ptr vk_ext.GfxVkCommandBufferBeginInfo bi =
+        memory.allocate<vk_ext.GfxVkCommandBufferBeginInfo>(
+            sizeof(vk_ext.GfxVkCommandBufferBeginInfo)
+        );
+    if (bi == nullptr) {
+        var vt.VkCommandBuffer one = cmd;
+        let vk_ext.GfxPfnFreeCommandBuffers fn_free = (*dev).ext.pfn_free_command_buffers;
+        fn_free(vkdev, (*dev).transfer_pool, 1 as uint32, &one);
+        return GFX_ERR_OUT_OF_MEMORY;
+    }
+    bi[0] = vk_ext.GfxVkCommandBufferBeginInfo {
+        sType: vk_ext.GFX_VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        pNext: nullptr,
+        flags: vk_ext.GFX_VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+        pInheritanceInfo: nullptr
+    };
+    let vk_ext.GfxPfnBeginCommandBuffer fn_begin = (*dev).ext.pfn_begin_command_buffer;
+    let int32 begin_result = fn_begin(cmd, bi);
+    memory.deallocate(bi);
+    if (begin_result != vt.VK_SUCCESS) {
+        var vt.VkCommandBuffer one = cmd;
+        let vk_ext.GfxPfnFreeCommandBuffers fn_free = (*dev).ext.pfn_free_command_buffers;
+        fn_free(vkdev, (*dev).transfer_pool, 1 as uint32, &one);
+        let int32 err = map_creation_error(begin_result);
+        if (err == GFX_ERR_UNKNOWN) { return GFX_ERR_OUT_OF_MEMORY; }
+        return err;
+    }
+    out_cmd[0] = cmd;
+    return GFX_ERR_NONE;
+}
+
+void function raw_free_command(borrow mut ptr GfxDeviceState dev, vt.VkCommandBuffer cmd) {
+    if (cmd == nullptr) {
+        return;
+    }
+    var vt.VkCommandBuffer one = cmd;
+    let vk_ext.GfxPfnFreeCommandBuffers fn_free = (*dev).ext.pfn_free_command_buffers;
+    fn_free((*dev).device, (*dev).transfer_pool, 1 as uint32, &one);
+}
+
+int32 function raw_create_fence(
+    borrow mut ptr GfxDeviceState dev,
+    borrow mut ptr vt.VkFence out_fence
+) {
+    var ptr vk_ext.GfxVkFenceCreateInfo info =
+        memory.allocate<vk_ext.GfxVkFenceCreateInfo>(sizeof(vk_ext.GfxVkFenceCreateInfo));
+    if (info == nullptr) {
+        return GFX_ERR_OUT_OF_MEMORY;
+    }
+    info[0] = vk_ext.GfxVkFenceCreateInfo {
+        sType: vk_ext.GFX_VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+        pNext: nullptr,
+        flags: 0 as uint32
+    };
+    let vk_ext.GfxPfnCreateFence fn_create = (*dev).ext.pfn_create_fence;
+    @Nullable var vt.VkFence fence = nullptr;
+    let int32 create_result = fn_create((*dev).device, info, nullptr, &fence);
+    memory.deallocate(info);
+    if (create_result != vt.VK_SUCCESS || fence == nullptr) {
+        let int32 err = map_creation_error(create_result);
+        if (err == GFX_ERR_UNKNOWN) { return GFX_ERR_OUT_OF_MEMORY; }
+        return err;
+    }
+    out_fence[0] = fence;
+    return GFX_ERR_NONE;
+}
+
+void function raw_destroy_fence(borrow mut ptr GfxDeviceState dev, vt.VkFence fence) {
+    if (fence == nullptr) {
+        return;
+    }
+    let vk_ext.GfxPfnDestroyFence fn_destroy = (*dev).ext.pfn_destroy_fence;
+    fn_destroy((*dev).device, fence, nullptr);
+}
+
+// Waits for one fence. Returns GFX_ERR_NONE when signaled, GFX_ERR_TIMEOUT when
+// the wait timed out, or a mapped error.
+int32 function raw_wait_fence(borrow mut ptr GfxDeviceState dev, vt.VkFence fence, uint64 timeout) {
+    var vt.VkFence one = fence;
+    let vk_ext.GfxPfnWaitForFences fn_wait = (*dev).ext.pfn_wait_for_fences;
+    let int32 wait_result = fn_wait(
+        (*dev).device, 1 as uint32, &one, 1 as uint32, timeout
+    );
+    if (wait_result == vt.VK_SUCCESS) {
+        return GFX_ERR_NONE;
+    }
+    if (wait_result == vt.VK_TIMEOUT) {
+        return GFX_ERR_TIMEOUT;
+    }
+    let int32 err = map_creation_error(wait_result);
+    if (err == GFX_ERR_UNKNOWN) { return GFX_ERR_DEVICE_LOST; }
+    return err;
+}
+
+bool function raw_fence_signaled(borrow mut ptr GfxDeviceState dev, vt.VkFence fence) {
+    let vk_ext.GfxPfnGetFenceStatus fn_status = (*dev).ext.pfn_get_fence_status;
+    return fn_status((*dev).device, fence) == vt.VK_SUCCESS;
+}
+
+int32 function raw_submit_command(
+    borrow mut ptr GfxDeviceState dev,
+    vt.VkCommandBuffer cmd,
+    vt.VkFence fence
+) {
+    var ptr vk_ext.GfxVkSubmitInfo info =
+        memory.allocate<vk_ext.GfxVkSubmitInfo>(sizeof(vk_ext.GfxVkSubmitInfo));
+    if (info == nullptr) {
+        return GFX_ERR_OUT_OF_MEMORY;
+    }
+    var vt.VkCommandBuffer one = cmd;
+    info[0] = vk_ext.GfxVkSubmitInfo {
+        sType: vk_ext.GFX_VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        pNext: nullptr,
+        waitSemaphoreCount: 0 as uint32,
+        pWaitSemaphores: nullptr,
+        pWaitDstStageMask: nullptr,
+        commandBufferCount: 1 as uint32,
+        pCommandBuffers: &one,
+        signalSemaphoreCount: 0 as uint32,
+        pSignalSemaphores: nullptr
+    };
+    let vk_ext.GfxPfnQueueSubmit fn_submit = (*dev).ext.pfn_queue_submit;
+    let int32 submit_result = fn_submit((*dev).graphics_queue, 1 as uint32, info, fence);
+    memory.deallocate(info);
+    if (submit_result != vt.VK_SUCCESS) {
+        let int32 err = map_creation_error(submit_result);
+        if (err == GFX_ERR_UNKNOWN) { return GFX_ERR_DEVICE_LOST; }
+        return err;
+    }
+    return GFX_ERR_NONE;
+}
+
+void function raw_buffer_barrier(
+    borrow mut ptr GfxDeviceState dev,
+    vt.VkCommandBuffer cmd,
+    vt.VkBuffer buffer,
+    uint32 src_access,
+    uint32 dst_access,
+    uint32 src_stage,
+    uint32 dst_stage
+) {
+    var ptr vk_ext.GfxVkBufferMemoryBarrier barrier =
+        memory.allocate<vk_ext.GfxVkBufferMemoryBarrier>(
+            sizeof(vk_ext.GfxVkBufferMemoryBarrier)
+        );
+    if (barrier == nullptr) {
+        return;
+    }
+    barrier[0] = vk_ext.GfxVkBufferMemoryBarrier {
+        sType: vk_ext.GFX_VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+        pNext: nullptr,
+        srcAccessMask: src_access,
+        dstAccessMask: dst_access,
+        srcQueueFamilyIndex: vk_ext.GFX_VK_QUEUE_FAMILY_IGNORED,
+        dstQueueFamilyIndex: vk_ext.GFX_VK_QUEUE_FAMILY_IGNORED,
+        buffer: buffer,
+        offset: 0 as uint64,
+        size: 0xFFFFFFFFFFFFFFFF as uint64
+    };
+    let vk_ext.GfxPfnCmdPipelineBarrier fn_barrier = (*dev).ext.pfn_cmd_pipeline_barrier;
+    fn_barrier(
+        cmd, src_stage, dst_stage, 0 as uint32,
+        0 as uint32, nullptr,
+        1 as uint32, barrier,
+        0 as uint32, nullptr
+    );
+    memory.deallocate(barrier);
+}
+
+void function raw_image_barrier(
+    borrow mut ptr GfxDeviceState dev,
+    vt.VkCommandBuffer cmd,
+    vt.VkImage image,
+    uint32 aspect,
+    int32 old_layout,
+    int32 new_layout,
+    uint32 src_access,
+    uint32 dst_access,
+    uint32 src_stage,
+    uint32 dst_stage
+) {
+    var ptr vk_ext.GfxVkImageMemoryBarrier barrier =
+        memory.allocate<vk_ext.GfxVkImageMemoryBarrier>(
+            sizeof(vk_ext.GfxVkImageMemoryBarrier)
+        );
+    if (barrier == nullptr) {
+        return;
+    }
+    barrier[0] = vk_ext.GfxVkImageMemoryBarrier {
+        sType: vk_ext.GFX_VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        pNext: nullptr,
+        srcAccessMask: src_access,
+        dstAccessMask: dst_access,
+        oldLayout: old_layout,
+        newLayout: new_layout,
+        srcQueueFamilyIndex: vk_ext.GFX_VK_QUEUE_FAMILY_IGNORED,
+        dstQueueFamilyIndex: vk_ext.GFX_VK_QUEUE_FAMILY_IGNORED,
+        image: image,
+        subresourceRange: vk_ext.GfxVkImageSubresourceRange {
+            aspectMask: aspect,
+            baseMipLevel: 0 as uint32,
+            levelCount: vk_ext.GFX_VK_REMAINING_MIP_LEVELS,
+            baseArrayLayer: 0 as uint32,
+            layerCount: 1 as uint32
+        }
+    };
+    let vk_ext.GfxPfnCmdPipelineBarrier fn_barrier = (*dev).ext.pfn_cmd_pipeline_barrier;
+    fn_barrier(
+        cmd, src_stage, dst_stage, 0 as uint32,
+        0 as uint32, nullptr,
+        0 as uint32, nullptr,
+        1 as uint32, barrier
+    );
+    memory.deallocate(barrier);
+}
+
+// ---------------------------------------------------------------------------
+// Byte copy helpers
+// ---------------------------------------------------------------------------
+
+GfxRawAllocation function empty_raw_allocation() {
+    return GfxRawAllocation {
+        buffer: nullptr,
+        image: nullptr,
+        memory: nullptr,
+        size: 0 as uint64,
+        alignment: 0 as uint64,
+        memory_type_index: (0 - 1) as int32,
+        error_kind: GFX_ERR_NONE,
+        error_code: 0 as int32,
+        mapped: nullptr
+    };
+}
+
+void function read_bytes_at(
+    borrow mut ptr uint8 dst,
+    borrow ptr uint8 src,
+    uint64 src_offset,
+    uint64 count
+) {
+    var uint64 i = 0 as uint64;
+    while (i < count) {
+        dst[i as int] = src[(src_offset + i) as int];
+        i = i + (1 as uint64);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Format and usage mapping
+// ---------------------------------------------------------------------------
+
+int32 function image_format_vk(int32 format) {
+    if (format == GFX_IMAGE_FORMAT_RGBA8_UNORM) {
+        return vk_ext.GFX_VK_FORMAT_R8G8B8A8_UNORM;
+    }
+    if (format == GFX_IMAGE_FORMAT_RGBA8_SRGB) {
+        return vk_ext.GFX_VK_FORMAT_R8G8B8A8_SRGB;
+    }
+    if (format == GFX_IMAGE_FORMAT_BGRA8_UNORM) {
+        return vk_ext.GFX_VK_FORMAT_B8G8R8A8_UNORM;
+    }
+    if (format == GFX_IMAGE_FORMAT_BGRA8_SRGB) {
+        return vk_ext.GFX_VK_FORMAT_B8G8R8A8_SRGB;
+    }
+    if (format == GFX_IMAGE_FORMAT_RGBA32_FLOAT) {
+        return vk_ext.GFX_VK_FORMAT_R32G32B32A32_SFLOAT;
+    }
+    if (format == GFX_IMAGE_FORMAT_DEPTH32_FLOAT) {
+        return vk_ext.GFX_VK_FORMAT_D32_SFLOAT;
+    }
+    return (0 - 1) as int32;
+}
+
+int32 function image_format_bytes_per_pixel(int32 format) {
+    if (format == GFX_IMAGE_FORMAT_RGBA32_FLOAT) {
+        return 16 as int32;
+    }
+    return 4 as int32;
+}
+
+bool function image_format_is_depth(int32 format) {
+    return format == GFX_IMAGE_FORMAT_DEPTH32_FLOAT;
+}
+
+uint32 function image_format_aspect(int32 format) {
+    if (image_format_is_depth(format)) {
+        return vk_ext.GFX_VK_IMAGE_ASPECT_DEPTH_BIT;
+    }
+    return vk_ext.GFX_VK_IMAGE_ASPECT_COLOR_BIT;
+}
+
+uint32 function image_format_usage(int32 format) {
+    var uint32 usage =
+        vk_ext.GFX_VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+        vk_ext.GFX_VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+        vk_ext.GFX_VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (image_format_is_depth(format)) {
+        usage = usage | vk_ext.GFX_VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    } else {
+        usage = usage | vk_ext.GFX_VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    }
+    return usage;
+}
+
+int32 function max_mip_levels_for(int32 width, int32 height) {
+    var int32 dim = width;
+    if (height > dim) {
+        dim = height;
+    }
+    var int32 levels = 1 as int32;
+    while (dim > (1 as int32)) {
+        dim = dim / (2 as int32);
+        levels = levels + (1 as int32);
+    }
+    return levels;
+}
+
+uint32 function buffer_usage_for_kind(int32 kind) {
+    let uint32 transfer =
+        vk_ext.GFX_VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+        vk_ext.GFX_VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (kind == GFX_BUFFER_KIND_VERTEX) {
+        return vk_ext.GFX_VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | transfer;
+    }
+    if (kind == GFX_BUFFER_KIND_INDEX) {
+        return vk_ext.GFX_VK_BUFFER_USAGE_INDEX_BUFFER_BIT | transfer;
+    }
+    if (kind == GFX_BUFFER_KIND_UNIFORM) {
+        return vk_ext.GFX_VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | transfer;
+    }
+    if (kind == GFX_BUFFER_KIND_STORAGE) {
+        return vk_ext.GFX_VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | transfer;
+    }
+    return transfer;
+}
+

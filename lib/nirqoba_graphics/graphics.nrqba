@@ -174,6 +174,182 @@ public struct DeviceInfo {
 }
 
 // ---------------------------------------------------------------------------
+// GPU resources: buffers, images, image views, and samplers
+// ---------------------------------------------------------------------------
+// Descriptions are plain values; the corresponding objects are created through
+// Device. All handles own their state, release it through destroy() (which is
+// idempotent and also called from Drop), and must be destroyed before the
+// Device that created them. Destroying a resource whose transfer work is still
+// in flight invalidates the handle immediately and defers native destruction
+// until the completion fence has been verified.
+
+public enum BufferKind {
+    Vertex,
+    Index,
+    Uniform,
+    Storage,
+    Staging
+}
+
+public enum ImageFormat {
+    Rgba8Unorm,
+    Rgba8Srgb,
+    Bgra8Unorm,
+    Bgra8Srgb,
+    Rgba32Float,
+    Depth32Float
+}
+
+public enum Filter {
+    Nearest,
+    Linear
+}
+
+public enum AddressMode {
+    Repeat,
+    MirroredRepeat,
+    ClampToEdge,
+    ClampToBorder
+}
+
+public struct BufferDesc {
+    public uint64 size;
+    public BufferKind kind;
+    public bool host_visible;
+}
+
+public struct ImageDesc {
+    public int32 width;
+    public int32 height;
+    public int32 mip_levels;
+    public ImageFormat format;
+}
+
+public struct SamplerDesc {
+    public Filter min_filter;
+    public Filter mag_filter;
+    public AddressMode address_u;
+    public AddressMode address_v;
+    public AddressMode address_w;
+    public bool anisotropy_enable;
+    public float max_anisotropy;
+}
+
+// Device-wide resource accounting. allocated_bytes counts live resource
+// allocations; deferred_bytes counts retired allocations whose completion is
+// still pending; total_allocated_bytes is cumulative user-resource bytes.
+// allocation_count tracks buffer and image allocations; live_* include every
+// live resource handle. Internal staging allocations are not counted.
+public struct ResourceStats {
+    public int64 live_buffers;
+    public int64 live_images;
+    public int64 live_image_views;
+    public int64 live_samplers;
+    public int64 allocation_count;
+    public uint64 allocated_bytes;
+    public uint64 deferred_bytes;
+    public uint64 total_allocated_bytes;
+}
+
+public BufferDesc function buffer_desc(uint64 size, BufferKind kind, bool host_visible) {
+    return BufferDesc { size: size, kind: kind, host_visible: host_visible };
+}
+
+public ImageDesc function image_desc(
+    int32 width,
+    int32 height,
+    int32 mip_levels,
+    ImageFormat format
+) {
+    return ImageDesc {
+        width: width,
+        height: height,
+        mip_levels: mip_levels,
+        format: format
+    };
+}
+
+public SamplerDesc function sampler_desc(
+    Filter min_filter,
+    Filter mag_filter,
+    AddressMode address_u,
+    AddressMode address_v,
+    AddressMode address_w,
+    bool anisotropy_enable,
+    float max_anisotropy
+) {
+    return SamplerDesc {
+        min_filter: min_filter,
+        mag_filter: mag_filter,
+        address_u: address_u,
+        address_v: address_v,
+        address_w: address_w,
+        anisotropy_enable: anisotropy_enable,
+        max_anisotropy: max_anisotropy
+    };
+}
+
+public SamplerDesc function default_sampler_desc() {
+    return sampler_desc(
+        Filter.Linear,
+        Filter.Linear,
+        AddressMode.Repeat,
+        AddressMode.Repeat,
+        AddressMode.Repeat,
+        false,
+        1.0 as float
+    );
+}
+
+public ResourceStats function empty_resource_stats() {
+    return ResourceStats {
+        live_buffers: 0 as int64,
+        live_images: 0 as int64,
+        live_image_views: 0 as int64,
+        live_samplers: 0 as int64,
+        allocation_count: 0 as int64,
+        allocated_bytes: 0 as uint64,
+        deferred_bytes: 0 as uint64,
+        total_allocated_bytes: 0 as uint64
+    };
+}
+
+BufferKind function buffer_kind_from_internal(int32 value) {
+    if (value == internal.GFX_BUFFER_KIND_INDEX) {
+        return BufferKind.Index;
+    }
+    if (value == internal.GFX_BUFFER_KIND_UNIFORM) {
+        return BufferKind.Uniform;
+    }
+    if (value == internal.GFX_BUFFER_KIND_STORAGE) {
+        return BufferKind.Storage;
+    }
+    if (value == internal.GFX_BUFFER_KIND_STAGING) {
+        return BufferKind.Staging;
+    }
+    return BufferKind.Vertex;
+}
+
+ImageFormat function image_format_from_internal(int32 value) {
+    if (value == internal.GFX_IMAGE_FORMAT_RGBA8_SRGB) {
+        return ImageFormat.Rgba8Srgb;
+    }
+    if (value == internal.GFX_IMAGE_FORMAT_BGRA8_UNORM) {
+        return ImageFormat.Bgra8Unorm;
+    }
+    if (value == internal.GFX_IMAGE_FORMAT_BGRA8_SRGB) {
+        return ImageFormat.Bgra8Srgb;
+    }
+    if (value == internal.GFX_IMAGE_FORMAT_RGBA32_FLOAT) {
+        return ImageFormat.Rgba32Float;
+    }
+    if (value == internal.GFX_IMAGE_FORMAT_DEPTH32_FLOAT) {
+        return ImageFormat.Depth32Float;
+    }
+    return ImageFormat.Rgba8Unorm;
+}
+
+// ---------------------------------------------------------------------------
 // Naming conventions
 // ---------------------------------------------------------------------------
 // Types and enum variants use PascalCase. Functions, methods, fields, and local

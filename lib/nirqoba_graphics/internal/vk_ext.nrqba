@@ -265,6 +265,521 @@ public GfxPfnEnumerateInstanceExtensionProperties function load_enumerate_instan
     return raw as GfxPfnEnumerateInstanceExtensionProperties;
 }
 
+// ---------------------------------------------------------------------------
+// Resource, memory, and transfer ABI (Phase 3)
+// ---------------------------------------------------------------------------
+
+public const int32 GFX_VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO = 5;
+public const int32 GFX_VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO = 12;
+public const int32 GFX_VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO = 14;
+public const int32 GFX_VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO = 15;
+public const int32 GFX_VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO = 39;
+public const int32 GFX_VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO = 40;
+public const int32 GFX_VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO = 42;
+public const int32 GFX_VK_STRUCTURE_TYPE_SUBMIT_INFO = 4;
+public const int32 GFX_VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER = 44;
+public const int32 GFX_VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER = 45;
+public const int32 GFX_VK_STRUCTURE_TYPE_FENCE_CREATE_INFO = 8;
+public const int32 GFX_VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO = 31;
+
+public const int32 GFX_VK_FORMAT_R8G8B8A8_UNORM = 37;
+public const int32 GFX_VK_FORMAT_R8G8B8A8_SRGB = 43;
+public const int32 GFX_VK_FORMAT_B8G8R8A8_UNORM = 44;
+public const int32 GFX_VK_FORMAT_B8G8R8A8_SRGB = 50;
+public const int32 GFX_VK_FORMAT_R32G32B32A32_SFLOAT = 109;
+public const int32 GFX_VK_FORMAT_D32_SFLOAT = 126;
+
+public const uint32 GFX_VK_BUFFER_USAGE_TRANSFER_SRC_BIT = 0x00000001;
+public const uint32 GFX_VK_BUFFER_USAGE_TRANSFER_DST_BIT = 0x00000002;
+public const uint32 GFX_VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT = 0x00000010;
+public const uint32 GFX_VK_BUFFER_USAGE_STORAGE_BUFFER_BIT = 0x00000020;
+public const uint32 GFX_VK_BUFFER_USAGE_INDEX_BUFFER_BIT = 0x00000040;
+public const uint32 GFX_VK_BUFFER_USAGE_VERTEX_BUFFER_BIT = 0x00000080;
+
+public const uint32 GFX_VK_IMAGE_USAGE_TRANSFER_SRC_BIT = 0x00000001;
+public const uint32 GFX_VK_IMAGE_USAGE_TRANSFER_DST_BIT = 0x00000002;
+public const uint32 GFX_VK_IMAGE_USAGE_SAMPLED_BIT = 0x00000004;
+public const uint32 GFX_VK_IMAGE_USAGE_STORAGE_BIT = 0x00000008;
+public const uint32 GFX_VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT = 0x00000010;
+public const uint32 GFX_VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT = 0x00000020;
+
+public const uint32 GFX_VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT = 0x00000001;
+public const uint32 GFX_VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 0x00000002;
+public const uint32 GFX_VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 0x00000004;
+
+public const int32 GFX_VK_IMAGE_TYPE_2D = 1;
+public const int32 GFX_VK_IMAGE_TILING_OPTIMAL = 0;
+public const uint32 GFX_VK_SAMPLE_COUNT_1_BIT = 0x00000001;
+public const int32 GFX_VK_SHARING_MODE_EXCLUSIVE = 0;
+
+public const int32 GFX_VK_IMAGE_LAYOUT_UNDEFINED = 0;
+public const int32 GFX_VK_IMAGE_LAYOUT_GENERAL = 1;
+public const int32 GFX_VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL = 5;
+public const int32 GFX_VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL = 6;
+public const int32 GFX_VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL = 7;
+public const int32 GFX_VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL = 3;
+
+public const uint32 GFX_VK_IMAGE_ASPECT_COLOR_BIT = 0x00000001;
+public const uint32 GFX_VK_IMAGE_ASPECT_DEPTH_BIT = 0x00000002;
+
+public const int32 GFX_VK_FILTER_NEAREST = 0;
+public const int32 GFX_VK_FILTER_LINEAR = 1;
+public const int32 GFX_VK_SAMPLER_MIPMAP_MODE_NEAREST = 0;
+public const int32 GFX_VK_SAMPLER_MIPMAP_MODE_LINEAR = 1;
+public const int32 GFX_VK_SAMPLER_ADDRESS_MODE_REPEAT = 0;
+public const int32 GFX_VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT = 1;
+public const int32 GFX_VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE = 2;
+public const int32 GFX_VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER = 3;
+public const int32 GFX_VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK = 2;
+
+public const uint32 GFX_VK_COMMAND_POOL_CREATE_TRANSIENT_BIT = 0x00000001;
+public const uint32 GFX_VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT = 0x00000001;
+public const uint32 GFX_VK_FENCE_CREATE_SIGNALED_BIT = 0x00000001;
+
+public const uint32 GFX_VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT = 0x00000001;
+public const uint32 GFX_VK_PIPELINE_STAGE_TRANSFER_BIT = 0x00001000;
+public const uint32 GFX_VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT = 0x00002000;
+public const uint32 GFX_VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT = 0x00000080;
+public const uint32 GFX_VK_PIPELINE_STAGE_HOST_BIT = 0x00004000;
+public const uint32 GFX_VK_PIPELINE_STAGE_ALL_COMMANDS_BIT = 0x00010000;
+public const uint32 GFX_VK_ACCESS_MEMORY_READ_BIT = 0x00008000;
+
+public const uint32 GFX_VK_ACCESS_TRANSFER_READ_BIT = 0x00000800;
+public const uint32 GFX_VK_ACCESS_TRANSFER_WRITE_BIT = 0x00001000;
+public const uint32 GFX_VK_ACCESS_SHADER_READ_BIT = 0x00000020;
+public const uint32 GFX_VK_ACCESS_HOST_READ_BIT = 0x00002000;
+public const uint32 GFX_VK_ACCESS_HOST_WRITE_BIT = 0x00004000;
+public const int32 GFX_VK_IMAGE_VIEW_TYPE_2D = 1;
+public const uint32 GFX_VK_ACCESS_MEMORY_WRITE_BIT = 0x00010000;
+
+public const uint32 GFX_VK_REMAINING_MIP_LEVELS = 0xFFFFFFFF;
+public const uint32 GFX_VK_QUEUE_FAMILY_IGNORED = 0xFFFFFFFF;
+
+public type GfxVkSampler = ptr void;
+
+@repr(C)
+public struct GfxVkBufferCreateInfo {
+    public int32 sType;
+    public ptr void pNext;
+    public uint32 flags;
+    public uint64 size;
+    public uint32 usage;
+    public int32 sharingMode;
+    public uint32 queueFamilyIndexCount;
+    public ptr uint32 pQueueFamilyIndices;
+}
+
+@repr(C)
+public struct GfxVkMemoryRequirements {
+    public uint64 size;
+    public uint64 alignment;
+    public uint32 memoryTypeBits;
+}
+
+@repr(C)
+public struct GfxVkMemoryAllocateInfo {
+    public int32 sType;
+    public ptr void pNext;
+    public uint64 allocationSize;
+    public uint32 memoryTypeIndex;
+}
+
+@repr(C)
+public struct GfxVkOffset3D {
+    public int32 x;
+    public int32 y;
+    public int32 z;
+}
+
+@repr(C)
+public struct GfxVkExtent3D {
+    public uint32 width;
+    public uint32 height;
+    public uint32 depth;
+}
+
+@repr(C)
+public struct GfxVkImageCreateInfo {
+    public int32 sType;
+    public ptr void pNext;
+    public uint32 flags;
+    public int32 imageType;
+    public int32 format;
+    public GfxVkExtent3D extent;
+    public uint32 mipLevels;
+    public uint32 arrayLayers;
+    public uint32 samples;
+    public int32 tiling;
+    public uint32 usage;
+    public int32 sharingMode;
+    public uint32 queueFamilyIndexCount;
+    public ptr uint32 pQueueFamilyIndices;
+    public int32 initialLayout;
+}
+
+@repr(C)
+public struct GfxVkComponentMapping {
+    public int32 r;
+    public int32 g;
+    public int32 b;
+    public int32 a;
+}
+
+@repr(C)
+public struct GfxVkImageSubresourceRange {
+    public uint32 aspectMask;
+    public uint32 baseMipLevel;
+    public uint32 levelCount;
+    public uint32 baseArrayLayer;
+    public uint32 layerCount;
+}
+
+@repr(C)
+public struct GfxVkImageViewCreateInfo {
+    public int32 sType;
+    public ptr void pNext;
+    public uint32 flags;
+    public vt.VkImage image;
+    public int32 viewType;
+    public int32 format;
+    public GfxVkComponentMapping components;
+    public GfxVkImageSubresourceRange subresourceRange;
+}
+
+@repr(C)
+public struct GfxVkSamplerCreateInfo {
+    public int32 sType;
+    public ptr void pNext;
+    public uint32 flags;
+    public int32 magFilter;
+    public int32 minFilter;
+    public int32 mipmapMode;
+    public int32 addressModeU;
+    public int32 addressModeV;
+    public int32 addressModeW;
+    public float mipLodBias;
+    public uint32 anisotropyEnable;
+    public float maxAnisotropy;
+    public uint32 compareEnable;
+    public int32 compareOp;
+    public float minLod;
+    public float maxLod;
+    public int32 borderColor;
+    public uint32 unnormalizedCoordinates;
+}
+
+@repr(C)
+public struct GfxVkImageSubresourceLayers {
+    public uint32 aspectMask;
+    public uint32 mipLevel;
+    public uint32 baseArrayLayer;
+    public uint32 layerCount;
+}
+
+@repr(C)
+public struct GfxVkBufferImageCopy {
+    public uint64 bufferOffset;
+    public uint32 bufferRowLength;
+    public uint32 bufferImageHeight;
+    public GfxVkImageSubresourceLayers imageSubresource;
+    public GfxVkOffset3D imageOffset;
+    public GfxVkExtent3D imageExtent;
+}
+
+@repr(C)
+public struct GfxVkBufferCopy {
+    public uint64 srcOffset;
+    public uint64 dstOffset;
+    public uint64 size;
+}
+
+@repr(C)
+public struct GfxVkCommandPoolCreateInfo {
+    public int32 sType;
+    public ptr void pNext;
+    public uint32 flags;
+    public uint32 queueFamilyIndex;
+}
+
+@repr(C)
+public struct GfxVkCommandBufferAllocateInfo {
+    public int32 sType;
+    public ptr void pNext;
+    public vt.VkCommandPool commandPool;
+    public int32 level;
+    public uint32 commandBufferCount;
+}
+
+@repr(C)
+public struct GfxVkCommandBufferBeginInfo {
+    public int32 sType;
+    public ptr void pNext;
+    public uint32 flags;
+    public ptr void pInheritanceInfo;
+}
+
+@repr(C)
+public struct GfxVkSubmitInfo {
+    public int32 sType;
+    public ptr void pNext;
+    public uint32 waitSemaphoreCount;
+    public ptr vt.VkSemaphore pWaitSemaphores;
+    public ptr uint32 pWaitDstStageMask;
+    public uint32 commandBufferCount;
+    public ptr vt.VkCommandBuffer pCommandBuffers;
+    public uint32 signalSemaphoreCount;
+    public ptr vt.VkSemaphore pSignalSemaphores;
+}
+
+@repr(C)
+public struct GfxVkFenceCreateInfo {
+    public int32 sType;
+    public ptr void pNext;
+    public uint32 flags;
+}
+
+@repr(C)
+public struct GfxVkImageMemoryBarrier {
+    public int32 sType;
+    public ptr void pNext;
+    public uint32 srcAccessMask;
+    public uint32 dstAccessMask;
+    public int32 oldLayout;
+    public int32 newLayout;
+    public uint32 srcQueueFamilyIndex;
+    public uint32 dstQueueFamilyIndex;
+    public vt.VkImage image;
+    public GfxVkImageSubresourceRange subresourceRange;
+}
+
+@repr(C)
+public struct GfxVkBufferMemoryBarrier {
+    public int32 sType;
+    public ptr void pNext;
+    public uint32 srcAccessMask;
+    public uint32 dstAccessMask;
+    public uint32 srcQueueFamilyIndex;
+    public uint32 dstQueueFamilyIndex;
+    public vt.VkBuffer buffer;
+    public uint64 offset;
+    public uint64 size;
+}
+
+public type GfxPfnCreateBuffer = ptr fn(
+    vt.VkDevice, ptr GfxVkBufferCreateInfo, ptr void, ptr vt.VkBuffer
+) -> int32;
+
+public type GfxPfnDestroyBuffer = ptr fn(vt.VkDevice, vt.VkBuffer, ptr void) -> void;
+
+public type GfxPfnGetBufferMemoryRequirements = ptr fn(
+    vt.VkDevice, vt.VkBuffer, ptr GfxVkMemoryRequirements
+) -> void;
+
+public type GfxPfnBindBufferMemory = ptr fn(
+    vt.VkDevice, vt.VkBuffer, vt.VkDeviceMemory, uint64
+) -> int32;
+
+public type GfxPfnCreateImage = ptr fn(
+    vt.VkDevice, ptr GfxVkImageCreateInfo, ptr void, ptr vt.VkImage
+) -> int32;
+
+public type GfxPfnDestroyImage = ptr fn(vt.VkDevice, vt.VkImage, ptr void) -> void;
+
+public type GfxPfnGetImageMemoryRequirements = ptr fn(
+    vt.VkDevice, vt.VkImage, ptr GfxVkMemoryRequirements
+) -> void;
+
+public type GfxPfnBindImageMemory = ptr fn(
+    vt.VkDevice, vt.VkImage, vt.VkDeviceMemory, uint64
+) -> int32;
+
+public type GfxPfnCreateImageView = ptr fn(
+    vt.VkDevice, ptr GfxVkImageViewCreateInfo, ptr void, ptr vt.VkImageView
+) -> int32;
+
+public type GfxPfnDestroyImageView = ptr fn(vt.VkDevice, vt.VkImageView, ptr void) -> void;
+
+public type GfxPfnCreateSampler = ptr fn(
+    vt.VkDevice, ptr GfxVkSamplerCreateInfo, ptr void, ptr GfxVkSampler
+) -> int32;
+
+public type GfxPfnDestroySampler = ptr fn(vt.VkDevice, GfxVkSampler, ptr void) -> void;
+
+public type GfxPfnAllocateMemory = ptr fn(
+    vt.VkDevice, ptr GfxVkMemoryAllocateInfo, ptr void, ptr vt.VkDeviceMemory
+) -> int32;
+
+public type GfxPfnFreeMemory = ptr fn(vt.VkDevice, vt.VkDeviceMemory, ptr void) -> void;
+
+// `ppData` is the address of a `ptr void` local.
+public type GfxPfnMapMemory = ptr fn(
+    vt.VkDevice, vt.VkDeviceMemory, uint64, uint64, uint32, ptr void
+) -> int32;
+
+public type GfxPfnUnmapMemory = ptr fn(vt.VkDevice, vt.VkDeviceMemory) -> void;
+
+public type GfxPfnCreateCommandPool = ptr fn(
+    vt.VkDevice, ptr GfxVkCommandPoolCreateInfo, ptr void, ptr vt.VkCommandPool
+) -> int32;
+
+public type GfxPfnDestroyCommandPool = ptr fn(vt.VkDevice, vt.VkCommandPool, ptr void) -> void;
+
+public type GfxPfnAllocateCommandBuffers = ptr fn(
+    vt.VkDevice, ptr GfxVkCommandBufferAllocateInfo, ptr vt.VkCommandBuffer
+) -> int32;
+
+public type GfxPfnFreeCommandBuffers = ptr fn(
+    vt.VkDevice, vt.VkCommandPool, uint32, ptr vt.VkCommandBuffer
+) -> void;
+
+public type GfxPfnBeginCommandBuffer = ptr fn(
+    vt.VkCommandBuffer, ptr GfxVkCommandBufferBeginInfo
+) -> int32;
+
+public type GfxPfnEndCommandBuffer = ptr fn(vt.VkCommandBuffer) -> int32;
+
+public type GfxPfnCmdCopyBuffer = ptr fn(
+    vt.VkCommandBuffer, vt.VkBuffer, vt.VkBuffer, uint32, ptr GfxVkBufferCopy
+) -> void;
+
+public type GfxPfnCmdCopyBufferToImage = ptr fn(
+    vt.VkCommandBuffer, vt.VkBuffer, vt.VkImage, int32, uint32, ptr GfxVkBufferImageCopy
+) -> void;
+
+public type GfxPfnCmdCopyImageToBuffer = ptr fn(
+    vt.VkCommandBuffer, vt.VkImage, int32, vt.VkBuffer, uint32, ptr GfxVkBufferImageCopy
+) -> void;
+
+public type GfxPfnCmdPipelineBarrier = ptr fn(
+    vt.VkCommandBuffer,
+    uint32, uint32, uint32,
+    uint32, ptr void,
+    uint32, ptr GfxVkBufferMemoryBarrier,
+    uint32, ptr GfxVkImageMemoryBarrier
+) -> void;
+
+public type GfxPfnQueueSubmit = ptr fn(
+    vt.VkQueue, uint32, ptr GfxVkSubmitInfo, vt.VkFence
+) -> int32;
+
+public type GfxPfnCreateFence = ptr fn(
+    vt.VkDevice, ptr GfxVkFenceCreateInfo, ptr void, ptr vt.VkFence
+) -> int32;
+
+public type GfxPfnDestroyFence = ptr fn(vt.VkDevice, vt.VkFence, ptr void) -> void;
+
+public type GfxPfnWaitForFences = ptr fn(
+    vt.VkDevice, uint32, ptr vt.VkFence, uint32, uint64
+) -> int32;
+
+public type GfxPfnGetFenceStatus = ptr fn(vt.VkDevice, vt.VkFence) -> int32;
+
+// Device-level entry points beyond `vulkan.VulkanDevice`, loaded through
+// `vkGetDeviceProcAddr`.
+public class GfxVkDeviceExt {
+    public GfxPfnCreateBuffer pfn_create_buffer;
+    public GfxPfnDestroyBuffer pfn_destroy_buffer;
+    public GfxPfnGetBufferMemoryRequirements pfn_get_buffer_memory_requirements;
+    public GfxPfnBindBufferMemory pfn_bind_buffer_memory;
+    public GfxPfnCreateImage pfn_create_image;
+    public GfxPfnDestroyImage pfn_destroy_image;
+    public GfxPfnGetImageMemoryRequirements pfn_get_image_memory_requirements;
+    public GfxPfnBindImageMemory pfn_bind_image_memory;
+    public GfxPfnCreateImageView pfn_create_image_view;
+    public GfxPfnDestroyImageView pfn_destroy_image_view;
+    public GfxPfnCreateSampler pfn_create_sampler;
+    public GfxPfnDestroySampler pfn_destroy_sampler;
+    public GfxPfnAllocateMemory pfn_allocate_memory;
+    public GfxPfnFreeMemory pfn_free_memory;
+    public GfxPfnMapMemory pfn_map_memory;
+    public GfxPfnUnmapMemory pfn_unmap_memory;
+    public GfxPfnCreateCommandPool pfn_create_command_pool;
+    public GfxPfnDestroyCommandPool pfn_destroy_command_pool;
+    public GfxPfnAllocateCommandBuffers pfn_allocate_command_buffers;
+    public GfxPfnFreeCommandBuffers pfn_free_command_buffers;
+    public GfxPfnBeginCommandBuffer pfn_begin_command_buffer;
+    public GfxPfnEndCommandBuffer pfn_end_command_buffer;
+    public GfxPfnCmdCopyBuffer pfn_cmd_copy_buffer;
+    public GfxPfnCmdCopyBufferToImage pfn_cmd_copy_buffer_to_image;
+    public GfxPfnCmdCopyImageToBuffer pfn_cmd_copy_image_to_buffer;
+    public GfxPfnCmdPipelineBarrier pfn_cmd_pipeline_barrier;
+    public GfxPfnQueueSubmit pfn_queue_submit;
+    public GfxPfnCreateFence pfn_create_fence;
+    public GfxPfnDestroyFence pfn_destroy_fence;
+    public GfxPfnWaitForFences pfn_wait_for_fences;
+    public GfxPfnGetFenceStatus pfn_get_fence_status;
+
+    public static function load(vt.VkDevice dev) -> GfxVkDeviceExt {
+        return GfxVkDeviceExt {
+            pfn_create_buffer:
+                vk.vkGetDeviceProcAddr(dev, "vkCreateBuffer") as GfxPfnCreateBuffer,
+            pfn_destroy_buffer:
+                vk.vkGetDeviceProcAddr(dev, "vkDestroyBuffer") as GfxPfnDestroyBuffer,
+            pfn_get_buffer_memory_requirements:
+                vk.vkGetDeviceProcAddr(dev, "vkGetBufferMemoryRequirements")
+                    as GfxPfnGetBufferMemoryRequirements,
+            pfn_bind_buffer_memory:
+                vk.vkGetDeviceProcAddr(dev, "vkBindBufferMemory") as GfxPfnBindBufferMemory,
+            pfn_create_image:
+                vk.vkGetDeviceProcAddr(dev, "vkCreateImage") as GfxPfnCreateImage,
+            pfn_destroy_image:
+                vk.vkGetDeviceProcAddr(dev, "vkDestroyImage") as GfxPfnDestroyImage,
+            pfn_get_image_memory_requirements:
+                vk.vkGetDeviceProcAddr(dev, "vkGetImageMemoryRequirements")
+                    as GfxPfnGetImageMemoryRequirements,
+            pfn_bind_image_memory:
+                vk.vkGetDeviceProcAddr(dev, "vkBindImageMemory") as GfxPfnBindImageMemory,
+            pfn_create_image_view:
+                vk.vkGetDeviceProcAddr(dev, "vkCreateImageView") as GfxPfnCreateImageView,
+            pfn_destroy_image_view:
+                vk.vkGetDeviceProcAddr(dev, "vkDestroyImageView") as GfxPfnDestroyImageView,
+            pfn_create_sampler:
+                vk.vkGetDeviceProcAddr(dev, "vkCreateSampler") as GfxPfnCreateSampler,
+            pfn_destroy_sampler:
+                vk.vkGetDeviceProcAddr(dev, "vkDestroySampler") as GfxPfnDestroySampler,
+            pfn_allocate_memory:
+                vk.vkGetDeviceProcAddr(dev, "vkAllocateMemory") as GfxPfnAllocateMemory,
+            pfn_free_memory:
+                vk.vkGetDeviceProcAddr(dev, "vkFreeMemory") as GfxPfnFreeMemory,
+            pfn_map_memory:
+                vk.vkGetDeviceProcAddr(dev, "vkMapMemory") as GfxPfnMapMemory,
+            pfn_unmap_memory:
+                vk.vkGetDeviceProcAddr(dev, "vkUnmapMemory") as GfxPfnUnmapMemory,
+            pfn_create_command_pool:
+                vk.vkGetDeviceProcAddr(dev, "vkCreateCommandPool") as GfxPfnCreateCommandPool,
+            pfn_destroy_command_pool:
+                vk.vkGetDeviceProcAddr(dev, "vkDestroyCommandPool") as GfxPfnDestroyCommandPool,
+            pfn_allocate_command_buffers:
+                vk.vkGetDeviceProcAddr(dev, "vkAllocateCommandBuffers")
+                    as GfxPfnAllocateCommandBuffers,
+            pfn_free_command_buffers:
+                vk.vkGetDeviceProcAddr(dev, "vkFreeCommandBuffers") as GfxPfnFreeCommandBuffers,
+            pfn_begin_command_buffer:
+                vk.vkGetDeviceProcAddr(dev, "vkBeginCommandBuffer") as GfxPfnBeginCommandBuffer,
+            pfn_end_command_buffer:
+                vk.vkGetDeviceProcAddr(dev, "vkEndCommandBuffer") as GfxPfnEndCommandBuffer,
+            pfn_cmd_copy_buffer:
+                vk.vkGetDeviceProcAddr(dev, "vkCmdCopyBuffer") as GfxPfnCmdCopyBuffer,
+            pfn_cmd_copy_buffer_to_image:
+                vk.vkGetDeviceProcAddr(dev, "vkCmdCopyBufferToImage") as GfxPfnCmdCopyBufferToImage,
+            pfn_cmd_copy_image_to_buffer:
+                vk.vkGetDeviceProcAddr(dev, "vkCmdCopyImageToBuffer") as GfxPfnCmdCopyImageToBuffer,
+            pfn_cmd_pipeline_barrier:
+                vk.vkGetDeviceProcAddr(dev, "vkCmdPipelineBarrier") as GfxPfnCmdPipelineBarrier,
+            pfn_queue_submit:
+                vk.vkGetDeviceProcAddr(dev, "vkQueueSubmit") as GfxPfnQueueSubmit,
+            pfn_create_fence:
+                vk.vkGetDeviceProcAddr(dev, "vkCreateFence") as GfxPfnCreateFence,
+            pfn_destroy_fence:
+                vk.vkGetDeviceProcAddr(dev, "vkDestroyFence") as GfxPfnDestroyFence,
+            pfn_wait_for_fences:
+                vk.vkGetDeviceProcAddr(dev, "vkWaitForFences") as GfxPfnWaitForFences,
+            pfn_get_fence_status:
+                vk.vkGetDeviceProcAddr(dev, "vkGetFenceStatus") as GfxPfnGetFenceStatus
+        };
+    }
+}
+
 // True when a NUL-terminated extension name matches `expected`.
 public bool function extension_name_equals(
     borrow ptr GfxVkExtensionProperties properties,
