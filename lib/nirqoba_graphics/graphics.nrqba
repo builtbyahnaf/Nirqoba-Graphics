@@ -277,6 +277,17 @@ public ImageDesc function image_desc(
     };
 }
 
+// Descriptor for a single-mip depth attachment (Depth32Float) used with
+// CommandEncoder.begin_render_pass_frame_with_depth.
+public ImageDesc function depth_image_desc(int32 width, int32 height) {
+    return ImageDesc {
+        width: width,
+        height: height,
+        mip_levels: 1 as int32,
+        format: ImageFormat.Depth32Float
+    };
+}
+
 public SamplerDesc function sampler_desc(
     Filter min_filter,
     Filter mag_filter,
@@ -1147,6 +1158,46 @@ public class Device {
             }
         }
         return Sampler { state: sampler_state };
+    }
+
+    public function create_texture(
+        ImageDesc desc,
+        borrow ptr uint8 pixels,
+        uint64 byte_count,
+        SamplerDesc sampler
+    ) -> Texture {
+        var ptr internal.GfxTextureState texture_state =
+            memory.allocate<internal.GfxTextureState>(
+                sizeof(internal.GfxTextureState)
+            );
+        if (texture_state != nullptr) {
+            if (self.state != nullptr) {
+                internal.texture_init(
+                    texture_state,
+                    &*self.state,
+                    desc.width,
+                    desc.height,
+                    desc.mip_levels,
+                    desc.format as int32,
+                    pixels,
+                    byte_count,
+                    sampler.min_filter as int32,
+                    sampler.mag_filter as int32,
+                    sampler.address_u as int32,
+                    sampler.address_v as int32,
+                    sampler.address_w as int32,
+                    sampler.anisotropy_enable,
+                    sampler.max_anisotropy
+                );
+            } else {
+                internal.texture_init_invalid(texture_state);
+            }
+        }
+        return Texture { state: texture_state };
+    }
+
+    public function create_depth_image(int32 width, int32 height) -> Image {
+        return self.create_image(depth_image_desc(width, height));
     }
 
     public function create_shader(string path) -> Shader {
@@ -2409,6 +2460,86 @@ public class BindGroup {
 }
 
 impl Drop for BindGroup {
+    void function drop() {
+        if (self.state != nullptr) {
+            self.destroy();
+        }
+    }
+}
+
+// A sampled texture pairing an uploaded image, its image view, and a sampler.
+// Created with Device.create_texture(); bind it to a combined image sampler
+// binding with bind(). It must be destroyed before the Device, BindGroup, and
+// pipeline layout that use it.
+public class Texture {
+    private owned ptr internal.GfxTextureState state;
+
+    public function is_valid() -> bool {
+        return self.state != nullptr && internal.texture_is_valid(&*self.state);
+    }
+
+    public function last_error() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        return error_from_internal(
+            internal.texture_error_kind(&*self.state),
+            internal.texture_error_code(&*self.state)
+        );
+    }
+
+    public function width() -> int32 {
+        if (self.state == nullptr) {
+            return 0 as int32;
+        }
+        return internal.texture_width(&*self.state);
+    }
+
+    public function height() -> int32 {
+        if (self.state == nullptr) {
+            return 0 as int32;
+        }
+        return internal.texture_height(&*self.state);
+    }
+
+    public function format() -> ImageFormat {
+        if (self.state == nullptr) {
+            return ImageFormat.Rgba8Unorm;
+        }
+        return image_format_from_internal(internal.texture_format(&*self.state));
+    }
+
+    public function upload(
+        borrow ptr uint8 pixels,
+        uint64 byte_count
+    ) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.texture_upload(&*self.state, pixels, byte_count);
+        return error_from_internal(kind, internal.texture_error_code(&*self.state));
+    }
+
+    public function bind(
+        borrow ptr BindGroup group,
+        uint32 binding
+    ) -> GraphicsError {
+        if (self.state == nullptr || (*group).state == nullptr) {
+            return invalid_state_error();
+        }
+        var ptr internal.GfxBindGroupState group_state = &*(*group).state;
+        let int32 kind = internal.texture_bind(&*self.state, &*group_state, binding);
+        return error_from_internal(kind, internal.texture_error_code(&*self.state));
+    }
+
+    public function destroy() -> void {
+        if (self.state != nullptr) {
+            internal.texture_destroy(&*self.state);
+        }
+    }
+}
+
+impl Drop for Texture {
     void function drop() {
         if (self.state != nullptr) {
             self.destroy();

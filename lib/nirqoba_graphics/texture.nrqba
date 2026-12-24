@@ -14,6 +14,7 @@ public type Filter = gfx.Filter;
 public type AddressMode = gfx.AddressMode;
 public type SamplerDesc = gfx.SamplerDesc;
 public type Sampler = gfx.Sampler;
+public type Texture = gfx.Texture;
 public type ResourceStats = gfx.ResourceStats;
 
 public gfx.ImageDesc function image_desc(
@@ -29,6 +30,10 @@ public gfx.SamplerDesc function default_sampler_desc() {
     return gfx.default_sampler_desc();
 }
 
+public gfx.ImageDesc function depth_image_desc(int32 width, int32 height) {
+    return gfx.depth_image_desc(width, height);
+}
+
 public int32 function texture_module_version() {
-    return 2 as int32;
+    return 3 as int32;
 }

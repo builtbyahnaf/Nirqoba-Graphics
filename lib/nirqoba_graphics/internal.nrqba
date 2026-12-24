@@ -8458,8 +8458,8 @@ public struct GfxSwapchainState {
     public bool native_created;
     public bool out_of_date;
     public bool minimized;
-    public ptr void images_raw;
-    public ptr void views_raw;
+    public GfxImageState[16] images;
+    public GfxImageViewState[16] views;
     public GfxSwapchainSlot[3] slots;
     public vt.VkSemaphore[16] render_finished;
     public int32 error_kind;
@@ -8627,49 +8627,49 @@ int32 function swapchain_ensure_render_finished(borrow mut ptr GfxSwapchainState
 }
 
 void function swapchain_invalidate_images(borrow mut ptr GfxSwapchainState state) {
-    var ptr GfxImageState img_block = (*state).images_raw as ptr GfxImageState;
-    var ptr GfxImageViewState view_block = (*state).views_raw as ptr GfxImageViewState;
     var int i = 0;
     while (i < (GFX_MAX_SWAPCHAIN_IMAGES as int)) {
-        if (img_block != nullptr) {
-            img_block[i].device_owner = nullptr;
-            img_block[i].device = nullptr;
-            img_block[i].dispatch = empty_device_dispatch();
-            img_block[i].ext = empty_device_ext();
-            img_block[i].image = nullptr;
-            img_block[i].memory = nullptr;
-            img_block[i].width = 0 as int32;
-            img_block[i].height = 0 as int32;
-            img_block[i].mip_levels = 0 as int32;
-            img_block[i].format = 0 as int32;
-            img_block[i].allocation_size = 0 as uint64;
-            img_block[i].memory_type_index = (0 - 1) as int32;
-            img_block[i].layout = vt.VK_IMAGE_LAYOUT_UNDEFINED;
-            img_block[i].alive = false;
-            img_block[i].destroyed = true;
-            img_block[i].error_kind = GFX_ERR_INVALID_STATE;
-            img_block[i].error_code = 0 as int32;
-        }
-        if (view_block != nullptr) {
-            view_block[i].device_owner = nullptr;
-            view_block[i].image_owner = nullptr;
-            view_block[i].device = nullptr;
-            view_block[i].dispatch = empty_device_dispatch();
-            view_block[i].ext = empty_device_ext();
-            view_block[i].view = nullptr;
-            view_block[i].width = 0 as int32;
-            view_block[i].height = 0 as int32;
-            view_block[i].format = 0 as int32;
-            view_block[i].alive = false;
-            view_block[i].destroyed = true;
-            view_block[i].error_kind = GFX_ERR_INVALID_STATE;
-            view_block[i].error_code = 0 as int32;
-        }
+        (*state).images[i].device_owner = nullptr;
+        (*state).images[i].device = nullptr;
+        (*state).images[i].dispatch = empty_device_dispatch();
+        (*state).images[i].ext = empty_device_ext();
+        (*state).images[i].image = nullptr;
+        (*state).images[i].memory = nullptr;
+        (*state).images[i].width = 0 as int32;
+        (*state).images[i].height = 0 as int32;
+        (*state).images[i].mip_levels = 0 as int32;
+        (*state).images[i].format = 0 as int32;
+        (*state).images[i].allocation_size = 0 as uint64;
+        (*state).images[i].memory_type_index = (0 - 1) as int32;
+        (*state).images[i].layout = vt.VK_IMAGE_LAYOUT_UNDEFINED;
+        (*state).images[i].alive = false;
+        (*state).images[i].destroyed = true;
+        (*state).images[i].error_kind = GFX_ERR_INVALID_STATE;
+        (*state).images[i].error_code = 0 as int32;
+        (*state).views[i].device_owner = nullptr;
+        (*state).views[i].image_owner = nullptr;
+        (*state).views[i].device = nullptr;
+        (*state).views[i].dispatch = empty_device_dispatch();
+        (*state).views[i].ext = empty_device_ext();
+        (*state).views[i].view = nullptr;
+        (*state).views[i].width = 0 as int32;
+        (*state).views[i].height = 0 as int32;
+        (*state).views[i].format = 0 as int32;
+        (*state).views[i].alive = false;
+        (*state).views[i].destroyed = true;
+        (*state).views[i].error_kind = GFX_ERR_INVALID_STATE;
+        (*state).views[i].error_code = 0 as int32;
         i = i + 1;
     }
     (*state).image_count = 0 as int32;
     (*state).width = 0 as int32;
     (*state).height = 0 as int32;
+}
+
+void function swapchain_link_view_owner(borrow mut ptr GfxSwapchainState state, int i) {
+    var ptr GfxImageState img = &(*state).images[i];
+    var ptr GfxImageViewState view = &(*state).views[i];
+    (*view).image_owner = (&*img) as ptr void;
 }
 
 int32 function swapchain_sync_images(borrow mut ptr GfxSwapchainState state) {
@@ -8696,12 +8696,6 @@ int32 function swapchain_sync_images(borrow mut ptr GfxSwapchainState state) {
     let int32 w = (*state).width;
     let int32 h = (*state).height;
     let int32 fmt = (*state).format;
-    var ptr GfxImageState img_block = (*state).images_raw as ptr GfxImageState;
-    var ptr GfxImageViewState view_block = (*state).views_raw as ptr GfxImageViewState;
-    if (img_block == nullptr || view_block == nullptr) {
-        memory.deallocate(raw_images);
-        return GFX_ERR_INVALID_STATE;
-    }
     var int i = 0;
     while (i < count) {
         let vt.VkImage raw_image = raw_images[i];
@@ -8710,7 +8704,7 @@ int32 function swapchain_sync_images(borrow mut ptr GfxSwapchainState state) {
             memory.deallocate(raw_images);
             return GFX_ERR_SWAPCHAIN_OUT_OF_DATE;
         }
-        img_block[i] = GfxImageState {
+        (*state).images[i] = GfxImageState {
             device_owner: (*state).device_owner,
             device: (*state).device,
             dispatch: (*state).dispatch,
@@ -8729,10 +8723,9 @@ int32 function swapchain_sync_images(borrow mut ptr GfxSwapchainState state) {
             error_kind: GFX_ERR_NONE,
             error_code: 0 as int32
         };
-        var ptr GfxImageState img_ptr = &img_block[i];
-        view_block[i] = GfxImageViewState {
+        (*state).views[i] = GfxImageViewState {
             device_owner: (*state).device_owner,
-            image_owner: img_ptr as ptr void,
+            image_owner: nullptr,
             device: (*state).device,
             dispatch: (*state).dispatch,
             ext: (*state).ext,
@@ -8745,6 +8738,7 @@ int32 function swapchain_sync_images(borrow mut ptr GfxSwapchainState state) {
             error_kind: GFX_ERR_NONE,
             error_code: 0 as int32
         };
+        swapchain_link_view_owner(state, i);
         i = i + 1;
     }
     memory.deallocate(raw_images);
@@ -8859,8 +8853,6 @@ public void function swapchain_init(
     (*state).native_created = false;
     (*state).out_of_date = false;
     (*state).minimized = false;
-    (*state).images_raw = nullptr;
-    (*state).views_raw = nullptr;
     (*state).error_kind = GFX_ERR_NONE;
     (*state).error_code = 0 as int32;
     var int s = 0;
@@ -8916,20 +8908,6 @@ public void function swapchain_init(
         return;
     }
 
-    var ptr GfxImageState img_block = memory.allocate<GfxImageState>(
-        sizeof(GfxImageState) * (GFX_MAX_SWAPCHAIN_IMAGES as int)
-    );
-    var ptr GfxImageViewState view_block = memory.allocate<GfxImageViewState>(
-        sizeof(GfxImageViewState) * (GFX_MAX_SWAPCHAIN_IMAGES as int)
-    );
-    if (img_block == nullptr || view_block == nullptr) {
-        if (img_block != nullptr) { memory.deallocate(img_block); }
-        if (view_block != nullptr) { memory.deallocate(view_block); }
-        (*state).error_kind = GFX_ERR_OUT_OF_MEMORY;
-        return;
-    }
-    (*state).images_raw = img_block as ptr void;
-    (*state).views_raw = view_block as ptr void;
     swapchain_invalidate_images(state);
 
     (*state).device_owner = (&*device) as ptr void;
@@ -9000,8 +8978,6 @@ public void function swapchain_init_invalid(borrow mut ptr GfxSwapchainState sta
     (*state).native_created = false;
     (*state).out_of_date = false;
     (*state).minimized = false;
-    (*state).images_raw = nullptr;
-    (*state).views_raw = nullptr;
     (*state).error_kind = GFX_ERR_INVALID_STATE;
     (*state).error_code = 0 as int32;
     var int s = 0;
@@ -9040,8 +9016,6 @@ public void function swapchain_destroy(borrow mut ptr GfxSwapchainState state) {
     swapchain_invalidate_images(state);
     // Image/view descriptor blocks are retained for the lifetime of the state
     // allocation, matching the other handle state blocks in this library.
-    (*state).images_raw = nullptr;
-    (*state).views_raw = nullptr;
     (*state).device_owner = nullptr;
     (*state).surface_owner = nullptr;
 }
@@ -9279,10 +9253,7 @@ public int32 function swapchain_acquire_frame(
         (*swap).out_of_date = true;
     }
     let int32 idx = image_index as int32;
-    var ptr GfxImageState img_block = (*swap).images_raw as ptr GfxImageState;
-    if (img_block != nullptr) {
-        img_block[idx].layout = vt.VK_IMAGE_LAYOUT_UNDEFINED;
-    }
+    (*swap).images[idx].layout = vt.VK_IMAGE_LAYOUT_UNDEFINED;
     (*swap).frame_counter = (*swap).frame_counter + (1 as uint64);
     (*frame).swapchain_owner = (swap as ptr void);
     (*frame).slot = slot;
@@ -9537,12 +9508,7 @@ void function command_encoder_begin_frame_pass(
         command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
         return;
     }
-    var ptr GfxImageViewState view_block = (*swap).views_raw as ptr GfxImageViewState;
-    if (view_block == nullptr) {
-        command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
-        return;
-    }
-    var ptr GfxImageViewState color_view = &view_block[(*frame).image_index];
+    var ptr GfxImageViewState color_view = &(*swap).views[(*frame).image_index];
     encoder_begin_pass(state, color_view, depth, desc, with_depth);
     if ((*state).error_kind != GFX_ERR_NONE || !(*state).in_render_pass) {
         return;
@@ -9634,5 +9600,231 @@ int32 function command_encoder_submit_frame(borrow mut ptr GfxCommandEncoderStat
     (*swap).slots[slot].fence_pending = true;
     (*frame).submitted = true;
     command_encoder_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+// ---------------------------------------------------------------------------
+// Textures
+// ---------------------------------------------------------------------------
+
+// A sampled texture owns an image, its image view, and a sampler created and
+// destroyed together. The three sub-states live inside the texture state block
+// so one root-owned allocation carries the whole handle.
+public struct GfxTextureState {
+    public ptr void device_owner;
+    public ptr void device;
+    public GfxImageState image;
+    public GfxImageViewState view;
+    public GfxSamplerState sampler;
+    public int32 width;
+    public int32 height;
+    public int32 format;
+    public bool alive;
+    public bool destroyed;
+    public int32 error_kind;
+    public int32 error_code;
+}
+
+int32 function texture_fail(borrow mut ptr GfxTextureState state, int32 kind, int32 code) {
+    (*state).error_kind = kind;
+    (*state).error_code = code;
+    return kind;
+}
+
+void function texture_clear_error(borrow mut ptr GfxTextureState state) {
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+void function texture_reset_fields(borrow mut ptr GfxTextureState state) {
+    (*state).device_owner = nullptr;
+    (*state).device = nullptr;
+    (*state).width = 0 as int32;
+    (*state).height = 0 as int32;
+    (*state).format = 0 as int32;
+    (*state).alive = false;
+    (*state).destroyed = false;
+    texture_clear_error(state);
+    // Mark the embedded sub-states destroyed until an initializer takes
+    // ownership of its native object, so destroy() after a failed create is
+    // a no-op.
+    (*state).image.device_owner = nullptr;
+    (*state).image.image = nullptr;
+    (*state).image.alive = false;
+    (*state).image.destroyed = true;
+    (*state).view.device_owner = nullptr;
+    (*state).view.image_owner = nullptr;
+    (*state).view.view = nullptr;
+    (*state).view.alive = false;
+    (*state).view.destroyed = true;
+    (*state).sampler.device_owner = nullptr;
+    (*state).sampler.sampler = nullptr;
+    (*state).sampler.alive = false;
+    (*state).sampler.destroyed = true;
+}
+
+public void function texture_init_invalid(borrow mut ptr GfxTextureState state) {
+    texture_reset_fields(state);
+    (*state).destroyed = true;
+    (*state).error_kind = GFX_ERR_INVALID_STATE;
+}
+
+public void function texture_init(
+    borrow mut ptr GfxTextureState state,
+    borrow mut ptr GfxDeviceState device,
+    int32 width,
+    int32 height,
+    int32 mip_levels,
+    int32 format,
+    borrow ptr uint8 pixels,
+    uint64 byte_count,
+    int32 min_filter,
+    int32 mag_filter,
+    int32 address_u,
+    int32 address_v,
+    int32 address_w,
+    bool anisotropy_enable,
+    float max_anisotropy
+) {
+    var ptr GfxImageState img = &(*state).image;
+    var ptr GfxImageViewState view = &(*state).view;
+    var ptr GfxSamplerState samp = &(*state).sampler;
+    texture_reset_fields(state);
+    if (!device_is_valid(device)) {
+        texture_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return;
+    }
+    if (mip_levels != (1 as int32) || image_format_is_depth(format)) {
+        texture_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    image_init(img, device, width, height, 1 as int32, format);
+    if (!image_is_valid(img)) {
+        texture_fail(
+            state,
+            image_error_kind(img),
+            image_error_code(img)
+        );
+        return;
+    }
+    image_view_init_from_image(view, img);
+    if (!image_view_is_valid(view)) {
+        texture_fail(
+            state,
+            image_view_error_kind(view),
+            image_view_error_code(view)
+        );
+        return;
+    }
+    sampler_init(
+        samp,
+        device,
+        min_filter,
+        mag_filter,
+        address_u,
+        address_v,
+        address_w,
+        anisotropy_enable,
+        max_anisotropy
+    );
+    if (!sampler_is_valid(samp)) {
+        texture_fail(
+            state,
+            sampler_error_kind(samp),
+            sampler_error_code(samp)
+        );
+        return;
+    }
+    let int32 upload_err = image_upload(img, pixels, byte_count);
+    if (upload_err != GFX_ERR_NONE) {
+        texture_fail(state, upload_err, image_error_code(img));
+        return;
+    }
+    (*state).device_owner = (&*device) as ptr void;
+    (*state).device = (*device).device;
+    (*state).width = width;
+    (*state).height = height;
+    (*state).format = format;
+    (*state).alive = true;
+}
+
+public void function texture_destroy(borrow mut ptr GfxTextureState state) {
+    var ptr GfxImageViewState view = &(*state).view;
+    var ptr GfxSamplerState samp = &(*state).sampler;
+    var ptr GfxImageState img = &(*state).image;
+    if ((*state).destroyed) {
+        return;
+    }
+    image_view_destroy(view);
+    sampler_destroy(samp);
+    image_destroy(img);
+    (*state).alive = false;
+    (*state).destroyed = true;
+    texture_clear_error(state);
+}
+
+public bool function texture_is_valid(borrow ptr GfxTextureState state) {
+    var ptr GfxImageState img = &(*state).image;
+    return (*state).alive && !(*state).destroyed &&
+        image_is_valid(img) &&
+        handle_device_live((*state).device_owner, (*state).device);
+}
+
+public int32 function texture_error_kind(borrow ptr GfxTextureState state) {
+    return (*state).error_kind;
+}
+
+public int32 function texture_error_code(borrow ptr GfxTextureState state) {
+    return (*state).error_code;
+}
+
+public int32 function texture_width(borrow ptr GfxTextureState state) {
+    return (*state).width;
+}
+
+public int32 function texture_height(borrow ptr GfxTextureState state) {
+    return (*state).height;
+}
+
+public int32 function texture_format(borrow ptr GfxTextureState state) {
+    return (*state).format;
+}
+
+public int32 function texture_upload(
+    borrow mut ptr GfxTextureState state,
+    borrow ptr uint8 pixels,
+    uint64 byte_count
+) {
+    var ptr GfxImageState img = &(*state).image;
+    var ptr GfxImageViewState view = &(*state).view;
+    var ptr GfxSamplerState samp = &(*state).sampler;
+    if (!texture_is_valid(state)) {
+        return texture_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    let int32 kind = image_upload(img, pixels, byte_count);
+    if (kind != GFX_ERR_NONE) {
+        return texture_fail(state, kind, image_error_code(img));
+    }
+    texture_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+public int32 function texture_bind(
+    borrow mut ptr GfxTextureState state,
+    borrow mut ptr GfxBindGroupState group,
+    uint32 binding
+) {
+    var ptr GfxImageViewState view = &(*state).view;
+    var ptr GfxSamplerState samp = &(*state).sampler;
+    if (!texture_is_valid(state) || !bind_group_is_valid(group)) {
+        return texture_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    let int32 kind = bind_group_update_image_sampler(
+        group, binding, view, samp
+    );
+    if (kind != GFX_ERR_NONE) {
+        return texture_fail(state, kind, bind_group_error_code(group));
+    }
+    texture_clear_error(state);
     return GFX_ERR_NONE;
 }
