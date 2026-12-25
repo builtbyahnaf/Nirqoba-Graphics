@@ -506,6 +506,43 @@ from `win32.vulkan`.
   `RenderStats`, `GpuTiming`, `GpuTimer`, `PostProcess`, `empty_render_stats`,
   and `empty_gpu_timing`.
 
+## Resource and pipeline reuse (Phase 7)
+
+- A device-owned default `VkPipelineCache` is created during device
+  initialization and destroyed during device teardown. Uncached graphics
+  pipeline creation (`Device.create_graphics_pipeline`, material pipelines,
+  and post-process pipelines, which share `pipeline_init`) passes it to the
+  pipeline build path; caller-supplied `PipelineCache` objects still take
+  precedence in the `*_cached` entry points, and `Pipeline.is_cached()` still
+  reports only whether the caller supplied a cache. Default-cache creation
+  failure is non-fatal: the pointer stays null and uncached creation falls
+  back to a transient per-call cache. Compute pipeline creation
+  (`pipeline_init_compute`, used by `create_compute_pipeline` and by
+  `create_compute_pipeline_cached` without a caller cache) always uses a
+  short-lived per-call cache, because measurements on the validated Intel
+  driver showed that reusing a non-empty pipeline cache for compute pipelines
+  regressed creation from about 2 µs to 50–120 µs per call, while graphics
+  pipeline creation improved from 4–5 µs to about 3 µs.
+- Fence pooling: `GfxDeviceState` keeps up to `GFX_FENCE_POOL_MAX` (8) created
+  fences. `raw_create_fence` takes a pooled fence when one is available and
+  creates a new one otherwise. After a wait succeeds (or a non-blocking query
+  reports the fence signaled), `raw_recycle_fence` resets the fence and
+  returns it to the pool; a reset failure, a full pool, or an invalid device
+  destroys the fence instead. Submission-failure paths still destroy their
+  fence. Pooled fences are destroyed during device teardown after pending and
+  deferred work is drained.
+- Render-pass cache: `GfxDeviceState` keeps up to
+  `GFX_RENDER_PASS_CACHE_MAX` (8) immutable `VkRenderPass` objects keyed by
+  color format, depth presence, color clear flag, and color initial layout
+  (plus the depth clear flag and depth initial layout when depth is used).
+  Clear values are not part of the key: they are passed to
+  `vkCmdBeginRenderPass` for each pass. Framebuffers are still created per
+  pass because they name the specific attachment views. A cache miss with all
+  slots full creates a render pass owned by the encoder
+  (`GfxEncoderRenderPassEntry.render_pass_owned`), which the encoder destroys
+  together with its framebuffers; cached render passes stay alive until
+  device teardown and are not evicted.
+
 ## Error and naming conventions
 
 - Functions that can fail return `GraphicsError` or write one through an output

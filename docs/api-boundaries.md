@@ -152,8 +152,10 @@ Boundary contracts:
   do not touch the GPU. Submission happens only through `submit`,
   `submit_and_wait`, or implicitly in `destroy` after `submit` without `wait`
   (which blocks on the fence before releasing).
-- `Pipeline.is_cached()` means a `PipelineCache` was supplied at creation; it
-  is not a promise of a cache hit. `Shader.word_count()` and `PipelineCache.size()`
+- `Pipeline.is_cached()` means a `PipelineCache` was supplied by the caller at
+  creation; it is not a promise of a cache hit. Internal reuse (the device's
+  default graphics pipeline cache, pooled fences, and cached render passes) is
+  not observable through the public API. `Shader.word_count()` and `PipelineCache.size()`
   are diagnostics; for graphics pipelines `Pipeline.color_format()`,
   `uses_depth()`, and `topology()` report the compiled configuration, while
   compute pipelines report `is_compute() == true` and inert defaults for those

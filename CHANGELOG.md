@@ -383,6 +383,49 @@ uses its own release version, independent of the Nirqoba compiler version.
   graphics and compute encoders, GPU timer lifecycle and reads, destroyed-handle
   behavior, and teardown resource statistics.
 
+### Changed
+
+- Phase 7 resource and pipeline reuse, guided by measurements on the validated
+  Intel adapter:
+  - A device-owned default `VkPipelineCache` (created during device
+    initialization; creation failure is non-fatal and falls back to per-call
+    transient caches) is now used for uncached graphics pipeline creation,
+    including material and post-process pipelines. Repeated uncached
+    create/destroy of one full-screen solid pipeline dropped from 4–5 µs to
+    about 3 µs per call, matching caller-cached creation. Compute pipeline
+    creation deliberately keeps a short-lived per-call cache: on the validated
+    Intel driver any reused non-empty cache made compute pipeline creation
+    slower (about 2 µs with a fresh cache versus 50–120 µs per call), which is
+    documented in the code. `Pipeline.is_cached()` still reports only
+    caller-supplied caches.
+  - Completed fences are reset and pooled on the device (up to 8) instead of
+    being destroyed and recreated for every submission. Pooled fences are used
+    after successful waits in encoder `wait`/`destroy`, pending transfers, and
+    deferred reaping; failed submissions, reset failures, and a full pool
+    still destroy the fence. Empty encoder `submit_and_wait` dropped from
+    about 5 µs to 1–4 µs per call.
+  - Up to 8 immutable `VkRenderPass` objects are cached per device, keyed by
+    color format, depth presence, color/depth clear flags, and initial
+    layouts; framebuffers remain per-pass because they name the attachments.
+    A miss beyond the eight entries creates an encoder-owned render pass that
+    the encoder destroys with its framebuffers. Recording an encoder with
+    eight alternating render passes dropped from about 15–16 µs to 13–14 µs.
+    Pooled fences, cached render passes, and the default pipeline cache are
+    internal only and are released during device teardown after pending and
+    deferred work is drained.
+- Phase 7 reuse validation: `tests/pipeline_reuse.nrqba` covers repeated
+  uncached and caller-cached graphics and compute pipeline creation (with
+  `is_cached()` reporting only caller-supplied caches), a destroyed cache
+  rejecting both pipeline families with `InvalidState`, eight render-pass
+  cache configurations exercised with changing clear colors and depth values
+  across RGBA8/BGRA8 UNORM/sRGB targets, cache overflow falling back to
+  encoder-owned render passes (verified by LOAD-preserved color, depth clear
+  readback, and error state, across two rounds), twelve in-flight submissions
+  exceeding the fence pool followed by a second round that reuses pooled
+  fences, destruction of a submitted encoder, and restoration of live,
+  allocated, and deferred resource counters with monotonic cumulative
+  counters.
+
 ### Fixed
 
 - `Frame.is_valid()` now reports `false` once the swapchain that produced the

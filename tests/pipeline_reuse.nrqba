@@ -1,0 +1,573 @@
+import nirqoba_graphics as gfx;
+
+// Resource and pipeline reuse behind the public API: repeated uncached and
+// caller-cached graphics and compute pipeline creation, render-pass cache hits
+// with changing clear values, cache overflow falling back to encoder-owned
+// render passes (with correct LOAD, clear, and depth results), fence pooling
+// across more in-flight submissions than the pool holds, submitted-encoder
+// destruction, and resource-stat baseline restoration after teardown.
+
+bool function failed_with(gfx.GraphicsError error, gfx.ErrorKind kind) {
+    return gfx.graphics_failed(error) && error.kind == kind;
+}
+
+bool function live_restored(gfx.ResourceStats base, gfx.ResourceStats now) {
+    return base.live_buffers == now.live_buffers &&
+        base.live_images == now.live_images &&
+        base.live_image_views == now.live_image_views &&
+        base.live_samplers == now.live_samplers &&
+        base.allocated_bytes == now.allocated_bytes &&
+        base.deferred_bytes == now.deferred_bytes;
+}
+
+gfx.ImageFormat function format_at(int index) {
+    if (index == 1) { return gfx.ImageFormat.Rgba8Srgb; }
+    if (index == 2) { return gfx.ImageFormat.Bgra8Unorm; }
+    if (index == 3) { return gfx.ImageFormat.Bgra8Srgb; }
+    return gfx.ImageFormat.Rgba8Unorm;
+}
+
+bool function is_bgra(gfx.ImageFormat format) {
+    return format == gfx.ImageFormat.Bgra8Unorm ||
+        format == gfx.ImageFormat.Bgra8Srgb;
+}
+
+bool function all_pixels_are(
+    borrow ptr uint8 data,
+    int count,
+    uint8 r,
+    uint8 g,
+    uint8 b,
+    uint8 a
+) {
+    var int i = 0;
+    while (i < count) {
+        let int o = i * 4;
+        if (data[o] != r || data[o + 1] != g || data[o + 2] != b ||
+            data[o + 3] != a) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Raw read_color bytes are R,G,B,A for RGBA targets and B,G,R,A for BGRA
+// targets, so the expected memory order swaps red and blue for BGRA formats.
+bool function pixels_are(
+    borrow ptr uint8 data,
+    int count,
+    gfx.ImageFormat format,
+    uint8 r,
+    uint8 g,
+    uint8 b,
+    uint8 a
+) {
+    if (is_bgra(format)) {
+        return all_pixels_are(data, count, b, g, r, a);
+    }
+    return all_pixels_are(data, count, r, g, b, a);
+}
+
+bool function all_depths_are(
+    borrow ptr float depths,
+    int count,
+    float expected
+) {
+    let float tolerance = 0.001 as float;
+    var int i = 0;
+    while (i < count) {
+        var float diff = depths[i] - expected;
+        if (diff < (0.0 as float)) {
+            diff = (0.0 as float) - diff;
+        }
+        if (diff > tolerance) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Records one clear-or-load pass on a render target, ends the encoder, and
+// submits and waits. Returns false if any step reports an error.
+bool function run_pass(
+    borrow mut ptr gfx.Device device,
+    borrow mut ptr gfx.RenderTarget target,
+    float r,
+    float g,
+    float b,
+    float depth_value,
+    bool use_depth,
+    bool clear_color,
+    bool clear_depth
+) {
+    var gfx.RenderPassDesc rp = gfx.default_render_pass_desc();
+    rp.clear_r = r;
+    rp.clear_g = g;
+    rp.clear_b = b;
+    rp.clear_a = 1.0 as float;
+    rp.clear_depth_value = depth_value;
+    rp.use_depth = use_depth;
+    rp.clear_color = clear_color;
+    rp.clear_depth_enabled = clear_depth;
+    var gfx.CommandEncoder enc = (*device).create_command_encoder();
+    if (!enc.is_valid()) { return false; }
+    var bool ok = !gfx.graphics_failed(
+        enc.begin_render_target_pass(target, rp)
+    );
+    if (ok) { ok = !gfx.graphics_failed(enc.end_render_pass()); }
+    if (ok) { ok = !gfx.graphics_failed(enc.end()); }
+    if (ok) { ok = !gfx.graphics_failed(enc.submit_and_wait()); }
+    enc.destroy();
+    return ok;
+}
+
+int function check(bool condition, int failures) {
+    print(condition);
+    if (!condition) { return failures + 1; }
+    return failures;
+}
+
+int function main() {
+    var int failures = 0;
+
+    var gfx.Instance instance = gfx.Instance.create();
+    var gfx.Adapter adapter = instance.request_adapter();
+    var gfx.Device device = adapter.request_device();
+    if (!device.is_valid()) {
+        print("device-invalid");
+        return 1;
+    }
+
+    let gfx.ResourceStats base = device.resource_stats();
+    var ptr uint8 px = memory.allocate<uint8>(256);
+    var ptr uint8 depth_raw = memory.allocate<uint8>(256);
+    var ptr float depth_floats = depth_raw as ptr float;
+    let uint8 zero = 0 as uint8;
+    let uint8 full = 255 as uint8;
+    let float f0 = 0.0 as float;
+    let float f1 = 1.0 as float;
+    let float depth_mid = 0.5 as float;
+    let float depth_low = 0.25 as float;
+    let int pixels = 64;
+
+    // Shaders for the graphics and compute pipeline creation checks.
+    var gfx.Shader vs_full =
+        device.create_shader("tests/shaders/fullscreen.vert.spv");
+    var gfx.Shader fs_solid =
+        device.create_shader("tests/shaders/solid.frag.spv");
+    var gfx.Shader sh_fill =
+        device.create_shader("tests/shaders/compute_fill.spv");
+    failures = check(
+        vs_full.is_valid() && fs_solid.is_valid() && sh_fill.is_valid(),
+        failures
+    );
+
+    var gfx.PipelineLayout empty_layout =
+        device.create_pipeline_layout(0 as uint32);
+    var gfx.BindGroupLayoutDesc bgl_desc =
+        gfx.empty_bind_group_layout_desc();
+    gfx.bind_group_layout_add_binding(
+        &bgl_desc,
+        0 as uint32,
+        gfx.DescriptorKind.StorageBuffer,
+        gfx.ShaderStage.Compute
+    );
+    var gfx.BindGroupLayout bgl_compute =
+        device.create_bind_group_layout(bgl_desc);
+    var gfx.PipelineLayout pl_compute =
+        device.create_pipeline_layout_1(&bgl_compute, 4 as uint32);
+    failures = check(
+        empty_layout.is_valid() && bgl_compute.is_valid() &&
+        pl_compute.is_valid(),
+        failures
+    );
+
+    // Repeated creation through the device's internal graphics pipeline cache:
+    // uncached and caller-cached creation both stay valid across rounds, with
+    // is_cached() reporting only the caller-supplied cache path. The compute
+    // path creates a short-lived internal cache per call and reports cached
+    // only when the caller passes one.
+    var gfx.PipelineCache cache = device.create_pipeline_cache();
+    failures = check(cache.is_valid(), failures);
+    var int round = 0;
+    while (round < 3) {
+        var gfx.Pipeline p_plain = device.create_graphics_pipeline(
+            &empty_layout, &vs_full, &fs_solid, gfx.default_pipeline_desc()
+        );
+        failures = check(
+            p_plain.is_valid() && !p_plain.is_cached() &&
+            p_plain.last_error().kind == gfx.ErrorKind.None,
+            failures
+        );
+        p_plain.destroy();
+
+        var gfx.Pipeline p_cached = device.create_graphics_pipeline_cached(
+            &cache, &empty_layout, &vs_full, &fs_solid,
+            gfx.default_pipeline_desc()
+        );
+        failures = check(
+            p_cached.is_valid() && p_cached.is_cached() &&
+            p_cached.color_format() == gfx.ImageFormat.Rgba8Unorm,
+            failures
+        );
+        p_cached.destroy();
+
+        var gfx.Pipeline c_plain = device.create_compute_pipeline(
+            &sh_fill, &pl_compute
+        );
+        failures = check(
+            c_plain.is_valid() && c_plain.is_compute() &&
+            !c_plain.is_cached(),
+            failures
+        );
+        c_plain.destroy();
+
+        var gfx.Pipeline c_cached = device.create_compute_pipeline_cached(
+            &sh_fill, &pl_compute, &cache
+        );
+        failures = check(
+            c_cached.is_valid() && c_cached.is_compute() &&
+            c_cached.is_cached(),
+            failures
+        );
+        c_cached.destroy();
+        round = round + 1;
+    }
+
+    // A destroyed cache rejects graphics and compute pipeline creation.
+    var gfx.PipelineCache dead_cache = device.create_pipeline_cache();
+    dead_cache.destroy();
+    var gfx.Pipeline p_dead = device.create_graphics_pipeline_cached(
+        &dead_cache, &empty_layout, &vs_full, &fs_solid,
+        gfx.default_pipeline_desc()
+    );
+    failures = check(!p_dead.is_valid(), failures);
+    failures = check(
+        p_dead.last_error().kind == gfx.ErrorKind.InvalidState, failures
+    );
+    p_dead.destroy();
+    var gfx.Pipeline c_dead = device.create_compute_pipeline_cached(
+        &sh_fill, &pl_compute, &dead_cache
+    );
+    failures = check(!c_dead.is_valid(), failures);
+    failures = check(
+        c_dead.last_error().kind == gfx.ErrorKind.InvalidState, failures
+    );
+    c_dead.destroy();
+
+    // Render-pass cache fill: four color formats, each cleared once without
+    // depth and once with depth, are eight distinct pass configurations.
+    var int fi = 0;
+    while (fi < 4) {
+        let gfx.ImageFormat fmt = format_at(fi);
+        {
+            var gfx.RenderTarget t = device.create_render_target(
+                gfx.render_target_desc(8 as int32, 8 as int32, fmt, false)
+            );
+            failures = check(t.is_valid(), failures);
+            failures = check(
+                run_pass(&device, &t, f1, f0, f0, f0, false, true, false),
+                failures
+            );
+            failures = check(
+                !gfx.graphics_failed(t.read_color(px, 256 as uint64)),
+                failures
+            );
+            failures = check(
+                pixels_are(px, pixels, fmt, full, zero, zero, full), failures
+            );
+            failures = check(t.last_error().kind == gfx.ErrorKind.None, failures);
+            t.destroy();
+        }
+        {
+            var gfx.RenderTarget td = device.create_render_target(
+                gfx.render_target_desc(8 as int32, 8 as int32, fmt, true)
+            );
+            failures = check(td.is_valid(), failures);
+            failures = check(
+                run_pass(&device, &td, f0, f0, f1, depth_mid, true, true, true),
+                failures
+            );
+            failures = check(
+                !gfx.graphics_failed(td.read_color(px, 256 as uint64)),
+                failures
+            );
+            failures = check(
+                pixels_are(px, pixels, fmt, zero, zero, full, full), failures
+            );
+            td.destroy();
+        }
+        fi = fi + 1;
+    }
+
+    // Render-pass cache hits: the same eight configurations with different
+    // clear colors and depth values reuse the cached pass objects and apply
+    // the new values correctly.
+    fi = 0;
+    while (fi < 4) {
+        let gfx.ImageFormat fmt = format_at(fi);
+        {
+            var gfx.RenderTarget t = device.create_render_target(
+                gfx.render_target_desc(8 as int32, 8 as int32, fmt, false)
+            );
+            failures = check(t.is_valid(), failures);
+            failures = check(
+                run_pass(&device, &t, f0, f1, f0, f0, false, true, false),
+                failures
+            );
+            failures = check(
+                !gfx.graphics_failed(t.read_color(px, 256 as uint64)),
+                failures
+            );
+            failures = check(
+                pixels_are(px, pixels, fmt, zero, full, zero, full), failures
+            );
+            t.destroy();
+        }
+        {
+            var gfx.RenderTarget td = device.create_render_target(
+                gfx.render_target_desc(8 as int32, 8 as int32, fmt, true)
+            );
+            failures = check(td.is_valid(), failures);
+            failures = check(
+                run_pass(&device, &td, f1, f1, f1, depth_low, true, true, true),
+                failures
+            );
+            failures = check(
+                !gfx.graphics_failed(td.read_color(px, 256 as uint64)),
+                failures
+            );
+            failures = check(
+                pixels_are(px, pixels, fmt, full, full, full, full), failures
+            );
+            td.destroy();
+        }
+        fi = fi + 1;
+    }
+
+    // Render-pass cache overflow: with all eight cache slots occupied, a
+    // ninth and later configuration is served by an encoder-owned render pass
+    // that the encoder destroys. Each target is first cleared through a cached
+    // pass, then rendered by a LOAD pass with a new key so the fallback path
+    // runs while the previous color survives and the depth clear still applies.
+    var int extra_round = 0;
+    while (extra_round < 2) {
+        fi = 0;
+        while (fi < 4) {
+            let gfx.ImageFormat fmt = format_at(fi);
+            {
+                var gfx.RenderTarget t = device.create_render_target(
+                    gfx.render_target_desc(8 as int32, 8 as int32, fmt, false)
+                );
+                failures = check(t.is_valid(), failures);
+                failures = check(
+                    run_pass(&device, &t, f1, f0, f0, f0, false, true, false),
+                    failures
+                );
+                failures = check(
+                    run_pass(&device, &t, f0, f0, f0, f0, false, false, false),
+                    failures
+                );
+                failures = check(
+                    !gfx.graphics_failed(t.read_color(px, 256 as uint64)),
+                    failures
+                );
+                failures = check(
+                    pixels_are(px, pixels, fmt, full, zero, zero, full),
+                    failures
+                );
+                failures = check(
+                    t.last_error().kind == gfx.ErrorKind.None, failures
+                );
+                t.destroy();
+            }
+            {
+                var gfx.RenderTarget td = device.create_render_target(
+                    gfx.render_target_desc(8 as int32, 8 as int32, fmt, true)
+                );
+                failures = check(td.is_valid(), failures);
+                failures = check(
+                    run_pass(&device, &td, f0, f0, f1, depth_mid, true,
+                        true, true),
+                    failures
+                );
+                failures = check(
+                    run_pass(&device, &td, f0, f0, f0, depth_low, true,
+                        false, true),
+                    failures
+                );
+                failures = check(
+                    !gfx.graphics_failed(td.read_color(px, 256 as uint64)),
+                    failures
+                );
+                failures = check(
+                    pixels_are(px, pixels, fmt, zero, zero, full, full),
+                    failures
+                );
+                failures = check(
+                    !gfx.graphics_failed(td.read_depth(depth_raw, 256 as uint64)),
+                    failures
+                );
+                failures = check(
+                    all_depths_are(depth_floats, pixels, depth_low), failures
+                );
+                td.destroy();
+            }
+            fi = fi + 1;
+        }
+        extra_round = extra_round + 1;
+    }
+
+    // Fence pool overflow: twelve empty encoders are submitted before any is
+    // waited on, so more fences exist at once than the pool holds. Waiting
+    // recycles up to eight and destroys the rest without error.
+    var gfx.CommandEncoder e0 = device.create_command_encoder();
+    var gfx.CommandEncoder e1 = device.create_command_encoder();
+    var gfx.CommandEncoder e2 = device.create_command_encoder();
+    var gfx.CommandEncoder e3 = device.create_command_encoder();
+    var gfx.CommandEncoder e4 = device.create_command_encoder();
+    var gfx.CommandEncoder e5 = device.create_command_encoder();
+    var gfx.CommandEncoder e6 = device.create_command_encoder();
+    var gfx.CommandEncoder e7 = device.create_command_encoder();
+    var gfx.CommandEncoder e8 = device.create_command_encoder();
+    var gfx.CommandEncoder e9 = device.create_command_encoder();
+    var gfx.CommandEncoder e10 = device.create_command_encoder();
+    var gfx.CommandEncoder e11 = device.create_command_encoder();
+    failures = check(
+        e0.is_valid() && e1.is_valid() && e2.is_valid() && e3.is_valid() &&
+        e4.is_valid() && e5.is_valid() && e6.is_valid() && e7.is_valid() &&
+        e8.is_valid() && e9.is_valid() && e10.is_valid() && e11.is_valid(),
+        failures
+    );
+    failures = check(
+        !gfx.graphics_failed(e0.end()) && !gfx.graphics_failed(e1.end()) &&
+        !gfx.graphics_failed(e2.end()) && !gfx.graphics_failed(e3.end()) &&
+        !gfx.graphics_failed(e4.end()) && !gfx.graphics_failed(e5.end()) &&
+        !gfx.graphics_failed(e6.end()) && !gfx.graphics_failed(e7.end()) &&
+        !gfx.graphics_failed(e8.end()) && !gfx.graphics_failed(e9.end()) &&
+        !gfx.graphics_failed(e10.end()) && !gfx.graphics_failed(e11.end()),
+        failures
+    );
+    failures = check(
+        !gfx.graphics_failed(e0.submit()) && !gfx.graphics_failed(e1.submit()) &&
+        !gfx.graphics_failed(e2.submit()) && !gfx.graphics_failed(e3.submit()) &&
+        !gfx.graphics_failed(e4.submit()) && !gfx.graphics_failed(e5.submit()) &&
+        !gfx.graphics_failed(e6.submit()) && !gfx.graphics_failed(e7.submit()) &&
+        !gfx.graphics_failed(e8.submit()) && !gfx.graphics_failed(e9.submit()) &&
+        !gfx.graphics_failed(e10.submit()) &&
+        !gfx.graphics_failed(e11.submit()),
+        failures
+    );
+    failures = check(
+        !gfx.graphics_failed(e0.wait()) && !gfx.graphics_failed(e1.wait()) &&
+        !gfx.graphics_failed(e2.wait()) && !gfx.graphics_failed(e3.wait()) &&
+        !gfx.graphics_failed(e4.wait()) && !gfx.graphics_failed(e5.wait()) &&
+        !gfx.graphics_failed(e6.wait()) && !gfx.graphics_failed(e7.wait()) &&
+        !gfx.graphics_failed(e8.wait()) && !gfx.graphics_failed(e9.wait()) &&
+        !gfx.graphics_failed(e10.wait()) && !gfx.graphics_failed(e11.wait()),
+        failures
+    );
+    e0.destroy();
+    e1.destroy();
+    e2.destroy();
+    e3.destroy();
+    e4.destroy();
+    e5.destroy();
+    e6.destroy();
+    e7.destroy();
+    e8.destroy();
+    e9.destroy();
+    e10.destroy();
+    e11.destroy();
+
+    // The eight pooled fences are reused by the next round of submissions.
+    var gfx.CommandEncoder w0 = device.create_command_encoder();
+    var gfx.CommandEncoder w1 = device.create_command_encoder();
+    var gfx.CommandEncoder w2 = device.create_command_encoder();
+    var gfx.CommandEncoder w3 = device.create_command_encoder();
+    var gfx.CommandEncoder w4 = device.create_command_encoder();
+    var gfx.CommandEncoder w5 = device.create_command_encoder();
+    var gfx.CommandEncoder w6 = device.create_command_encoder();
+    var gfx.CommandEncoder w7 = device.create_command_encoder();
+    failures = check(
+        w0.is_valid() && w1.is_valid() && w2.is_valid() && w3.is_valid() &&
+        w4.is_valid() && w5.is_valid() && w6.is_valid() && w7.is_valid(),
+        failures
+    );
+    failures = check(
+        !gfx.graphics_failed(w0.end()) && !gfx.graphics_failed(w1.end()) &&
+        !gfx.graphics_failed(w2.end()) && !gfx.graphics_failed(w3.end()) &&
+        !gfx.graphics_failed(w4.end()) && !gfx.graphics_failed(w5.end()) &&
+        !gfx.graphics_failed(w6.end()) && !gfx.graphics_failed(w7.end()),
+        failures
+    );
+    failures = check(
+        !gfx.graphics_failed(w0.submit()) && !gfx.graphics_failed(w1.submit()) &&
+        !gfx.graphics_failed(w2.submit()) && !gfx.graphics_failed(w3.submit()) &&
+        !gfx.graphics_failed(w4.submit()) && !gfx.graphics_failed(w5.submit()) &&
+        !gfx.graphics_failed(w6.submit()) && !gfx.graphics_failed(w7.submit()),
+        failures
+    );
+    failures = check(
+        !gfx.graphics_failed(w0.wait()) && !gfx.graphics_failed(w1.wait()) &&
+        !gfx.graphics_failed(w2.wait()) && !gfx.graphics_failed(w3.wait()) &&
+        !gfx.graphics_failed(w4.wait()) && !gfx.graphics_failed(w5.wait()) &&
+        !gfx.graphics_failed(w6.wait()) && !gfx.graphics_failed(w7.wait()),
+        failures
+    );
+    w0.destroy();
+    w1.destroy();
+    w2.destroy();
+    w3.destroy();
+    w4.destroy();
+    w5.destroy();
+    w6.destroy();
+    w7.destroy();
+
+    // Destroying a submitted encoder waits for its fence and recycles it; the
+    // next submission still succeeds.
+    {
+        var gfx.CommandEncoder d0 = device.create_command_encoder();
+        failures = check(d0.is_valid(), failures);
+        failures = check(!gfx.graphics_failed(d0.end()), failures);
+        failures = check(!gfx.graphics_failed(d0.submit()), failures);
+        d0.destroy();
+        var gfx.CommandEncoder d1 = device.create_command_encoder();
+        failures = check(d1.is_valid(), failures);
+        failures = check(!gfx.graphics_failed(d1.end()), failures);
+        failures = check(!gfx.graphics_failed(d1.submit_and_wait()), failures);
+        d1.destroy();
+    }
+
+    // Every failure above is reported through the public error values; the
+    // device stays valid through teardown of the remaining handles.
+    failures = check(device.is_valid(), failures);
+
+    pl_compute.destroy();
+    bgl_compute.destroy();
+    empty_layout.destroy();
+    sh_fill.destroy();
+    fs_solid.destroy();
+    vs_full.destroy();
+    cache.destroy();
+
+    failures = check(!gfx.graphics_failed(device.wait_idle()), failures);
+    failures = check(!gfx.graphics_failed(device.flush_deferred()), failures);
+    let gfx.ResourceStats end_stats = device.resource_stats();
+    failures = check(live_restored(base, end_stats), failures);
+    failures = check(
+        end_stats.allocation_count >= base.allocation_count, failures
+    );
+    failures = check(
+        end_stats.total_allocated_bytes >= base.total_allocated_bytes,
+        failures
+    );
+    failures = check(device.is_valid(), failures);
+
+    device.destroy();
+    adapter.destroy();
+    instance.destroy();
+
+    print(failures == 0);
+    return failures;
+}

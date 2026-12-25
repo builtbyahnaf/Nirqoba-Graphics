@@ -73,6 +73,8 @@ public const int32 GFX_ADDRESS_CLAMP_TO_BORDER = 3;
 
 public const int32 GFX_DEFERRED_MAX = 64;
 public const int32 GFX_PENDING_MAX = 16;
+public const int32 GFX_FENCE_POOL_MAX = 8;
+public const int32 GFX_RENDER_PASS_CACHE_MAX = 8;
 public const int32 GFX_DEFERRED_BUFFER = 1;
 public const int32 GFX_DEFERRED_IMAGE = 2;
 public const int32 GFX_DEFERRED_VIEW = 3;
@@ -139,6 +141,20 @@ public struct GfxAdapterState {
     public int32 error_code;
 }
 
+// Immutable render-pass state shared by encoders. Render-pass compatibility
+// depends only on formats, load operations, and layout transitions, so passes
+// with the same parameters can share one native object.
+public struct GfxRenderPassCacheEntry {
+    public bool in_use;
+    public int32 color_format;
+    public int32 color_initial_layout;
+    public int32 depth_initial_layout;
+    public bool with_depth;
+    public bool clear_color;
+    public bool clear_depth;
+    public vt.VkRenderPass render_pass;
+}
+
 public struct GfxDeviceState {
     public GfxInstanceOwner owner;
     public GfxAdapterRecord record;
@@ -166,6 +182,11 @@ public struct GfxDeviceState {
     public vk_ext.GfxVkDeviceExt ext;
     public vk_ext.GfxVkPhysicalDeviceMemoryProperties memory_properties;
     public vt.VkCommandPool transfer_pool;
+    public vt.VkPipelineCache default_pipeline_cache;
+    public vt.VkFence[8] fence_pool;
+    public int32 fence_pool_count;
+    public GfxRenderPassCacheEntry[8] render_pass_cache;
+    public int32 render_pass_cache_count;
     public uint64 next_serial;
     public GfxDeferredEntry[64] deferred;
     public int32 deferred_count;
@@ -1139,6 +1160,26 @@ void function clear_device_state(borrow mut ptr GfxDeviceState state) {
     (*state).timestamp_period_ns = 0.0 as float;
     (*state).ext = empty_device_ext();
     (*state).transfer_pool = nullptr;
+    (*state).default_pipeline_cache = nullptr;
+    (*state).fence_pool_count = 0 as int32;
+    var int fi = 0;
+    while (fi < (GFX_FENCE_POOL_MAX as int)) {
+        (*state).fence_pool[fi] = nullptr;
+        fi = fi + 1;
+    }
+    (*state).render_pass_cache_count = 0 as int32;
+    var int rpi = 0;
+    while (rpi < (GFX_RENDER_PASS_CACHE_MAX as int)) {
+        (*state).render_pass_cache[rpi].in_use = false;
+        (*state).render_pass_cache[rpi].color_format = GFX_IMAGE_FORMAT_RGBA8_UNORM;
+        (*state).render_pass_cache[rpi].color_initial_layout = 0 as int32;
+        (*state).render_pass_cache[rpi].depth_initial_layout = 0 as int32;
+        (*state).render_pass_cache[rpi].with_depth = false;
+        (*state).render_pass_cache[rpi].clear_color = false;
+        (*state).render_pass_cache[rpi].clear_depth = false;
+        (*state).render_pass_cache[rpi].render_pass = nullptr;
+        rpi = rpi + 1;
+    }
     (*state).next_serial = 0 as uint64;
     (*state).deferred_count = 0 as int32;
     (*state).pending_count = 0 as int32;
@@ -1522,12 +1563,37 @@ public void function device_init(
         return;
     }
 
+    // One persistent pipeline cache is shared by all uncached pipeline
+    // creations so the driver can reuse compiled state across calls. Failure
+    // to create it is not fatal: creation falls back to VK_NULL_HANDLE.
+    @Nullable var vt.VkPipelineCache default_cache = nullptr;
+    let vk_ext.GfxPfnCreatePipelineCache fn_default_cache =
+        device_ext.pfn_create_pipeline_cache;
+    if (fn_default_cache != nullptr) {
+        var vk_ext.GfxVkPipelineCacheCreateInfo default_cache_info =
+            vk_ext.GfxVkPipelineCacheCreateInfo {
+                sType: vk_ext.GFX_VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+                pNext: nullptr,
+                flags: 0 as uint32,
+                initialDataSize: 0 as uint64,
+                pInitialData: nullptr
+            };
+        @Nullable var vt.VkPipelineCache created_default_cache = nullptr;
+        let int32 default_cache_result = fn_default_cache(
+            raw_device, &default_cache_info, nullptr, &created_default_cache
+        ) as int32;
+        if (default_cache_result == vt.VK_SUCCESS && created_default_cache != nullptr) {
+            default_cache = created_default_cache;
+        }
+    }
+
     let uint32 api_version = record.api_version;
     (*state).device = raw_device;
     (*state).dispatch = device_dispatch;
     (*state).ext = device_ext;
     (*state).memory_properties = mem_props;
     (*state).transfer_pool = pool;
+    (*state).default_pipeline_cache = default_cache;
     (*state).graphics_queue = graphics_queue;
     (*state).compute_queue = compute_queue;
     (*state).transfer_queue = transfer_queue;
@@ -2287,6 +2353,17 @@ int32 function raw_create_fence(
     borrow mut ptr GfxDeviceState dev,
     borrow mut ptr vt.VkFence out_fence
 ) {
+    // Prefer a pooled fence that `raw_recycle_fence` already reset.
+    while ((*dev).fence_pool_count > (0 as int32)) {
+        let int top = ((*dev).fence_pool_count as int) - 1;
+        let vt.VkFence pooled = (*dev).fence_pool[top];
+        (*dev).fence_pool[top] = nullptr;
+        (*dev).fence_pool_count = (*dev).fence_pool_count - (1 as int32);
+        if (pooled != nullptr) {
+            out_fence[0] = pooled;
+            return GFX_ERR_NONE;
+        }
+    }
     var ptr vk_ext.GfxVkFenceCreateInfo info =
         memory.allocate<vk_ext.GfxVkFenceCreateInfo>(sizeof(vk_ext.GfxVkFenceCreateInfo));
     if (info == nullptr) {
@@ -2316,6 +2393,25 @@ void function raw_destroy_fence(borrow mut ptr GfxDeviceState dev, vt.VkFence fe
     }
     let vk_ext.GfxPfnDestroyFence fn_destroy = (*dev).ext.pfn_destroy_fence;
     fn_destroy((*dev).device, fence, nullptr);
+}
+
+// Returns a completed fence to the device pool for the next submission. The
+// fence is reset before being pooled so it can be reused without an extra
+// reset call; when the pool is full or the reset fails it is destroyed.
+void function raw_recycle_fence(borrow mut ptr GfxDeviceState dev, vt.VkFence fence) {
+    if (fence == nullptr) {
+        return;
+    }
+    if ((*dev).fence_pool_count < (GFX_FENCE_POOL_MAX as int32) && device_is_valid(dev)) {
+        let int32 reset_result = (*dev).dispatch.reset_fence(fence);
+        if (reset_result == vt.VK_SUCCESS) {
+            let int idx = (*dev).fence_pool_count as int;
+            (*dev).fence_pool[idx] = fence;
+            (*dev).fence_pool_count = (*dev).fence_pool_count + (1 as int32);
+            return;
+        }
+    }
+    raw_destroy_fence(dev, fence);
 }
 
 // Waits for one fence. Returns GFX_ERR_NONE when signaled, GFX_ERR_TIMEOUT when
@@ -2901,7 +2997,11 @@ int32 function image_record_upload(
         return submit_err;
     }
     let int32 wait_err = raw_wait_fence(dev, fence, 0xFFFFFFFFFFFFFFFF as uint64);
-    raw_destroy_fence(dev, fence);
+    if (wait_err == GFX_ERR_NONE) {
+        raw_recycle_fence(dev, fence);
+    } else {
+        raw_destroy_fence(dev, fence);
+    }
     raw_free_command(dev, cmd);
     if (wait_err != GFX_ERR_NONE) {
         return wait_err;
@@ -3503,7 +3603,7 @@ void function pending_clear_entry(borrow mut ptr GfxDeviceState dev, int index) 
     (*dev).pending[index].staging_memory = nullptr;
 }
 
-void function pending_complete_entry(borrow mut ptr GfxDeviceState dev, int index) {
+void function pending_complete_entry(borrow mut ptr GfxDeviceState dev, int index, bool recycle_fence) {
     if (!(*dev).pending[index].in_use) {
         return;
     }
@@ -3511,7 +3611,11 @@ void function pending_complete_entry(borrow mut ptr GfxDeviceState dev, int inde
     let vt.VkCommandBuffer cmd = (*dev).pending[index].command_buffer;
     let vt.VkBuffer sbuf = (*dev).pending[index].staging_buffer;
     let vt.VkDeviceMemory smem = (*dev).pending[index].staging_memory;
-    raw_destroy_fence(dev, fence);
+    if (recycle_fence) {
+        raw_recycle_fence(dev, fence);
+    } else {
+        raw_destroy_fence(dev, fence);
+    }
     raw_free_command(dev, cmd);
     raw_destroy_buffer(dev, sbuf, smem);
     pending_clear_entry(dev, index);
@@ -3524,17 +3628,21 @@ int32 function device_reap_pending(borrow mut ptr GfxDeviceState dev, bool wait_
         if ((*dev).pending[pi].in_use) {
             let vt.VkFence fence = (*dev).pending[pi].fence;
             var bool ready = false;
+            var bool recycle = false;
             if (wait_all) {
                 let int32 wait_err = raw_wait_fence(dev, fence, 0xFFFFFFFFFFFFFFFF as uint64);
                 ready = true;
-                if (wait_err != GFX_ERR_NONE) {
-                    ready = true;
+                if (wait_err == GFX_ERR_NONE) {
+                    recycle = true;
                 }
             } else {
                 ready = raw_fence_signaled(dev, fence);
+                if (ready) {
+                    recycle = true;
+                }
             }
             if (ready) {
-                pending_complete_entry(dev, pi);
+                pending_complete_entry(dev, pi, recycle);
             }
         }
         pi = pi + 1;
@@ -3627,6 +3735,42 @@ void function cleanup_device_objects(borrow mut ptr GfxDeviceState dev) {
         fn_destroy_pool((*dev).device, (*dev).transfer_pool, nullptr);
         (*dev).transfer_pool = nullptr;
     }
+    if ((*dev).default_pipeline_cache != nullptr) {
+        let vk_ext.GfxPfnDestroyPipelineCache fn_destroy_cache =
+            (*dev).ext.pfn_destroy_pipeline_cache;
+        if (fn_destroy_cache != nullptr) {
+            fn_destroy_cache((*dev).device, (*dev).default_pipeline_cache, nullptr);
+        }
+        (*dev).default_pipeline_cache = nullptr;
+    }
+    var int fi = 0;
+    while (fi < ((*dev).fence_pool_count as int)) {
+        if ((*dev).fence_pool[fi] != nullptr) {
+            let vk_ext.GfxPfnDestroyFence fn_destroy_fence =
+                (*dev).ext.pfn_destroy_fence;
+            if (fn_destroy_fence != nullptr) {
+                fn_destroy_fence((*dev).device, (*dev).fence_pool[fi], nullptr);
+            }
+            (*dev).fence_pool[fi] = nullptr;
+        }
+        fi = fi + 1;
+    }
+    (*dev).fence_pool_count = 0 as int32;
+    var int rpi = 0;
+    while (rpi < ((*dev).render_pass_cache_count as int)) {
+        let vt.VkRenderPass cached_rp = (*dev).render_pass_cache[rpi].render_pass;
+        if (cached_rp != nullptr) {
+            let vk.PFN_vkDestroyRenderPass fn_destroy_rp =
+                (*dev).dispatch.pfn_destroy_render_pass;
+            if (fn_destroy_rp != nullptr) {
+                fn_destroy_rp((*dev).device, cached_rp, nullptr);
+            }
+        }
+        (*dev).render_pass_cache[rpi].render_pass = nullptr;
+        (*dev).render_pass_cache[rpi].in_use = false;
+        rpi = rpi + 1;
+    }
+    (*dev).render_pass_cache_count = 0 as int32;
 }
 
 int32 function find_free_deferred_slot(borrow mut ptr GfxDeviceState dev) {
@@ -3879,7 +4023,11 @@ int32 function raw_submit_and_wait(borrow mut ptr GfxDeviceState dev, vt.VkComma
         return submit_err;
     }
     let int32 wait_err = raw_wait_fence(dev, fence, 0xFFFFFFFFFFFFFFFF as uint64);
-    raw_destroy_fence(dev, fence);
+    if (wait_err == GFX_ERR_NONE) {
+        raw_recycle_fence(dev, fence);
+    } else {
+        raw_destroy_fence(dev, fence);
+    }
     raw_free_command(dev, cmd);
     return wait_err;
 }
@@ -3934,7 +4082,11 @@ int32 function raw_submit_and_enqueue(
     if (slot < (0 as int32)) {
         // No tracking slot available: complete this submission synchronously.
         let int32 wait_err = raw_wait_fence(dev, fence, 0xFFFFFFFFFFFFFFFF as uint64);
-        raw_destroy_fence(dev, fence);
+        if (wait_err == GFX_ERR_NONE) {
+            raw_recycle_fence(dev, fence);
+        } else {
+            raw_destroy_fence(dev, fence);
+        }
         raw_free_command(dev, cmd);
         raw_destroy_buffer(dev, staging_buffer, staging_memory);
         return wait_err;
@@ -7284,30 +7436,10 @@ public void function pipeline_init(
         pipeline_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
         return;
     }
-    var GfxPipelineCacheState transient_cache = GfxPipelineCacheState {
-        device_owner: nullptr,
-        device: nullptr,
-        dispatch: empty_device_dispatch(),
-        ext: empty_device_ext(),
-        cache: nullptr,
-        alive: false,
-        destroyed: false,
-        error_kind: GFX_ERR_NONE,
-        error_code: 0 as int32
-    };
-    pipeline_cache_init(&transient_cache, device);
-    if (!pipeline_cache_is_valid(&transient_cache)) {
-        let int32 kind = pipeline_cache_error_kind(&transient_cache);
-        let int32 code = pipeline_cache_error_code(&transient_cache);
-        pipeline_cache_destroy(&transient_cache);
-        pipeline_fail(state, kind, code);
-        return;
-    }
     pipeline_build(
         state, device, layout, vertex_shader, fragment_shader,
-        transient_cache.cache, false, desc
+        (*device).default_pipeline_cache, false, desc
     );
-    pipeline_cache_destroy(&transient_cache);
 }
 
 public void function pipeline_init_cached(
@@ -7345,6 +7477,9 @@ public void function pipeline_init_compute(
         pipeline_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
         return;
     }
+    // Compute pipeline creation keeps a short-lived cache: on the validated
+    // Intel driver a persistent cache makes repeated compute pipeline creation
+    // slower (measured ~60-120 us versus ~2 us), unlike graphics pipelines.
     var GfxPipelineCacheState transient_cache = GfxPipelineCacheState {
         device_owner: nullptr,
         device: nullptr,
@@ -7798,6 +7933,7 @@ public int32 function render_target_bind_color_texture(
 public struct GfxEncoderRenderPassEntry {
     public vt.VkRenderPass render_pass;
     public vt.VkFramebuffer framebuffer;
+    public bool render_pass_owned;
     public ptr void color_image_owner;
     public ptr void depth_image_owner;
     public int32 color_format;
@@ -7824,6 +7960,7 @@ public struct GfxEncoderVertexBinding {
 public struct GfxEncoderPassCreated {
     public vt.VkRenderPass render_pass;
     public vt.VkFramebuffer framebuffer;
+    public bool render_pass_owned;
     public int32 error_kind;
     public int32 error_code;
 }
@@ -7921,6 +8058,7 @@ GfxEncoderRenderPassEntry function empty_encoder_pass_entry() {
     return GfxEncoderRenderPassEntry {
         render_pass: nullptr,
         framebuffer: nullptr,
+        render_pass_owned: false,
         color_image_owner: nullptr,
         depth_image_owner: nullptr,
         color_format: GFX_IMAGE_FORMAT_RGBA8_UNORM,
@@ -7953,6 +8091,7 @@ GfxEncoderPassCreated function empty_encoder_pass_created() {
     return GfxEncoderPassCreated {
         render_pass: nullptr,
         framebuffer: nullptr,
+        render_pass_owned: false,
         error_kind: GFX_ERR_NONE,
         error_code: 0 as int32
     };
@@ -7986,97 +8125,135 @@ GfxEncoderPassCreated function encoder_create_pass(
         out.error_kind = GFX_ERR_UNSUPPORTED;
         return out;
     }
-    var int32 color_load = vt.VK_ATTACHMENT_LOAD_OP_LOAD;
-    if (clear_color) {
-        color_load = vt.VK_ATTACHMENT_LOAD_OP_CLEAR;
-    }
-    var int32 depth_load = vt.VK_ATTACHMENT_LOAD_OP_LOAD;
-    if (clear_depth) {
-        depth_load = vt.VK_ATTACHMENT_LOAD_OP_CLEAR;
-    }
-    var vt.VkAttachmentDescription[2] atts = [
-        vt.VkAttachmentDescription {
-            flags: 0 as uint32,
-            format: vk_color,
-            samples: vt.VK_SAMPLE_COUNT_1_BIT,
-            loadOp: color_load,
-            storeOp: vt.VK_ATTACHMENT_STORE_OP_STORE,
-            stencilLoadOp: vt.VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-            stencilStoreOp: vt.VK_ATTACHMENT_STORE_OP_DONT_CARE,
-            initialLayout: color_initial_layout,
-            finalLayout: vt.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-        },
-        vt.VkAttachmentDescription {
-            flags: 0 as uint32,
-            format: vt.VK_FORMAT_D32_SFLOAT,
-            samples: vt.VK_SAMPLE_COUNT_1_BIT,
-            loadOp: depth_load,
-            storeOp: vt.VK_ATTACHMENT_STORE_OP_STORE,
-            stencilLoadOp: vt.VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-            stencilStoreOp: vt.VK_ATTACHMENT_STORE_OP_DONT_CARE,
-            initialLayout: depth_initial_layout,
-            finalLayout: vt.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+    // Reuse a cached render pass when format, load operations, and initial
+    // layouts match; only the framebuffer (which names the image views)
+    // differs between targets.
+    @Nullable var vt.VkRenderPass rp = nullptr;
+    var bool rp_from_cache = false;
+    var int ci = 0;
+    while (ci < ((*dev).render_pass_cache_count as int)) {
+        if (rp == nullptr && (*dev).render_pass_cache[ci].in_use &&
+            (*dev).render_pass_cache[ci].render_pass != nullptr &&
+            (*dev).render_pass_cache[ci].color_format == color_format &&
+            (*dev).render_pass_cache[ci].color_initial_layout == color_initial_layout &&
+            (*dev).render_pass_cache[ci].with_depth == with_depth &&
+            (*dev).render_pass_cache[ci].clear_color == clear_color &&
+            (!with_depth || (
+                (*dev).render_pass_cache[ci].clear_depth == clear_depth &&
+                (*dev).render_pass_cache[ci].depth_initial_layout == depth_initial_layout
+            ))) {
+            rp = (*dev).render_pass_cache[ci].render_pass;
+            rp_from_cache = true;
         }
-    ];
-    var vt.VkAttachmentReference color_ref = vt.VkAttachmentReference {
-        attachment: 0 as uint32,
-        layout: vt.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-    };
-    var vt.VkAttachmentReference depth_ref = vt.VkAttachmentReference {
-        attachment: 1 as uint32,
-        layout: vt.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-    };
-    @Nullable var ptr vt.VkAttachmentReference depth_ref_ptr = nullptr;
+        ci = ci + 1;
+    }
     var uint32 attachment_count = 1 as uint32;
     if (with_depth) {
-        depth_ref_ptr = &depth_ref;
         attachment_count = 2 as uint32;
     }
-    var vt.VkSubpassDescription subpass = vt.VkSubpassDescription {
-        flags: 0 as uint32,
-        pipelineBindPoint: vt.VK_PIPELINE_BIND_POINT_GRAPHICS,
-        inputAttachmentCount: 0 as uint32,
-        pInputAttachments: nullptr,
-        colorAttachmentCount: 1 as uint32,
-        pColorAttachments: &color_ref,
-        pResolveAttachments: nullptr,
-        pDepthStencilAttachment: depth_ref_ptr,
-        preserveAttachmentCount: 0 as uint32,
-        pPreserveAttachments: nullptr
-    };
-    var uint32 stage_mask = vt.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    var uint32 access_mask = vt.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    if (with_depth) {
-        stage_mask = stage_mask | vt.VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-            vt.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-        access_mask = access_mask | vt.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    }
-    var vt.VkSubpassDependency dep = vt.VkSubpassDependency {
-        srcSubpass: vt.VK_SUBPASS_EXTERNAL,
-        dstSubpass: 0 as uint32,
-        srcStageMask: stage_mask,
-        dstStageMask: stage_mask,
-        srcAccessMask: 0 as uint32,
-        dstAccessMask: access_mask,
-        dependencyFlags: 0 as uint32
-    };
-    var vt.VkRenderPassCreateInfo rp_info = vt.VkRenderPassCreateInfo {
-        sType: vt.VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-        pNext: nullptr,
-        flags: 0 as uint32,
-        attachmentCount: attachment_count,
-        pAttachments: &atts[0],
-        subpassCount: 1 as uint32,
-        pSubpasses: &subpass,
-        dependencyCount: 1 as uint32,
-        pDependencies: &dep
-    };
-    @Nullable var vt.VkRenderPass rp = nullptr;
-    let vk.PFN_vkCreateRenderPass fn_rp = (*dev).dispatch.pfn_create_render_pass;
-    let int32 rp_result = fn_rp((*dev).device, &rp_info, nullptr, &rp) as int32;
-    if (rp_result != vt.VK_SUCCESS || rp == nullptr) {
-        out.error_kind = map_creation_error(rp_result);
-        return out;
+    if (rp == nullptr) {
+        var int32 color_load = vt.VK_ATTACHMENT_LOAD_OP_LOAD;
+        if (clear_color) {
+            color_load = vt.VK_ATTACHMENT_LOAD_OP_CLEAR;
+        }
+        var int32 depth_load = vt.VK_ATTACHMENT_LOAD_OP_LOAD;
+        if (clear_depth) {
+            depth_load = vt.VK_ATTACHMENT_LOAD_OP_CLEAR;
+        }
+        var vt.VkAttachmentDescription[2] atts = [
+            vt.VkAttachmentDescription {
+                flags: 0 as uint32,
+                format: vk_color,
+                samples: vt.VK_SAMPLE_COUNT_1_BIT,
+                loadOp: color_load,
+                storeOp: vt.VK_ATTACHMENT_STORE_OP_STORE,
+                stencilLoadOp: vt.VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                stencilStoreOp: vt.VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                initialLayout: color_initial_layout,
+                finalLayout: vt.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+            },
+            vt.VkAttachmentDescription {
+                flags: 0 as uint32,
+                format: vt.VK_FORMAT_D32_SFLOAT,
+                samples: vt.VK_SAMPLE_COUNT_1_BIT,
+                loadOp: depth_load,
+                storeOp: vt.VK_ATTACHMENT_STORE_OP_STORE,
+                stencilLoadOp: vt.VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                stencilStoreOp: vt.VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                initialLayout: depth_initial_layout,
+                finalLayout: vt.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+            }
+        ];
+        var vt.VkAttachmentReference color_ref = vt.VkAttachmentReference {
+            attachment: 0 as uint32,
+            layout: vt.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+        };
+        var vt.VkAttachmentReference depth_ref = vt.VkAttachmentReference {
+            attachment: 1 as uint32,
+            layout: vt.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+        };
+        @Nullable var ptr vt.VkAttachmentReference depth_ref_ptr = nullptr;
+        if (with_depth) {
+            depth_ref_ptr = &depth_ref;
+        }
+        var vt.VkSubpassDescription subpass = vt.VkSubpassDescription {
+            flags: 0 as uint32,
+            pipelineBindPoint: vt.VK_PIPELINE_BIND_POINT_GRAPHICS,
+            inputAttachmentCount: 0 as uint32,
+            pInputAttachments: nullptr,
+            colorAttachmentCount: 1 as uint32,
+            pColorAttachments: &color_ref,
+            pResolveAttachments: nullptr,
+            pDepthStencilAttachment: depth_ref_ptr,
+            preserveAttachmentCount: 0 as uint32,
+            pPreserveAttachments: nullptr
+        };
+        var uint32 stage_mask = vt.VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        var uint32 access_mask = vt.VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        if (with_depth) {
+            stage_mask = stage_mask | vt.VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                vt.VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+            access_mask = access_mask | vt.VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        }
+        var vt.VkSubpassDependency dep = vt.VkSubpassDependency {
+            srcSubpass: vt.VK_SUBPASS_EXTERNAL,
+            dstSubpass: 0 as uint32,
+            srcStageMask: stage_mask,
+            dstStageMask: stage_mask,
+            srcAccessMask: 0 as uint32,
+            dstAccessMask: access_mask,
+            dependencyFlags: 0 as uint32
+        };
+        var vt.VkRenderPassCreateInfo rp_info = vt.VkRenderPassCreateInfo {
+            sType: vt.VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+            pNext: nullptr,
+            flags: 0 as uint32,
+            attachmentCount: attachment_count,
+            pAttachments: &atts[0],
+            subpassCount: 1 as uint32,
+            pSubpasses: &subpass,
+            dependencyCount: 1 as uint32,
+            pDependencies: &dep
+        };
+        let vk.PFN_vkCreateRenderPass fn_rp = (*dev).dispatch.pfn_create_render_pass;
+        let int32 rp_result = fn_rp((*dev).device, &rp_info, nullptr, &rp) as int32;
+        if (rp_result != vt.VK_SUCCESS || rp == nullptr) {
+            out.error_kind = map_creation_error(rp_result);
+            return out;
+        }
+        if ((*dev).render_pass_cache_count < (GFX_RENDER_PASS_CACHE_MAX as int32)) {
+            let int slot = (*dev).render_pass_cache_count as int;
+            (*dev).render_pass_cache[slot].in_use = true;
+            (*dev).render_pass_cache[slot].color_format = color_format;
+            (*dev).render_pass_cache[slot].color_initial_layout = color_initial_layout;
+            (*dev).render_pass_cache[slot].depth_initial_layout = depth_initial_layout;
+            (*dev).render_pass_cache[slot].with_depth = with_depth;
+            (*dev).render_pass_cache[slot].clear_color = clear_color;
+            (*dev).render_pass_cache[slot].clear_depth = clear_depth;
+            (*dev).render_pass_cache[slot].render_pass = rp;
+            (*dev).render_pass_cache_count = (*dev).render_pass_cache_count + (1 as int32);
+            rp_from_cache = true;
+        }
     }
     var vt.VkImageView[2] fb_views = [color_view, depth_view];
     var vt.VkFramebufferCreateInfo fb_info = vt.VkFramebufferCreateInfo {
@@ -8094,13 +8271,16 @@ GfxEncoderPassCreated function encoder_create_pass(
     let vk.PFN_vkCreateFramebuffer fn_fb = (*dev).dispatch.pfn_create_framebuffer;
     let int32 fb_result = fn_fb((*dev).device, &fb_info, nullptr, &fb) as int32;
     if (fb_result != vt.VK_SUCCESS || fb == nullptr) {
-        let vk.PFN_vkDestroyRenderPass fn_destroy_rp = (*dev).dispatch.pfn_destroy_render_pass;
-        fn_destroy_rp((*dev).device, rp, nullptr);
+        if (!rp_from_cache) {
+            let vk.PFN_vkDestroyRenderPass fn_destroy_rp = (*dev).dispatch.pfn_destroy_render_pass;
+            fn_destroy_rp((*dev).device, rp, nullptr);
+        }
         out.error_kind = map_creation_error(fb_result);
         return out;
     }
     out.render_pass = rp;
     out.framebuffer = fb;
+    out.render_pass_owned = !rp_from_cache;
     out.error_kind = GFX_ERR_NONE;
     out.error_code = 0 as int32;
     return out;
@@ -8265,7 +8445,10 @@ void function encoder_destroy_pass_objects(borrow mut ptr GfxCommandEncoderState
         if (fb != nullptr && (*state).dispatch.pfn_destroy_framebuffer != nullptr) {
             (*state).dispatch.pfn_destroy_framebuffer((*state).device, fb, nullptr);
         }
-        if (rp != nullptr && (*state).dispatch.pfn_destroy_render_pass != nullptr) {
+        // Render passes served from the device cache stay alive until the
+        // device is destroyed; only encoder-owned fallbacks are released here.
+        if ((*state).passes[i].render_pass_owned && rp != nullptr &&
+            (*state).dispatch.pfn_destroy_render_pass != nullptr) {
             (*state).dispatch.pfn_destroy_render_pass((*state).device, rp, nullptr);
         }
         (*state).passes[i] = empty_encoder_pass_entry();
@@ -8503,6 +8686,7 @@ void function encoder_begin_pass(
     (*state).passes[idx] = GfxEncoderRenderPassEntry {
         render_pass: created.render_pass,
         framebuffer: created.framebuffer,
+        render_pass_owned: created.render_pass_owned,
         color_image_owner: color_owner,
         depth_image_owner: depth_owner,
         color_format: (*color_view).format,
@@ -9400,7 +9584,7 @@ public int32 function command_encoder_wait(borrow mut ptr GfxCommandEncoderState
         return command_encoder_fail(state, wait_err, 0 as int32);
     }
     if (!(*state).fence_shared) {
-        raw_destroy_fence(dev, (*state).fence);
+        raw_recycle_fence(dev, (*state).fence);
     }
     raw_free_command(dev, (*state).cmd);
     (*state).fence = nullptr;
@@ -9447,7 +9631,7 @@ public void function command_encoder_destroy(borrow mut ptr GfxCommandEncoderSta
                 );
                 if (wait_err == GFX_ERR_NONE) {
                     if (!(*state).fence_shared) {
-                        raw_destroy_fence(dev, (*state).fence);
+                        raw_recycle_fence(dev, (*state).fence);
                     }
                     (*state).fence_shared = false;
                     raw_free_command(dev, (*state).cmd);
@@ -9458,7 +9642,8 @@ public void function command_encoder_destroy(borrow mut ptr GfxCommandEncoderSta
                 }
             } else if (!(*state).submitted) {
                 if ((*state).fence != nullptr) {
-                    raw_destroy_fence(dev, (*state).fence);
+                    // Never submitted, so the fence is idle and safe to reuse.
+                    raw_recycle_fence(dev, (*state).fence);
                     (*state).fence = nullptr;
                 }
                 if ((*state).cmd != nullptr) {
@@ -13111,31 +13296,11 @@ public void function material_pipeline_init(
         pipeline_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
         return;
     }
-    var GfxPipelineCacheState transient_cache = GfxPipelineCacheState {
-        device_owner: nullptr,
-        device: nullptr,
-        dispatch: empty_device_dispatch(),
-        ext: empty_device_ext(),
-        cache: nullptr,
-        alive: false,
-        destroyed: false,
-        error_kind: GFX_ERR_NONE,
-        error_code: 0 as int32
-    };
-    pipeline_cache_init(&transient_cache, device);
-    if (!pipeline_cache_is_valid(&transient_cache)) {
-        let int32 kind = pipeline_cache_error_kind(&transient_cache);
-        let int32 code = pipeline_cache_error_code(&transient_cache);
-        pipeline_cache_destroy(&transient_cache);
-        pipeline_fail(state, kind, code);
-        return;
-    }
     var ptr GfxPipelineLayoutState pl = &(*material).pipeline_layout;
     pipeline_build(
         state, device, pl, vertex_shader, fragment_shader,
-        transient_cache.cache, false, desc
+        (*device).default_pipeline_cache, false, desc
     );
-    pipeline_cache_destroy(&transient_cache);
 }
 
 // Binds the material's set 0, binds the pipeline, binds mesh buffers at vertex
