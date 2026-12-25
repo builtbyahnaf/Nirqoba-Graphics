@@ -86,6 +86,15 @@ compute do not touch the platform module. The platform code audit and the
 requirements for an unvalidated Linux (X11/XCB/Wayland) implementation are in
 `docs/platform-support.md`; no Linux code is built or claimed.
 
+Phase 8 also adds the deterministic `BackendKind.Test` backend and its
+validation suite, `tests/test_backend.nrqba`. The test backend is CPU-side
+argument validation, state tracking, and statistics only: it allocates ordinary
+host memory for buffers and images, completes submissions immediately, never
+executes GPU work, and never loads a Vulkan driver. Passing tests against it
+therefore prove the public API's validation order, error kinds, lifetime rules,
+and accounting, and must not be read as evidence of real GPU execution or
+driver behavior; real hardware coverage remains in the Vulkan-backed suites.
+
 Shader test assets are committed SPIR-V binaries under `tests/shaders/`
 assembled by the committed Python helper `tools/make_spirv.py`; no `glslc` or
 `spirv-val` is required or available on the validation machine.
@@ -402,6 +411,54 @@ Phase 7 (`texture_utilities.nrqba`):
   destroy. Teardown restores live/allocated/deferred counters with cumulative
   counters monotonic. Mipmap levels 1 and 2 are only observable through the
   explicit-LOD probe because `Image.readback` reads the base level only.
+
+Phase 8 (`test_backend.nrqba`, 434 checks, CPU-only through
+`BackendKind.Test`, plus the driverless `BackendKind.Null`):
+
+- Backend metadata: `backend_info` titles, availability flags, and priorities
+  for `Auto`, `Vulkan`, `Test`, and `Null`; `resolve_backend` leaves explicit
+  kinds unchanged and resolves `Auto` to `Vulkan`.
+- Instance and adapter: a `Test` instance is valid with one synthetic adapter
+  named "Nirqoba Test Backend", zeroed vendor/device/API/driver/heap/memory
+  fields, and graphics/compute/transfer queue flags; `select_adapter` rejects
+  out-of-range indices with `InvalidArgument`, `request_adapter` picks index 0,
+  and adapter destroy is idempotent.
+- Device: a valid adapter yields a valid device with zero timeline/timestamp/
+  swapchain capability, 256-byte push constants, 16384 2D image limit, 8 color
+  attachments, compute/sampled-image/depth support, zero timestamp period, and
+  graphics/compute/transfer queue handles reporting family index 0.
+- Resources: buffers report their allocation, map/write/read/upload/download
+  round-trip bytes, unmapped access and out-of-range transfers fail, and
+  uploads complete without deferred work; images upload and read back bytes and
+  report their layout; views and samplers track dimensions and default
+  anisotropy while anisotropic requests report `Unsupported`; render targets
+  with and without depth create, upload, read color and depth, reject
+  `read_depth` without depth, and release all embedded objects on destroy;
+  exact live/allocated/deferred and cumulative allocation statistics are
+  asserted after every step, including rollback-free failure paths that leave
+  accounting unchanged.
+- Shaders and descriptors: SPIR-V files load with derived stages and expected
+  word counts, corrupt magic or wrong stage reports `ShaderLoadFailed` or
+  `InvalidArgument`; bind group layouts copy bindings and validate set index,
+  device, and descriptor kind, including `Unsupported` for storage images;
+  bind groups track completeness and update validity; pipeline layouts
+  validate push-constant ranges.
+- Pipelines and encoders: caller pipeline caches report size 0 and reject
+  `save` with `Unsupported`; graphics and compute pipelines record color
+  format, depth usage, topology, vertex binding mask, set serials, and
+  compute/graphics kind, and reject wrong-stage or cross-device inputs; the
+  encoder validates recording order, pass begin/end, bound pipelines, sets,
+  buffers, viewport/scissor bounds, push-constant ranges, and dispatch counts;
+  a full graphics plus compute recording run asserts the exact ten-field
+  `RenderStats` tuple, propagates uploaded color and cleared depth through the
+  test image store, and reports submitted/complete state after
+  `submit_and_wait`.
+- Driverless paths: `Test` surfaces and swapchains, GPU timers, pipeline-cache
+  serialization, and null-device calls report `Unsupported`, `InvalidState`, or
+  invalid handles as appropriate; a `Null` instance has zero adapters and
+  rejects adapter, device, surface, and resource calls; cross-device pipeline
+  and buffer checks report `InvalidArgument`; three nested instance cycles and
+  final teardown leave zero live resources with cumulative counters preserved.
 
 Hardware note (validated Intel Iris Xe, UMA): all buffer kinds selected memory
 type index `1`, which is both `DEVICE_LOCAL` and `HOST_VISIBLE` (and coherent).

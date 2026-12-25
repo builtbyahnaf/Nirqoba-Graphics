@@ -573,9 +573,21 @@ point, or an adapter is missing. Surface extensions (`VK_KHR_surface` and the
 platform's native surface extension, `VK_KHR_win32_surface` on Windows) are
 optional at instance creation: when absent, the instance is still usable for
 offscreen work and `create_surface` reports `ExtensionUnavailable`.
-`BackendKind.Null` is a deterministic, driver-free test backend: its instance
-is valid, has zero adapters, adapter requests fail with
-`AdapterUnavailable`, and surface creation reports `Unsupported`.
+`BackendKind.Null` is a deterministic, driver-free backend: its instance is
+valid, has zero adapters, adapter requests fail with `AdapterUnavailable`, and
+surface creation reports `Unsupported`. `BackendKind.Test` is a deterministic,
+in-process validation backend: its instance reports one synthetic adapter with
+zeroed identity and memory fields, a fixed capability set, and a device whose
+buffers, images, and render targets are backed by ordinary host memory. The
+test backend validates arguments, ordering, resource lifetimes, and statistics
+on the CPU and completes submissions immediately; it executes no GPU work and
+never loads a Vulkan driver. `backend_info` reports each compiled-in backend's
+kind, name, availability, and reported priority (`Auto` 200, `Vulkan` 100,
+`Test` 10, `Null` 0), and `resolve_backend` maps `Auto` to `Vulkan` and
+the explicit backend kinds to themselves. On `Test` and `Null`, swapchains,
+surfaces, pipeline-cache serialization, anisotropic samplers, and GPU timers
+report `Unsupported`; `Test` devices report no swapchain, timeline, or
+timestamp capability.
 
 Capability queries are snapshots. A `DeviceCapabilities` value reports API
 level, push-constant limit, 2D image limit, color attachment count, and feature

@@ -406,6 +406,34 @@ uses its own release version, independent of the Nirqoba compiler version.
   the synchronous-frame timings (GPU/driver wake-up latency dominates) are
   recorded in `docs/validation.md`.
 
+- Phase 8 deterministic test backend: `BackendKind.Test` (a driver-free,
+  CPU-only backend) plus `backend_info(kind)` and `resolve_backend(requested)`
+  for backend metadata and resolution. A `Test` instance exposes one synthetic
+  adapter ("Nirqoba Test Backend") and a device reporting zeroed identity,
+  heap, API, driver, and timestamp fields with a fixed capability snapshot
+  (256-byte push constants, 16384 2D image limit, 8 color attachments, compute,
+  sampled images, depth, and no swapchain, timeline, or timestamp support).
+  Buffers, images, views, samplers, render targets, shader modules, bind group
+  layouts, bind groups, pipeline caches, pipelines, and command encoders are
+  validated and tracked on the CPU: buffer storage is host memory with direct
+  map/write/read/upload/download, images copy bytes in host memory, render
+  targets allocate their embedded attachments, bindings and pipeline state are
+  checked in the same order as the Vulkan path, and command recording checks
+  pass/pipeline/buffer/viewport/scissor/push-constant/dispatch rules and
+  accumulates render statistics. Submissions complete immediately, image
+  layouts are applied at completion, and surfaces, swapchains, pipeline-cache
+  serialization, anisotropic samplers, and GPU timers report `Unsupported`.
+  The test backend never executes GPU work and never loads a Vulkan driver;
+  it is Windows-independent.
+- Phase 8 deterministic backend validation: `tests/test_backend.nrqba` runs
+  434 checks covering backend metadata and resolution, synthetic adapter and
+  device capabilities, queues, buffers, images, views, samplers, render
+  targets, shaders, bind group layouts and groups, pipeline caches, graphics
+  and compute pipelines, command encoder validation and statistics, full
+  cross-device isolation, driverless surface/swapchain/timer paths, the null
+  backend, repeated instance cycles, and exact resource accounting through
+  teardown.
+
 ### Changed
 
 - Phase 7 resource and pipeline reuse, guided by measurements on the validated

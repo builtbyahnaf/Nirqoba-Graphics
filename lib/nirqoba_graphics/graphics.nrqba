@@ -380,7 +380,8 @@ public bool function camera_is_valid(Camera c) {
 public enum BackendKind {
     Auto,
     Vulkan,
-    Null
+    Null,
+    Test
 }
 
 public enum QueueKind {
@@ -1155,6 +1156,14 @@ public BackendInfo function backend_info(BackendKind kind) {
             priority: 0 as int32
         };
     }
+    if (kind == BackendKind.Test) {
+        return BackendInfo {
+            kind: BackendKind.Test,
+            name: "test",
+            compiled_in: true,
+            priority: 10 as int32
+        };
+    }
     return BackendInfo {
         kind: BackendKind.Auto,
         name: "auto",
@@ -1279,6 +1288,9 @@ public class Instance {
         }
         if (kind == internal.GFX_BACKEND_NULL) {
             return BackendKind.Null;
+        }
+        if (kind == internal.GFX_BACKEND_TEST) {
+            return BackendKind.Test;
         }
         return BackendKind.Auto;
     }
