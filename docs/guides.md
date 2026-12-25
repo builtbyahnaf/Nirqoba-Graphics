@@ -210,10 +210,9 @@ let gfx.GraphicsError up = buffer.upload(bytes, 1024 as uint64);
 - `BufferDesc.size` is always bytes. `kind` selects usage (`Vertex`, `Index`,
   `Uniform`, `Storage`, `Staging`); `host_visible` requests host-accessible
   coherent memory. Staging buffers are always host visible.
-- Resources are suballocated from per-memory-type pools (large resources use a
-  dedicated allocation); the allocator's internals are not observable through
-  the buffer API. The adapter's actual choice
-  is reported by `memory_type_index()`, `memory_alignment()`,
+- Resources are suballocated from per-memory-type pools (resources at or above
+  the dedicated threshold use a dedicated allocation). The adapter's actual
+  choice is reported by `memory_type_index()`, `memory_alignment()`,
   `is_host_visible()`, and `is_device_local()`. On the validated UMA adapter,
   even device-local requests received host-visible coherent device-local memory
   (type index 1), so transfers take the direct path there. Do not assume that
@@ -237,9 +236,40 @@ let gfx.GraphicsError up = buffer.upload(bytes, 1024 as uint64);
   4. Use `Buffer.download` or `compute.readback_storage_buffer` to read results.
 - Internal staging allocations are not reported in `ResourceStats`.
 
+Memory pool policy and statistics:
+
+```nirqoba
+var gfx.MemoryPolicy policy = device.memory_policy();
+policy.block_bytes = 2097152 as uint64;       // 2 MiB blocks
+policy.allow_growth = false;
+let gfx.GraphicsError set = device.set_memory_policy(policy);
+let gfx.MemoryStats stats = device.memory_stats();
+let uint64 released = device.trim_memory();
+```
+
+- `default_memory_policy()` returns the 8 MiB / 64 MiB / 16 MiB defaults with
+  growth, empty-block retention (one block per pool), and heap-budget checks
+  enabled. `set_memory_policy` validates its argument and returns
+  `InvalidArgument` (policy unchanged) for a block smaller than 4096 bytes,
+  `max_block_bytes` below `block_bytes`, a zero `dedicated_threshold`, or a
+  negative `max_empty_blocks`. Changes apply to future blocks only.
+- `memory_stats()` exposes committed, live, reserved, peak, free, largest
+  free block, fragmentation permille, per-pool block counts, allocation and
+  reuse counters, failed allocations, budget rejections, `budget_bytes`
+  (effective committed cap), and `heap_bytes` (largest adapter heap). Internal
+  staging allocations are included here, unlike `ResourceStats`.
+- `trim_memory()` releases every empty pooled block regardless of
+  `keep_empty_blocks` and returns the released byte count. Dedicated blocks are
+  already released when their resource is destroyed.
+- Requests that would exceed the effective budget or heap return
+  `OutOfMemory` after empty pooled blocks are reclaimed; a pooled request may
+  be served from a smaller page-aligned block as a tight fallback. The test
+  backend has no GPU memory pools: `set_memory_policy` returns `Unsupported`
+  and `memory_stats()` returns zeroed values.
+
 Related tests: `tests/resources_buffer.nrqba`,
-`tests/resources_deferred.nrqba`, `tests/resources_errors.nrqba`,
-`tests/stress_resources.nrqba`.
+`tests/resources_memory_pool.nrqba`, `tests/resources_deferred.nrqba`,
+`tests/resources_errors.nrqba`, `tests/stress_resources.nrqba`.
 
 ## Images, samplers, textures, and render targets
 

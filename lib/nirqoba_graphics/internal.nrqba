@@ -3772,6 +3772,205 @@ public GfxResourceStatsOut function device_resource_stats(borrow ptr GfxDeviceSt
     return out;
 }
 
+
+// ---------------------------------------------------------------------------
+// Memory pool policy and allocator statistics
+// ---------------------------------------------------------------------------
+
+public struct GfxMemoryPolicyIn {
+    public uint64 block_bytes;
+    public uint64 max_block_bytes;
+    public uint64 dedicated_threshold;
+    public bool allow_growth;
+    public bool keep_empty_blocks;
+    public bool use_heap_budget;
+    public uint64 budget_bytes;
+    public int32 max_empty_blocks;
+}
+
+public struct GfxMemoryPolicyOut {
+    public uint64 block_bytes;
+    public uint64 max_block_bytes;
+    public uint64 dedicated_threshold;
+    public bool allow_growth;
+    public bool keep_empty_blocks;
+    public bool use_heap_budget;
+    public uint64 budget_bytes;
+    public int32 max_empty_blocks;
+}
+
+public struct GfxMemoryStatsOut {
+    public uint64 committed_bytes;
+    public uint64 live_bytes;
+    public uint64 live_reserved_bytes;
+    public uint64 peak_live_bytes;
+    public uint64 peak_reserved_bytes;
+    public uint64 peak_committed_bytes;
+    public uint64 cumulative_block_bytes;
+    public uint64 free_bytes;
+    public uint64 largest_free_block;
+    public uint32 fragmentation_permille;
+    public int32 block_count;
+    public int32 dedicated_block_count;
+    public int64 live_allocations;
+    public int64 pooled_allocations_live;
+    public int64 dedicated_allocations_live;
+    public int64 total_allocations;
+    public int64 total_frees;
+    public int64 total_blocks_created;
+    public int64 total_blocks_destroyed;
+    public int64 total_pooled_allocations;
+    public int64 total_dedicated_allocations;
+    public int64 reuse_hits;
+    public int64 failed_allocations;
+    public int64 budget_rejections;
+    public uint64 budget_bytes;
+    public uint64 heap_bytes;
+}
+
+GfxMemoryPolicyOut function memory_policy_out_from(allocator.GfxAllocPolicy p) {
+    let uint32 flags = p.flags;
+    return GfxMemoryPolicyOut {
+        block_bytes: p.block_bytes,
+        max_block_bytes: p.max_block_bytes,
+        dedicated_threshold: p.dedicated_threshold,
+        allow_growth: (flags & allocator.GFX_ALLOC_POLICY_ALLOW_GROWTH) != (0 as uint32),
+        keep_empty_blocks: (flags & allocator.GFX_ALLOC_POLICY_KEEP_EMPTY_BLOCKS) != (0 as uint32),
+        use_heap_budget: (flags & allocator.GFX_ALLOC_POLICY_USE_HEAP_BUDGET) != (0 as uint32),
+        budget_bytes: p.budget_bytes,
+        max_empty_blocks: p.max_empty_blocks
+    };
+}
+
+GfxMemoryStatsOut function empty_memory_stats_out() {
+    return GfxMemoryStatsOut {
+        committed_bytes: 0 as uint64,
+        live_bytes: 0 as uint64,
+        live_reserved_bytes: 0 as uint64,
+        peak_live_bytes: 0 as uint64,
+        peak_reserved_bytes: 0 as uint64,
+        peak_committed_bytes: 0 as uint64,
+        cumulative_block_bytes: 0 as uint64,
+        free_bytes: 0 as uint64,
+        largest_free_block: 0 as uint64,
+        fragmentation_permille: 0 as uint32,
+        block_count: 0 as int32,
+        dedicated_block_count: 0 as int32,
+        live_allocations: 0 as int64,
+        pooled_allocations_live: 0 as int64,
+        dedicated_allocations_live: 0 as int64,
+        total_allocations: 0 as int64,
+        total_frees: 0 as int64,
+        total_blocks_created: 0 as int64,
+        total_blocks_destroyed: 0 as int64,
+        total_pooled_allocations: 0 as int64,
+        total_dedicated_allocations: 0 as int64,
+        reuse_hits: 0 as int64,
+        failed_allocations: 0 as int64,
+        budget_rejections: 0 as int64,
+        budget_bytes: 0 as uint64,
+        heap_bytes: 0 as uint64
+    };
+}
+
+bool function device_allocator_ready(borrow ptr GfxDeviceState state) {
+    return (*state).alive && !(*state).destroyed && (*state).allocator.initialized;
+}
+
+public GfxMemoryPolicyOut function device_memory_policy(borrow ptr GfxDeviceState state) {
+    var allocator.GfxAllocPolicy p = allocator.allocator_default_policy();
+    if (state != nullptr && device_allocator_ready(state)) {
+        var allocator.GfxAllocator acc = (*state).allocator;
+        p = allocator.allocator_get_policy(&acc);
+    }
+    return memory_policy_out_from(p);
+}
+
+public int32 function device_set_memory_policy(
+    borrow mut ptr GfxDeviceState state,
+    GfxMemoryPolicyIn policy
+) {
+    if (state == nullptr || !(*state).alive || (*state).destroyed) {
+        return GFX_ERR_INVALID_STATE;
+    }
+    if (!(*state).allocator.initialized) {
+        return GFX_ERR_UNSUPPORTED;
+    }
+    if (policy.block_bytes < allocator.GFX_ALLOC_PAGE_BYTES ||
+        policy.max_block_bytes < policy.block_bytes ||
+        policy.dedicated_threshold == (0 as uint64) ||
+        policy.max_empty_blocks < (0 as int32)) {
+        return GFX_ERR_INVALID_ARGUMENT;
+    }
+    var allocator.GfxAllocPolicy next = allocator.allocator_default_policy();
+    next.block_bytes = policy.block_bytes;
+    next.max_block_bytes = policy.max_block_bytes;
+    next.dedicated_threshold = policy.dedicated_threshold;
+    var uint32 flags = 0 as uint32;
+    if (policy.allow_growth) {
+        flags = flags | allocator.GFX_ALLOC_POLICY_ALLOW_GROWTH;
+    }
+    if (policy.keep_empty_blocks) {
+        flags = flags | allocator.GFX_ALLOC_POLICY_KEEP_EMPTY_BLOCKS;
+    }
+    if (policy.use_heap_budget) {
+        flags = flags | allocator.GFX_ALLOC_POLICY_USE_HEAP_BUDGET;
+    }
+    next.flags = flags;
+    next.budget_bytes = policy.budget_bytes;
+    next.max_empty_blocks = policy.max_empty_blocks;
+    var allocator.GfxAllocator acc = (*state).allocator;
+    allocator.allocator_set_policy(&acc, next);
+    (*state).allocator = acc;
+    return GFX_ERR_NONE;
+}
+
+public GfxMemoryStatsOut function device_memory_stats(borrow ptr GfxDeviceState state) {
+    var GfxMemoryStatsOut out = empty_memory_stats_out();
+    if (state == nullptr || !device_allocator_ready(state)) {
+        return out;
+    }
+    var allocator.GfxAllocator acc = (*state).allocator;
+    let allocator.GfxAllocatorStatsOut st = allocator.allocator_stats(&acc);
+    out.committed_bytes = st.committed_bytes;
+    out.live_bytes = st.live_bytes;
+    out.live_reserved_bytes = st.live_reserved_bytes;
+    out.peak_live_bytes = st.peak_live_bytes;
+    out.peak_reserved_bytes = st.peak_reserved_bytes;
+    out.peak_committed_bytes = st.peak_committed_bytes;
+    out.cumulative_block_bytes = st.cumulative_block_bytes;
+    out.free_bytes = st.free_bytes;
+    out.largest_free_block = st.largest_free_block;
+    out.fragmentation_permille = st.fragmentation_permille;
+    out.block_count = st.block_count;
+    out.dedicated_block_count = st.dedicated_block_count;
+    out.live_allocations = st.live_allocations;
+    out.pooled_allocations_live = st.pooled_allocations_live;
+    out.dedicated_allocations_live = st.dedicated_allocations_live;
+    out.total_allocations = st.total_allocations;
+    out.total_frees = st.total_frees;
+    out.total_blocks_created = st.total_blocks_created;
+    out.total_blocks_destroyed = st.total_blocks_destroyed;
+    out.total_pooled_allocations = st.total_pooled_allocations;
+    out.total_dedicated_allocations = st.total_dedicated_allocations;
+    out.reuse_hits = st.reuse_hits;
+    out.failed_allocations = st.failed_allocations;
+    out.budget_rejections = st.budget_rejections;
+    out.budget_bytes = st.budget_bytes;
+    out.heap_bytes = st.heap_bytes;
+    return out;
+}
+
+public uint64 function device_trim_memory(borrow mut ptr GfxDeviceState state) {
+    if (state == nullptr || !device_allocator_ready(state)) {
+        return 0 as uint64;
+    }
+    var allocator.GfxAllocator acc = (*state).allocator;
+    let uint64 freed = allocator.allocator_trim(&acc);
+    (*state).allocator = acc;
+    return freed;
+}
+
 public int32 function device_deferred_resource_count(borrow ptr GfxDeviceState state) {
     if (!device_is_valid(state)) {
         return 0 as int32;

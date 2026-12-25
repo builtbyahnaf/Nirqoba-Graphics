@@ -17,6 +17,12 @@ uses its own release version, independent of the Nirqoba compiler version.
   releases empty pooled blocks and retries; a pooled request that still does not
   fit the preferred block size falls back to the smallest page-aligned block
   that satisfies it.
+- Public memory policy and statistics API: `MemoryPolicy`, `MemoryStats`,
+  `default_memory_policy()`, `empty_memory_stats()`, the
+  `GFX_MEMORY_DEFAULT_*` / `GFX_MEMORY_MIN_BLOCK_BYTES` constants, and
+  `Device.memory_policy()`, `set_memory_policy()`, `memory_stats()`, and
+  `trim_memory()`. Policy updates are validated and apply to future blocks;
+  trimming releases every empty pooled block and returns the released bytes.
 
 ### Fixed
 

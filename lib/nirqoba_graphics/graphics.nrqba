@@ -22,6 +22,15 @@ public const int32 GFX_VERSION_MINOR = 1;
 public const int32 GFX_VERSION_PATCH = 0;
 public const string GFX_VERSION_STRING = "0.1.0";
 
+// Default memory pool policy values and the smallest accepted block size.
+public const uint64 GFX_MEMORY_DEFAULT_BLOCK_BYTES =
+    8 as uint64 * 1024 as uint64 * 1024 as uint64;
+public const uint64 GFX_MEMORY_DEFAULT_MAX_BLOCK_BYTES =
+    64 as uint64 * 1024 as uint64 * 1024 as uint64;
+public const uint64 GFX_MEMORY_DEFAULT_DEDICATED_THRESHOLD =
+    16 as uint64 * 1024 as uint64 * 1024 as uint64;
+public const uint64 GFX_MEMORY_MIN_BLOCK_BYTES = 4096 as uint64;
+
 public string function version() {
     return GFX_VERSION_STRING;
 }
@@ -618,6 +627,73 @@ public struct ResourceStats {
     public uint64 total_allocated_bytes;
 }
 
+// Device memory pool policy. Pools are grouped by memory type and resource
+// class (buffers and images separately); each pool owns Vulkan memory blocks
+// and places resources inside them honoring the driver's alignment
+// requirements. block_bytes is the size of a new pool block and must be at
+// least GFX_MEMORY_MIN_BLOCK_BYTES; max_block_bytes caps block growth and must
+// be at least block_bytes; dedicated_threshold is the requested size at or
+// above which a resource receives its own dedicated block (nonzero; it may be
+// smaller than block_bytes to force dedicated allocations). allow_growth lets
+// a pool double its block size as more blocks exist up to max_block_bytes.
+// keep_empty_blocks retains up to max_empty_blocks empty pooled blocks per
+// pool for reuse instead of returning them to the driver immediately.
+// use_heap_budget bounds new blocks by the adapter heap size; budget_bytes is
+// an optional additional hard cap on committed block bytes (zero disables it).
+// Policy changes apply to block creation from that point on; existing blocks
+// keep their current size.
+public struct MemoryPolicy {
+    public uint64 block_bytes;
+    public uint64 max_block_bytes;
+    public uint64 dedicated_threshold;
+    public bool allow_growth;
+    public bool keep_empty_blocks;
+    public bool use_heap_budget;
+    public uint64 budget_bytes;
+    public int32 max_empty_blocks;
+}
+
+// Allocator statistics for the whole device. committed_bytes is driver memory
+// currently held by pool blocks; live_bytes and live_reserved_bytes are the
+// requested and alignment-padded live allocation bytes; peak_* are maxima
+// since device creation; cumulative_block_bytes is every block byte ever
+// allocated; free_bytes and largest_free_block describe free space inside
+// pooled blocks; fragmentation_permille is
+// (free_bytes - largest_free_block) * 1000 / free_bytes. total_* and reuse_*
+// are monotonic counters. budget_bytes is the effective committed-byte cap: an
+// explicit policy budget_bytes when nonzero, otherwise the largest heap when
+// use_heap_budget is enabled, otherwise zero; heap_bytes is the largest heap
+// reported by the adapter. Internal staging allocations are included here even
+// though ResourceStats excludes them. An invalid device reports zeroed stats.
+public struct MemoryStats {
+    public uint64 committed_bytes;
+    public uint64 live_bytes;
+    public uint64 live_reserved_bytes;
+    public uint64 peak_live_bytes;
+    public uint64 peak_reserved_bytes;
+    public uint64 peak_committed_bytes;
+    public uint64 cumulative_block_bytes;
+    public uint64 free_bytes;
+    public uint64 largest_free_block;
+    public uint32 fragmentation_permille;
+    public int32 block_count;
+    public int32 dedicated_block_count;
+    public int64 live_allocations;
+    public int64 pooled_allocations_live;
+    public int64 dedicated_allocations_live;
+    public int64 total_allocations;
+    public int64 total_frees;
+    public int64 total_blocks_created;
+    public int64 total_blocks_destroyed;
+    public int64 total_pooled_allocations;
+    public int64 total_dedicated_allocations;
+    public int64 reuse_hits;
+    public int64 failed_allocations;
+    public int64 budget_rejections;
+    public uint64 budget_bytes;
+    public uint64 heap_bytes;
+}
+
 // Per-encoder counters of successfully recorded commands. draw_calls counts
 // every draw or draw_indexed call; indexed_draw_calls is the indexed subset.
 // descriptor_bindings counts every descriptor set bound by bind_group calls
@@ -1058,6 +1134,50 @@ public ResourceStats function empty_resource_stats() {
         allocated_bytes: 0 as uint64,
         deferred_bytes: 0 as uint64,
         total_allocated_bytes: 0 as uint64
+    };
+}
+
+public MemoryPolicy function default_memory_policy() {
+    return MemoryPolicy {
+        block_bytes: GFX_MEMORY_DEFAULT_BLOCK_BYTES,
+        max_block_bytes: GFX_MEMORY_DEFAULT_MAX_BLOCK_BYTES,
+        dedicated_threshold: GFX_MEMORY_DEFAULT_DEDICATED_THRESHOLD,
+        allow_growth: true,
+        keep_empty_blocks: true,
+        use_heap_budget: true,
+        budget_bytes: 0 as uint64,
+        max_empty_blocks: 1 as int32
+    };
+}
+
+public MemoryStats function empty_memory_stats() {
+    return MemoryStats {
+        committed_bytes: 0 as uint64,
+        live_bytes: 0 as uint64,
+        live_reserved_bytes: 0 as uint64,
+        peak_live_bytes: 0 as uint64,
+        peak_reserved_bytes: 0 as uint64,
+        peak_committed_bytes: 0 as uint64,
+        cumulative_block_bytes: 0 as uint64,
+        free_bytes: 0 as uint64,
+        largest_free_block: 0 as uint64,
+        fragmentation_permille: 0 as uint32,
+        block_count: 0 as int32,
+        dedicated_block_count: 0 as int32,
+        live_allocations: 0 as int64,
+        pooled_allocations_live: 0 as int64,
+        dedicated_allocations_live: 0 as int64,
+        total_allocations: 0 as int64,
+        total_frees: 0 as int64,
+        total_blocks_created: 0 as int64,
+        total_blocks_destroyed: 0 as int64,
+        total_pooled_allocations: 0 as int64,
+        total_dedicated_allocations: 0 as int64,
+        reuse_hits: 0 as int64,
+        failed_allocations: 0 as int64,
+        budget_rejections: 0 as int64,
+        budget_bytes: 0 as uint64,
+        heap_bytes: 0 as uint64
     };
 }
 
@@ -2177,6 +2297,99 @@ public class Device {
             deferred_bytes: out.deferred_bytes,
             total_allocated_bytes: out.total_allocated_bytes
         };
+    }
+
+    // Returns the memory pool policy currently in effect. An invalid device
+    // reports the default policy.
+    public function memory_policy() -> MemoryPolicy {
+        if (self.state == nullptr) {
+            return default_memory_policy();
+        }
+        let internal.GfxMemoryPolicyOut out = internal.device_memory_policy(&*self.state);
+        return MemoryPolicy {
+            block_bytes: out.block_bytes,
+            max_block_bytes: out.max_block_bytes,
+            dedicated_threshold: out.dedicated_threshold,
+            allow_growth: out.allow_growth,
+            keep_empty_blocks: out.keep_empty_blocks,
+            use_heap_budget: out.use_heap_budget,
+            budget_bytes: out.budget_bytes,
+            max_empty_blocks: out.max_empty_blocks
+        };
+    }
+
+    // Replaces the memory pool policy. Policies are validated rather than
+    // clamped: block_bytes below GFX_MEMORY_MIN_BLOCK_BYTES, max_block_bytes
+    // below block_bytes, a zero dedicated_threshold, or a negative
+    // max_empty_blocks return InvalidArgument and leave the policy unchanged.
+    // Returns Unsupported on a backend without GPU memory pools (the test
+    // backend) and InvalidState on an invalid device.
+    public function set_memory_policy(MemoryPolicy policy) -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let internal.GfxMemoryPolicyIn inp = internal.GfxMemoryPolicyIn {
+            block_bytes: policy.block_bytes,
+            max_block_bytes: policy.max_block_bytes,
+            dedicated_threshold: policy.dedicated_threshold,
+            allow_growth: policy.allow_growth,
+            keep_empty_blocks: policy.keep_empty_blocks,
+            use_heap_budget: policy.use_heap_budget,
+            budget_bytes: policy.budget_bytes,
+            max_empty_blocks: policy.max_empty_blocks
+        };
+        return error_from_internal(
+            internal.device_set_memory_policy(&*self.state, inp),
+            0 as int32
+        );
+    }
+
+    // Returns allocator statistics for the device's memory pools. An invalid
+    // device or a backend without GPU memory pools reports zeroed stats.
+    public function memory_stats() -> MemoryStats {
+        if (self.state == nullptr) {
+            return empty_memory_stats();
+        }
+        let internal.GfxMemoryStatsOut out = internal.device_memory_stats(&*self.state);
+        return MemoryStats {
+            committed_bytes: out.committed_bytes,
+            live_bytes: out.live_bytes,
+            live_reserved_bytes: out.live_reserved_bytes,
+            peak_live_bytes: out.peak_live_bytes,
+            peak_reserved_bytes: out.peak_reserved_bytes,
+            peak_committed_bytes: out.peak_committed_bytes,
+            cumulative_block_bytes: out.cumulative_block_bytes,
+            free_bytes: out.free_bytes,
+            largest_free_block: out.largest_free_block,
+            fragmentation_permille: out.fragmentation_permille,
+            block_count: out.block_count,
+            dedicated_block_count: out.dedicated_block_count,
+            live_allocations: out.live_allocations,
+            pooled_allocations_live: out.pooled_allocations_live,
+            dedicated_allocations_live: out.dedicated_allocations_live,
+            total_allocations: out.total_allocations,
+            total_frees: out.total_frees,
+            total_blocks_created: out.total_blocks_created,
+            total_blocks_destroyed: out.total_blocks_destroyed,
+            total_pooled_allocations: out.total_pooled_allocations,
+            total_dedicated_allocations: out.total_dedicated_allocations,
+            reuse_hits: out.reuse_hits,
+            failed_allocations: out.failed_allocations,
+            budget_rejections: out.budget_rejections,
+            budget_bytes: out.budget_bytes,
+            heap_bytes: out.heap_bytes
+        };
+    }
+
+    // Releases every empty pooled block back to the driver regardless of the
+    // retention policy and returns the number of bytes released. Live blocks,
+    // dedicated blocks, and pending staging work are unaffected. An invalid
+    // device or a backend without GPU memory pools returns zero.
+    public function trim_memory() -> uint64 {
+        if (self.state == nullptr) {
+            return 0 as uint64;
+        }
+        return internal.device_trim_memory(&*self.state);
     }
 
     public function wait_idle() -> GraphicsError {

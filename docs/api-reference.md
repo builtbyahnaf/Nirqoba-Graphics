@@ -327,6 +327,46 @@ public struct ResourceStats {
     public uint64 total_allocated_bytes;
 }
 
+public struct MemoryPolicy {
+    public uint64 block_bytes;
+    public uint64 max_block_bytes;
+    public uint64 dedicated_threshold;
+    public bool allow_growth;
+    public bool keep_empty_blocks;
+    public bool use_heap_budget;
+    public uint64 budget_bytes;
+    public int32 max_empty_blocks;
+}
+
+public struct MemoryStats {
+    public uint64 committed_bytes;
+    public uint64 live_bytes;
+    public uint64 live_reserved_bytes;
+    public uint64 peak_live_bytes;
+    public uint64 peak_reserved_bytes;
+    public uint64 peak_committed_bytes;
+    public uint64 cumulative_block_bytes;
+    public uint64 free_bytes;
+    public uint64 largest_free_block;
+    public uint32 fragmentation_permille;
+    public int32 block_count;
+    public int32 dedicated_block_count;
+    public int64 live_allocations;
+    public int64 pooled_allocations_live;
+    public int64 dedicated_allocations_live;
+    public int64 total_allocations;
+    public int64 total_frees;
+    public int64 total_blocks_created;
+    public int64 total_blocks_destroyed;
+    public int64 total_pooled_allocations;
+    public int64 total_dedicated_allocations;
+    public int64 reuse_hits;
+    public int64 failed_allocations;
+    public int64 budget_rejections;
+    public uint64 budget_bytes;
+    public uint64 heap_bytes;
+}
+
 public struct RenderStats {
     public int64 render_passes;
     public int64 draw_calls;
@@ -363,6 +403,29 @@ stay in `deferred_bytes` until verified completion. Views, samplers,
 pipelines, layouts, caches, bind groups, and query pools do not increment the
 buffer/image allocation counters. An invalid device reports empty stats.
 `RenderStats` counts successfully recorded commands, not GPU execution.
+
+`MemoryPolicy` configures the GPU memory pool allocator:
+`GFX_MEMORY_DEFAULT_BLOCK_BYTES` (8 MiB), `GFX_MEMORY_DEFAULT_MAX_BLOCK_BYTES`
+(64 MiB), and `GFX_MEMORY_DEFAULT_DEDICATED_THRESHOLD` (16 MiB) are the default
+sizes, and `GFX_MEMORY_MIN_BLOCK_BYTES` (4096) is the smallest accepted block
+size. `default_memory_policy()` returns the policy used by a new device:
+`allow_growth`, `keep_empty_blocks`, and `use_heap_budget` enabled,
+`budget_bytes = 0`, and `max_empty_blocks = 1`. Policy changes apply to blocks
+created after the change; existing blocks keep their size.
+
+`MemoryStats` reports allocator state. `committed_bytes` is driver memory held
+by pool blocks; `live_bytes` and `live_reserved_bytes` are requested and
+alignment-padded live allocation bytes; `peak_*` are maxima since device
+creation; `cumulative_block_bytes` is every block byte ever allocated;
+`free_bytes` and `largest_free_block` describe free space in pooled blocks;
+`fragmentation_permille` is
+`(free_bytes - largest_free_block) * 1000 / free_bytes`. `total_*` and
+`reuse_hits` are monotonic counters. `budget_bytes` is the effective
+committed-byte cap (explicit policy `budget_bytes` when nonzero, otherwise the
+largest heap when `use_heap_budget` is enabled, otherwise zero) and
+`heap_bytes` is the largest heap reported by the adapter. Internal staging
+allocations are included in these statistics even though `ResourceStats`
+excludes them. `empty_memory_stats()` returns zeroed values.
 
 ### Render graph
 
@@ -436,6 +499,7 @@ All root helpers are called through the root import, for example
 | Pipeline descriptors | `vertex_binding_desc(binding, stride, instanced)`, `vertex_attribute_desc(location, binding, format, offset)`, `default_pipeline_desc()`, `pipeline_desc_add_vertex_binding(desc, binding)`, `pipeline_desc_add_vertex_attribute(desc, attribute)`, `pipeline_desc_apply_vertex_layout(desc, layout)` |
 | Render passes | `default_render_pass_desc()` |
 | Statistics and timing | `empty_resource_stats()`, `empty_render_stats()`, `empty_gpu_timing()` |
+| Memory pools | `default_memory_policy()`, `empty_memory_stats()` (constants `GFX_MEMORY_DEFAULT_BLOCK_BYTES`, `GFX_MEMORY_DEFAULT_MAX_BLOCK_BYTES`, `GFX_MEMORY_DEFAULT_DEDICATED_THRESHOLD`, `GFX_MEMORY_MIN_BLOCK_BYTES`) |
 | Swapchain | `default_swapchain_desc(width, height)` |
 | Render graph | `graph_resource_desc(kind, width, height, format)`, `graph_pass_desc()`, `graph_pass_desc_set_color(desc, resource)`, `graph_pass_desc_set_depth(desc, resource)`, `graph_pass_desc_add_read(desc, resource)`, `graph_pass_desc_add_dependency(desc, pass)` |
 | Vertex layouts | `default_vertex_layout_desc()`, `vertex_format_size(format)`, `vertex_layout_add_attribute(desc, location, format, offset)`, `vertex_layout_is_valid(desc)`, `vertex_layout_position()`, `vertex_layout_position_color()`, `vertex_layout_position_uv()`, `vertex_layout_position_uv_normal()` |
@@ -575,6 +639,10 @@ deferred_resource_count() -> int32
 process_deferred() -> GraphicsError
 flush_deferred() -> GraphicsError
 resource_stats() -> ResourceStats
+memory_policy() -> MemoryPolicy
+set_memory_policy(MemoryPolicy policy) -> GraphicsError
+memory_stats() -> MemoryStats
+trim_memory() -> uint64
 wait_idle() -> GraphicsError
 destroy() -> void
 ```
@@ -613,6 +681,24 @@ destroy() -> void
   table holds at most 64 parked resources and 16 pending transfers; when it is
   full the device flushes before parking. `Device.destroy()` waits for pending
   work and releases everything before destroying the device.
+- `memory_policy()` / `set_memory_policy(policy)` read and replace the memory
+  pool policy. Policies are validated, not clamped: `block_bytes` below
+  `GFX_MEMORY_MIN_BLOCK_BYTES`, `max_block_bytes` below `block_bytes`, a zero
+  `dedicated_threshold`, or a negative `max_empty_blocks` return
+  `InvalidArgument` and leave the policy unchanged. The test backend (which
+  has no GPU memory pools) returns `Unsupported` from `set_memory_policy`,
+  the default policy from `memory_policy()`, and zeroed stats from
+  `memory_stats()`. An invalid device reports `InvalidState` on
+  `set_memory_policy`, the default policy from `memory_policy()`, zeroed stats
+  from `memory_stats()`, and `0` from `trim_memory()`.
+- `memory_stats()` reports `MemoryStats` for the whole device, including
+  internal staging allocations. `trim_memory()` releases every empty pooled
+  block back to the driver regardless of the retention policy and returns the
+  released byte count; live blocks, dedicated blocks, and pending staging work
+  are unaffected. Creating a block that exceeds the effective budget or the
+  memory heap returns `OutOfMemory` after empty pooled blocks have been
+  reclaimed; a pooled request may use a smaller page-aligned block as a tight
+  fallback.
 
 ### Queue
 
