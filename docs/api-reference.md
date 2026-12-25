@@ -161,13 +161,42 @@ public enum BufferKind { Vertex, Index, Uniform, Storage, Staging, Readback }
 public struct BufferDesc { public uint64 size; public BufferKind kind; public bool host_visible; }
 
 public enum ImageFormat {
-    Rgba8Unorm, Rgba8Srgb, Bgra8Unorm, Bgra8Srgb, Rgba32Float, Depth32Float
+    Rgba8Unorm, Rgba8Srgb, Bgra8Unorm, Bgra8Srgb, Rgba32Float, Depth32Float,
+    R8Unorm, Rg8Unorm, Rgba16Float, R32Float, R32Uint
 }
 public struct ImageDesc {
     public int32 width;
     public int32 height;
     public int32 mip_levels;
     public ImageFormat format;
+    public uint32 usage;
+}
+
+// Usage flags (combinable with `|`; values match Vulkan's usage flags):
+public const uint32 GFX_IMAGE_USAGE_DEFAULT = 0;
+public const uint32 GFX_IMAGE_USAGE_TRANSFER_SRC = 1;
+public const uint32 GFX_IMAGE_USAGE_TRANSFER_DST = 2;
+public const uint32 GFX_IMAGE_USAGE_SAMPLED = 4;
+public const uint32 GFX_IMAGE_USAGE_STORAGE = 8;
+public const uint32 GFX_IMAGE_USAGE_COLOR_ATTACHMENT = 16;
+public const uint32 GFX_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT = 32;
+
+public struct FormatSupport {
+    public bool supported;
+    public bool sampled;
+    public bool storage;
+    public bool color_attachment;
+    public bool depth_stencil_attachment;
+    public bool transfer_src;
+    public bool transfer_dst;
+    public bool linear_filter;
+    public bool blit_src;
+    public bool blit_dst;
+    public int32 max_width;
+    public int32 max_height;
+    public int32 max_mip_levels;
+    public bool is_depth;
+    public int32 bytes_per_pixel;
 }
 
 public enum Filter { Nearest, Linear }
@@ -203,6 +232,31 @@ Defaults and validation:
 - `image_desc(width, height, mip_levels, format)`: width/height must be
   positive; mip levels 1..N where N is the full chain for the dimensions.
   `depth_image_desc(width, height)` is a single-mip `Depth32Float` image.
+  Both set `usage = GFX_IMAGE_USAGE_DEFAULT`. `image_desc_with_usage(width,
+  height, mip_levels, format, usage)` takes an explicit usage combination.
+- `usage = GFX_IMAGE_USAGE_DEFAULT` (zero) selects transfer source and
+  destination, sampled, and the attachment usage matching the format class
+  (color attachment for color formats, depth/stencil attachment for depth
+  formats). Explicit usage is validated without clamping: unknown bits or usage
+  that contradicts the format class (color attachment or storage on a depth
+  format; depth/stencil attachment on a color format) are `InvalidArgument`;
+  usage the format does not support on the device (queried from the image
+  format features) is `Unsupported`. Explicit usage replaces the default, so
+  request transfer bits explicitly if uploads or readbacks are needed.
+- `image_format_bytes_per_pixel(format)` returns the tightly packed bytes per
+  pixel (1 `R8Unorm`, 2 `Rg8Unorm`, 4 for 8-bit RGBA/BGRA and single-channel
+  32-bit and depth formats, 8 `Rgba16Float`, 16 `Rgba32Float`; 0 for unknown
+  formats).
+- `Device.format_support(format)` reports optimal-tiling format features
+  (sampled, storage, color/depth attachment, transfer, blit, linear filter),
+  `is_depth`, `bytes_per_pixel`, and the maximum width, height, and mip levels
+  for the default usage combination. Unknown formats and invalid devices return
+  `empty_format_support()` (all false, zero limits). On the test backend the
+  table is deterministic: every known format is sampled, transfer source and
+  destination, blit source and destination, and supports the attachment for its
+  class; linear filtering is reported for all formats except `Depth32Float` and
+  `R32Uint`; storage is reported only for `Rgba32Float`, `Rgba16Float`,
+  `R32Float`, and `R32Uint`; limits are 16384 x 16384 with 15 mip levels.
 - `default_sampler_desc()` is linear/linear with repeat addressing on U/V/W,
   anisotropy disabled, max anisotropy 1.0. Any enabled anisotropy sampler is
   rejected with `Unsupported`.
@@ -497,7 +551,7 @@ All root helpers are called through the root import, for example
 | Backends | `backend_info(kind)`, `resolve_backend(requested)`, `empty_capabilities()` |
 | Math | `quat_identity()`, `quat_from_axis_angle(axis, radians)`, `quat_conjugate(q)`, `quat_normalize(q)`, `quat_mul(a, b)`, `quat_rotate_vec3(q, v)`, `quat_to_mat4(q)`, `transform_identity()`, `transform_from_position(position)`, `transform_from_rotation(rotation)`, `transform_from_trs(position, rotation, scale)`, `transform_to_matrix(t)`, `transform_point(t, point)`, `transform_direction(t, direction)`, `transform_mul(parent, child)`, `mat4_ortho_vk(left, right, bottom, top, near_z, far_z)`, `camera_perspective(fov_y_radians, aspect, near_z, far_z)`, `camera_perspective_look_at(eye, target, up, fov_y_radians, aspect, near_z, far_z)`, `camera_orthographic_look_at(eye, target, up, view_height, aspect, near_z, far_z)`, `camera_view(c)`, `camera_projection(c)`, `camera_view_projection(c)`, `camera_is_valid(c)` |
 | Buffers | `buffer_desc(size, kind, host_visible)`, `storage_buffer_desc(size)`, `readback_buffer_desc(size)`, `create_storage_buffer(device, size)`, `create_readback_buffer(device, size)` |
-| Images and samplers | `image_desc(width, height, mip_levels, format)`, `depth_image_desc(width, height)`, `sampler_desc(min_filter, mag_filter, address_u, address_v, address_w, anisotropy_enable, max_anisotropy)`, `default_sampler_desc()` |
+| Images and samplers | `image_desc(width, height, mip_levels, format)`, `image_desc_with_usage(width, height, mip_levels, format, usage)`, `depth_image_desc(width, height)`, `image_format_bytes_per_pixel(format)`, `empty_format_support()`, `sampler_desc(min_filter, mag_filter, address_u, address_v, address_w, anisotropy_enable, max_anisotropy)`, `default_sampler_desc()` (constants `GFX_IMAGE_USAGE_DEFAULT`, `GFX_IMAGE_USAGE_TRANSFER_SRC`, `GFX_IMAGE_USAGE_TRANSFER_DST`, `GFX_IMAGE_USAGE_SAMPLED`, `GFX_IMAGE_USAGE_STORAGE`, `GFX_IMAGE_USAGE_COLOR_ATTACHMENT`, `GFX_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT`) |
 | Render targets | `default_render_target_desc()`, `render_target_desc(width, height, color_format, with_depth)` |
 | Bind group layouts | `empty_bind_group_layout_desc()`, `bind_group_layout_add_binding(desc, binding, kind, stage)` |
 | Pipeline descriptors | `vertex_binding_desc(binding, stride, instanced)`, `vertex_attribute_desc(location, binding, format, offset)`, `default_pipeline_desc()`, `pipeline_desc_add_vertex_binding(desc, binding)`, `pipeline_desc_add_vertex_attribute(desc, attribute)`, `pipeline_desc_apply_vertex_layout(desc, layout)` |
@@ -647,6 +701,7 @@ memory_policy() -> MemoryPolicy
 set_memory_policy(MemoryPolicy policy) -> GraphicsError
 memory_stats() -> MemoryStats
 trim_memory() -> uint64
+format_support(ImageFormat format) -> FormatSupport
 wait_idle() -> GraphicsError
 destroy() -> void
 ```
@@ -703,6 +758,14 @@ destroy() -> void
   memory heap returns `OutOfMemory` after empty pooled blocks have been
   reclaimed; a pooled request may use a smaller page-aligned block as a tight
   fallback.
+- `format_support(format)` queries image format support and limits for the
+  device (see the usage validation rules above). On the test backend it reports
+  the deterministic table; on an invalid device or for an unknown format it
+  returns zeroed `FormatSupport`; a missing format-properties entry point
+  reports no support. `create_image` and `create_texture` validate explicit
+  usage against these features; `Image.usage()` reports the usage bits that
+  were requested (the resolved default combination when the descriptor used
+  `GFX_IMAGE_USAGE_DEFAULT`) or zero for a failed creation.
 
 ### Queue
 
@@ -819,6 +882,7 @@ width() -> int32
 height() -> int32
 mip_levels() -> int32
 format() -> ImageFormat
+usage() -> uint32
 memory_type_index() -> int32
 allocation_size() -> uint64
 create_view() -> ImageView
@@ -853,8 +917,13 @@ destroy() -> void
 ```
 
 - `Image.upload` and `readback` cover the base mip level only and require the
-  exact base-level byte size. The image ends in a shader-read layout after
-  upload; readback restores that layout.
+  exact base-level byte size (`width * height * image_format_bytes_per_pixel`).
+  The image ends in a shader-read layout after upload; readback restores that
+  layout. `usage()` returns the requested usage bits (`0` for an invalid or
+  failed image).
+- Explicit `GFX_IMAGE_USAGE_STORAGE` is validated at image creation against the
+  format features, but storage-image descriptor bindings are not yet
+  implemented in this release (see `docs/limitations.md`).
 - `generate_mipmaps` fills upper levels for 8-bit RGBA8/BGRA8 UNORM/sRGB images
   with linear blits and needs `vkCmdBlitImage`; other formats report
   `Unsupported`. There is no public readback of non-base levels.

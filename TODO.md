@@ -19,7 +19,7 @@ missing (see `docs/limitations.md` for user-facing gaps).
 - [x] Tests for pooling, policy, statistics, fragmentation, budget, mapping,
   and the test backend — `d88cc41`
 - [x] Explicit readback buffer kind
-- [ ] More image formats, format-feature discovery, and usage validation
+- [x] More image formats, format-feature discovery, and usage validation
 - [ ] Depth/stencil formats and views
 - [ ] Storage images with descriptor integration
 - [ ] Timeline semaphores and improved fence/timeline deferred retirement

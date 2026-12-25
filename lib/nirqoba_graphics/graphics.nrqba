@@ -31,6 +31,18 @@ public const uint64 GFX_MEMORY_DEFAULT_DEDICATED_THRESHOLD =
     16 as uint64 * 1024 as uint64 * 1024 as uint64;
 public const uint64 GFX_MEMORY_MIN_BLOCK_BYTES = 4096 as uint64;
 
+// Image usage flags. GFX_IMAGE_USAGE_DEFAULT (zero) lets the library pick the
+// default combination: transfer source and destination, sampled, and the
+// attachment usage matching the format class (color or depth/stencil). Bits
+// may be combined with `|`. The values match Vulkan's usage flags.
+public const uint32 GFX_IMAGE_USAGE_DEFAULT = 0 as uint32;
+public const uint32 GFX_IMAGE_USAGE_TRANSFER_SRC = 1 as uint32;
+public const uint32 GFX_IMAGE_USAGE_TRANSFER_DST = 2 as uint32;
+public const uint32 GFX_IMAGE_USAGE_SAMPLED = 4 as uint32;
+public const uint32 GFX_IMAGE_USAGE_STORAGE = 8 as uint32;
+public const uint32 GFX_IMAGE_USAGE_COLOR_ATTACHMENT = 16 as uint32;
+public const uint32 GFX_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT = 32 as uint32;
+
 public string function version() {
     return GFX_VERSION_STRING;
 }
@@ -555,7 +567,12 @@ public enum ImageFormat {
     Bgra8Unorm,
     Bgra8Srgb,
     Rgba32Float,
-    Depth32Float
+    Depth32Float,
+    R8Unorm,
+    Rg8Unorm,
+    Rgba16Float,
+    R32Float,
+    R32Uint
 }
 
 public enum Filter {
@@ -576,11 +593,39 @@ public struct BufferDesc {
     public bool host_visible;
 }
 
+// Image descriptor. usage is a combination of GFX_IMAGE_USAGE_* bits or
+// GFX_IMAGE_USAGE_DEFAULT (zero) for the automatic default combination.
+// Unknown bits or usage that contradicts the format class (for example a color
+// attachment on a depth format) are rejected as InvalidArgument; usage the
+// format does not support on this device is rejected as Unsupported.
 public struct ImageDesc {
     public int32 width;
     public int32 height;
     public int32 mip_levels;
     public ImageFormat format;
+    public uint32 usage;
+}
+
+// Discovered support and limits for one image format. Feature booleans come
+// from the device's optimal-tiling format features; max_width, max_height,
+// and max_mip_levels come from the device's image format properties for the
+// default usage combination (zero when unavailable).
+public struct FormatSupport {
+    public bool supported;
+    public bool sampled;
+    public bool storage;
+    public bool color_attachment;
+    public bool depth_stencil_attachment;
+    public bool transfer_src;
+    public bool transfer_dst;
+    public bool linear_filter;
+    public bool blit_src;
+    public bool blit_dst;
+    public int32 max_width;
+    public int32 max_height;
+    public int32 max_mip_levels;
+    public bool is_depth;
+    public int32 bytes_per_pixel;
 }
 
 public struct SamplerDesc {
@@ -749,7 +794,25 @@ public ImageDesc function image_desc(
         width: width,
         height: height,
         mip_levels: mip_levels,
-        format: format
+        format: format,
+        usage: GFX_IMAGE_USAGE_DEFAULT
+    };
+}
+
+// Image descriptor with an explicit combination of GFX_IMAGE_USAGE_* bits.
+public ImageDesc function image_desc_with_usage(
+    int32 width,
+    int32 height,
+    int32 mip_levels,
+    ImageFormat format,
+    uint32 usage
+) {
+    return ImageDesc {
+        width: width,
+        height: height,
+        mip_levels: mip_levels,
+        format: format,
+        usage: usage
     };
 }
 
@@ -760,7 +823,8 @@ public ImageDesc function depth_image_desc(int32 width, int32 height) {
         width: width,
         height: height,
         mip_levels: 1 as int32,
-        format: ImageFormat.Depth32Float
+        format: ImageFormat.Depth32Float,
+        usage: GFX_IMAGE_USAGE_DEFAULT
     };
 }
 
@@ -1189,6 +1253,26 @@ public MemoryStats function empty_memory_stats() {
     };
 }
 
+public FormatSupport function empty_format_support() {
+    return FormatSupport {
+        supported: false,
+        sampled: false,
+        storage: false,
+        color_attachment: false,
+        depth_stencil_attachment: false,
+        transfer_src: false,
+        transfer_dst: false,
+        linear_filter: false,
+        blit_src: false,
+        blit_dst: false,
+        max_width: 0 as int32,
+        max_height: 0 as int32,
+        max_mip_levels: 0 as int32,
+        is_depth: false,
+        bytes_per_pixel: 0 as int32
+    };
+}
+
 public RenderStats function empty_render_stats() {
     return RenderStats {
         render_passes: 0 as int64,
@@ -1247,6 +1331,21 @@ ImageFormat function image_format_from_internal(int32 value) {
     }
     if (value == internal.GFX_IMAGE_FORMAT_DEPTH32_FLOAT) {
         return ImageFormat.Depth32Float;
+    }
+    if (value == internal.GFX_IMAGE_FORMAT_R8_UNORM) {
+        return ImageFormat.R8Unorm;
+    }
+    if (value == internal.GFX_IMAGE_FORMAT_RG8_UNORM) {
+        return ImageFormat.Rg8Unorm;
+    }
+    if (value == internal.GFX_IMAGE_FORMAT_RGBA16_FLOAT) {
+        return ImageFormat.Rgba16Float;
+    }
+    if (value == internal.GFX_IMAGE_FORMAT_R32_FLOAT) {
+        return ImageFormat.R32Float;
+    }
+    if (value == internal.GFX_IMAGE_FORMAT_R32_UINT) {
+        return ImageFormat.R32Uint;
     }
     return ImageFormat.Rgba8Unorm;
 }
@@ -1718,7 +1817,8 @@ public class Device {
                     desc.width,
                     desc.height,
                     desc.mip_levels,
-                    desc.format as int32
+                    desc.format as int32,
+                    desc.usage
                 );
             } else {
                 internal.image_init_invalid(image_state);
@@ -1769,6 +1869,7 @@ public class Device {
                     desc.height,
                     desc.mip_levels,
                     desc.format as int32,
+                    desc.usage,
                     pixels,
                     byte_count,
                     sampler.min_filter as int32,
@@ -2392,6 +2493,34 @@ public class Device {
         };
     }
 
+    // Discovers support and limits for an image format on this device. Returns
+    // an empty FormatSupport for an invalid device or unknown format; query
+    // failures are not reported as supported.
+    public function format_support(ImageFormat format) -> FormatSupport {
+        if (self.state == nullptr || !internal.device_is_valid(&*self.state)) {
+            return empty_format_support();
+        }
+        let internal.GfxFormatSupportOut out =
+            internal.device_format_support(&*self.state, format as int32);
+        return FormatSupport {
+            supported: out.supported,
+            sampled: out.sampled,
+            storage: out.storage,
+            color_attachment: out.color_attachment,
+            depth_stencil_attachment: out.depth_stencil_attachment,
+            transfer_src: out.transfer_src,
+            transfer_dst: out.transfer_dst,
+            linear_filter: out.linear_filter,
+            blit_src: out.blit_src,
+            blit_dst: out.blit_dst,
+            max_width: out.max_width,
+            max_height: out.max_height,
+            max_mip_levels: out.max_mip_levels,
+            is_depth: out.is_depth,
+            bytes_per_pixel: out.bytes_per_pixel
+        };
+    }
+
     // Releases every empty pooled block back to the driver regardless of the
     // retention policy and returns the number of bytes released. Live blocks,
     // dedicated blocks, and pending staging work are unaffected. An invalid
@@ -2886,6 +3015,15 @@ public class Image {
             return ImageFormat.Rgba8Unorm;
         }
         return image_format_from_internal(internal.image_format(&*self.state));
+    }
+
+    // Returns the usage bits the image was created with. Zero for an invalid
+    // image or a failed creation.
+    public function usage() -> uint32 {
+        if (self.state == nullptr) {
+            return 0 as uint32;
+        }
+        return internal.image_usage(&*self.state);
     }
 
     public function memory_type_index() -> int32 {
@@ -5232,6 +5370,18 @@ public Buffer function create_storage_buffer(borrow ptr Device device, uint64 si
 // Creates a host-visible readback buffer of `size` bytes through the device.
 public Buffer function create_readback_buffer(borrow ptr Device device, uint64 size) {
     return (*device).create_buffer(readback_buffer_desc(size));
+}
+
+// Returns the tightly packed bytes per pixel for an image format (1 for
+// R8Unorm, 2 for Rg8Unorm, 4 for 8-bit RGBA/BGRA and 32-bit single-channel and
+// depth formats, 8 for Rgba16Float, 16 for Rgba32Float). Unknown formats
+// return 0.
+public int32 function image_format_bytes_per_pixel(ImageFormat format) {
+    let int32 raw = format as int32;
+    if (raw < (0 as int32) || raw > internal.GFX_IMAGE_FORMAT_R32_UINT) {
+        return 0 as int32;
+    }
+    return internal.image_format_bytes_per_pixel(raw);
 }
 
 // Creates a unit quad mesh with vertex layout position_uv (stride 20 bytes:

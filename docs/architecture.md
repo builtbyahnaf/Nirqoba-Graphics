@@ -464,6 +464,19 @@ and the steps for adding a platform.
 
 ## Texture utilities, post-processing, statistics, and timing (Phase 7)
 
+- Image formats cover `Rgba8Unorm`, `Rgba8Srgb`, `Bgra8Unorm`, `Bgra8Srgb`,
+  `Rgba32Float`, `Depth32Float`, `R8Unorm`, `Rg8Unorm`, `Rgba16Float`,
+  `R32Float`, and `R32Uint`. `image_init` validates the format, dimensions,
+  mip count, depth support, and requested usage bits before allocating.
+  `usage = 0` resolves to the default combination (transfer source/destination,
+  sampled, and the attachment matching the format class). Unknown usage bits
+  and class mismatches are `InvalidArgument`; the required format-feature bits
+  (queried with `vkGetPhysicalDeviceFormatProperties` on Vulkan, or a
+  deterministic table on the test backend) are checked next and a missing
+  feature is `Unsupported`. The resolved usage is stored on the image state
+  and forwarded to `vkCreateImage`; `GfxFormatSupportOut` exposes the feature
+  booleans plus extents and mip limits from
+  `vkGetPhysicalDeviceImageFormatProperties` for the default usage.
 - CPU pixel conversion is a pure helper with no device state:
   `texture_convert_pixels(src_format, dst_format, src, dst, width, height)`
   validates non-null buffers, positive dimensions, and formats in the

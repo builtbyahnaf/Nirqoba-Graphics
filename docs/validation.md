@@ -102,7 +102,9 @@ their immediate release, fragmentation statistics, budget rejection with
 empty-block reclamation and page-sized tight fallback, persistent mapping of
 pooled host-visible buffers with byte-exact round trips, and the test backend's
 no-pool contract. The same test runs the Vulkan path on the validated adapter
-and the deterministic test-backend path in one program.
+and the deterministic test-backend path in one program. `tests/resources_formats.nrqba`
+covers the additional formats, `Device.format_support` discovery, and explicit
+image usage validation on both paths.
 
 Shader test assets are committed SPIR-V binaries under `tests/shaders/`
 assembled by the committed Python helper `tools/make_spirv.py`; no `glslc` or
@@ -194,6 +196,18 @@ Phase 3 (`resources_*.nrqba`):
   byte-exact; destroyed handles report `InvalidState`; zero size is rejected
   with `InvalidArgument` without changing live counts; the test backend
   supports the kind with ordinary host memory.
+- `resources_formats.nrqba`: `image_format_bytes_per_pixel` for every format
+  and unknown enum values; the test backend's deterministic `FormatSupport`
+  table (features, depth flag, bytes per pixel, 16384 extent, 15 mip levels)
+  and zeroed results for unknown formats; test backend creation, default usage
+  reporting, and upload/readback for the new formats plus `Depth32Float`;
+  usage validation (`InvalidArgument` for unknown bits, color/depth class
+  mismatch, unknown format; `Unsupported` for storage on formats without the
+  feature) with live image counts unchanged; explicit storage and
+  sampled/transfer usage; on the real Vulkan backend, discovery for all
+  formats, creation/usage/upload/readback round-trip for the new formats,
+  feature-gated storage and color-attachment outcomes matching
+  `format_support`, and invalid-device empty support and `InvalidState`.
 - `resources_buffer.nrqba`: every buffer kind allocates on the real device;
   size, alignment, memory type, and host-visible/device-local flags report
   the driver's actual memory properties; mapping, writing, reading, upload and

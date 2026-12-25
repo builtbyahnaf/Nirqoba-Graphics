@@ -87,6 +87,19 @@ MVP scope is deliberately narrow. For positive coverage, see
 
 ### Images, samplers, and pixel utilities
 
+- Image format support is queried from the driver. The new formats (`R8Unorm`,
+  `Rg8Unorm`, `Rgba16Float`, `R32Float`, `R32Uint`) are validated by feature
+  query and covered by creation and upload/readback round-trip tests on the
+  validated adapter; sampling those formats through new shaders, mipmap
+  generation, and pixel conversion remain limited to the formats described
+  below. `FormatSupport` limits come from
+  `vkGetPhysicalDeviceImageFormatProperties` for the default usage
+  combination; other usage combinations and sample counts are not reported.
+- `ImageDesc.usage` accepts explicit `GFX_IMAGE_USAGE_*` bits. Creation
+  validates usage bits, class compatibility, and format features, and
+  `Device.format_support` exposes the discovered features, but storage-image
+  descriptor bindings are still unsupported in this release even when a
+  storage-usage image can be created on a format that reports storage support.
 - `Image.upload` and `Image.readback` cover the base mip level only and require
   the exact base-level byte size. No public API reads back a non-base mip
   level; tests probe upper levels with the explicit-LOD shader into a render

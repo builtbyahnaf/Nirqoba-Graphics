@@ -71,6 +71,27 @@ public const int32 GFX_IMAGE_FORMAT_BGRA8_UNORM = 2;
 public const int32 GFX_IMAGE_FORMAT_BGRA8_SRGB = 3;
 public const int32 GFX_IMAGE_FORMAT_RGBA32_FLOAT = 4;
 public const int32 GFX_IMAGE_FORMAT_DEPTH32_FLOAT = 5;
+public const int32 GFX_IMAGE_FORMAT_R8_UNORM = 6;
+public const int32 GFX_IMAGE_FORMAT_RG8_UNORM = 7;
+public const int32 GFX_IMAGE_FORMAT_RGBA16_FLOAT = 8;
+public const int32 GFX_IMAGE_FORMAT_R32_FLOAT = 9;
+public const int32 GFX_IMAGE_FORMAT_R32_UINT = 10;
+
+// Image usage bits match the Vulkan usage flags so they can be forwarded as-is.
+public const uint32 GFX_IMAGE_USAGE_DEFAULT = 0;
+public const uint32 GFX_IMAGE_USAGE_TRANSFER_SRC = 1;
+public const uint32 GFX_IMAGE_USAGE_TRANSFER_DST = 2;
+public const uint32 GFX_IMAGE_USAGE_SAMPLED = 4;
+public const uint32 GFX_IMAGE_USAGE_STORAGE = 8;
+public const uint32 GFX_IMAGE_USAGE_COLOR_ATTACHMENT = 16;
+public const uint32 GFX_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT = 32;
+public const uint32 GFX_IMAGE_USAGE_KNOWN =
+    GFX_IMAGE_USAGE_TRANSFER_SRC |
+    GFX_IMAGE_USAGE_TRANSFER_DST |
+    GFX_IMAGE_USAGE_SAMPLED |
+    GFX_IMAGE_USAGE_STORAGE |
+    GFX_IMAGE_USAGE_COLOR_ATTACHMENT |
+    GFX_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT;
 
 public const int32 GFX_FILTER_NEAREST = 0;
 public const int32 GFX_FILTER_LINEAR = 1;
@@ -340,6 +361,7 @@ public struct GfxImageState {
     public int32 height;
     public int32 mip_levels;
     public int32 format;
+    public uint32 usage;
     public uint64 allocation_size;
     public int32 memory_type_index;
     public int32 layout;
@@ -402,7 +424,9 @@ vk_ext.GfxVkInstanceExt function empty_instance_ext() {
         pfn_get_physical_device_properties: nullptr,
         pfn_get_physical_device_memory_properties: nullptr,
         pfn_enumerate_device_extension_properties: nullptr,
-        pfn_get_physical_device_features2: nullptr
+        pfn_get_physical_device_features2: nullptr,
+        pfn_get_physical_device_format_properties: nullptr,
+        pfn_get_physical_device_image_format_properties: nullptr
     };
 }
 
@@ -2745,7 +2769,8 @@ public void function image_init(
     int32 width,
     int32 height,
     int32 mip_levels,
-    int32 format
+    int32 format,
+    uint32 requested_usage
 ) {
     (*state).device_owner = nullptr;
     (*state).device = nullptr;
@@ -2759,6 +2784,7 @@ public void function image_init(
     (*state).height = height;
     (*state).mip_levels = mip_levels;
     (*state).format = format;
+    (*state).usage = 0 as uint32;
     (*state).allocation_size = 0 as uint64;
     (*state).memory_type_index = (0 - 1) as int32;
     (*state).layout = vk_ext.GFX_VK_IMAGE_LAYOUT_UNDEFINED;
@@ -2792,6 +2818,34 @@ public void function image_init(
         image_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
         return;
     }
+    var uint32 usage = requested_usage;
+    if (usage == (0 as uint32)) {
+        usage = image_format_usage(format);
+    }
+    if ((usage & GFX_IMAGE_USAGE_KNOWN) != usage) {
+        image_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        return;
+    }
+    if (image_format_is_depth(format)) {
+        let uint32 color_only =
+            GFX_IMAGE_USAGE_COLOR_ATTACHMENT | GFX_IMAGE_USAGE_STORAGE;
+        if ((usage & color_only) != (0 as uint32)) {
+            image_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+            return;
+        }
+    } else {
+        if ((usage & GFX_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT) != (0 as uint32)) {
+            image_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+            return;
+        }
+    }
+    let uint32 features = image_format_features(device, format);
+    let uint32 required_features = image_usage_required_features(usage);
+    if ((features & required_features) != required_features) {
+        image_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+        return;
+    }
+    (*state).usage = usage;
 
     if ((*device).owner.test_backend) {
         let uint64 required =
@@ -2830,7 +2884,6 @@ public void function image_init(
         return;
     }
 
-    let uint32 usage = image_format_usage(format);
     var GfxRawAllocation raw = empty_raw_allocation();
     let int32 err = raw_allocate_image(
         device, width, height, mip_levels, format_vk, usage, &raw
@@ -2927,6 +2980,10 @@ public int32 function image_mip_levels(borrow ptr GfxImageState state) {
 
 public int32 function image_format(borrow ptr GfxImageState state) {
     return (*state).format;
+}
+
+public uint32 function image_usage(borrow ptr GfxImageState state) {
+    return (*state).usage;
 }
 
 public int32 function image_memory_type_index(borrow ptr GfxImageState state) {
@@ -3972,6 +4029,113 @@ public uint64 function device_trim_memory(borrow mut ptr GfxDeviceState state) {
     return freed;
 }
 
+// Discovered support and limits for one image format. All booleans are
+// derived from the device's optimal-tiling format features; the max_* limits
+// come from vkGetPhysicalDeviceImageFormatProperties for the default usage
+// combination. Zeroed for an invalid format or device.
+public struct GfxFormatSupportOut {
+    public bool supported;
+    public bool sampled;
+    public bool storage;
+    public bool color_attachment;
+    public bool depth_stencil_attachment;
+    public bool transfer_src;
+    public bool transfer_dst;
+    public bool linear_filter;
+    public bool blit_src;
+    public bool blit_dst;
+    public int32 max_width;
+    public int32 max_height;
+    public int32 max_mip_levels;
+    public bool is_depth;
+    public int32 bytes_per_pixel;
+}
+
+GfxFormatSupportOut function empty_format_support() {
+    return GfxFormatSupportOut {
+        supported: false,
+        sampled: false,
+        storage: false,
+        color_attachment: false,
+        depth_stencil_attachment: false,
+        transfer_src: false,
+        transfer_dst: false,
+        linear_filter: false,
+        blit_src: false,
+        blit_dst: false,
+        max_width: 0 as int32,
+        max_height: 0 as int32,
+        max_mip_levels: 0 as int32,
+        is_depth: false,
+        bytes_per_pixel: 0 as int32
+    };
+}
+
+public GfxFormatSupportOut function device_format_support(
+    borrow mut ptr GfxDeviceState device,
+    int32 format
+) {
+    var GfxFormatSupportOut out = empty_format_support();
+    if (!device_is_valid(device)) {
+        return out;
+    }
+    let int32 format_vk = image_format_vk(format);
+    if (format_vk < (0 as int32)) {
+        return out;
+    }
+    let uint32 features = image_format_features(device, format);
+    out.supported = features != (0 as uint32);
+    out.sampled = (features & vk_ext.GFX_VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != (0 as uint32);
+    out.storage = (features & vk_ext.GFX_VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != (0 as uint32);
+    out.color_attachment = (features & vk_ext.GFX_VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != (0 as uint32);
+    out.depth_stencil_attachment = (features & vk_ext.GFX_VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != (0 as uint32);
+    out.transfer_src = (features & vk_ext.GFX_VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) != (0 as uint32);
+    out.transfer_dst = (features & vk_ext.GFX_VK_FORMAT_FEATURE_TRANSFER_DST_BIT) != (0 as uint32);
+    out.linear_filter = (features & vk_ext.GFX_VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != (0 as uint32);
+    out.blit_src = (features & vk_ext.GFX_VK_FORMAT_FEATURE_BLIT_SRC_BIT) != (0 as uint32);
+    out.blit_dst = (features & vk_ext.GFX_VK_FORMAT_FEATURE_BLIT_DST_BIT) != (0 as uint32);
+    out.is_depth = image_format_is_depth(format);
+    out.bytes_per_pixel = image_format_bytes_per_pixel(format);
+    if ((*device).owner.test_backend) {
+        let int32 max_dim = (*device).max_image_dimension_2d;
+        out.max_width = max_dim;
+        out.max_height = max_dim;
+        out.max_mip_levels = max_mip_levels_for(max_dim, max_dim);
+        return out;
+    }
+    let vk_ext.GfxPfnGetPhysicalDeviceImageFormatProperties fn_props =
+        (*device).owner.ext.pfn_get_physical_device_image_format_properties;
+    if (fn_props == nullptr) {
+        return out;
+    }
+    var vt.VkImageFormatProperties props = vt.VkImageFormatProperties {
+        maxExtent: vt.VkExtent3D {
+            width: 0 as uint32,
+            height: 0 as uint32,
+            depth: 0 as uint32
+        },
+        maxMipLevels: 0 as uint32,
+        maxArrayLayers: 0 as uint32,
+        sampleCounts: 0 as uint32,
+        maxResourceSize: 0 as uint64
+    };
+    let int32 result = fn_props(
+        (*device).record.physical_device,
+        format_vk,
+        vk_ext.GFX_VK_IMAGE_TYPE_2D,
+        vk_ext.GFX_VK_IMAGE_TILING_OPTIMAL,
+        image_format_usage(format),
+        0 as uint32,
+        &props
+    );
+    if (result == vt.VK_SUCCESS) {
+        out.max_width = props.maxExtent.width as int32;
+        out.max_height = props.maxExtent.height as int32;
+        out.max_mip_levels = props.maxMipLevels as int32;
+    }
+    return out;
+}
+
 public int32 function device_deferred_resource_count(borrow ptr GfxDeviceState state) {
     if (!device_is_valid(state)) {
         return 0 as int32;
@@ -4571,10 +4735,34 @@ int32 function image_format_vk(int32 format) {
     if (format == GFX_IMAGE_FORMAT_DEPTH32_FLOAT) {
         return vk_ext.GFX_VK_FORMAT_D32_SFLOAT;
     }
+    if (format == GFX_IMAGE_FORMAT_R8_UNORM) {
+        return vk_ext.GFX_VK_FORMAT_R8_UNORM;
+    }
+    if (format == GFX_IMAGE_FORMAT_RG8_UNORM) {
+        return vk_ext.GFX_VK_FORMAT_R8G8_UNORM;
+    }
+    if (format == GFX_IMAGE_FORMAT_RGBA16_FLOAT) {
+        return vk_ext.GFX_VK_FORMAT_R16G16B16A16_SFLOAT;
+    }
+    if (format == GFX_IMAGE_FORMAT_R32_FLOAT) {
+        return vk_ext.GFX_VK_FORMAT_R32_SFLOAT;
+    }
+    if (format == GFX_IMAGE_FORMAT_R32_UINT) {
+        return vk_ext.GFX_VK_FORMAT_R32_UINT;
+    }
     return (0 - 1) as int32;
 }
 
-int32 function image_format_bytes_per_pixel(int32 format) {
+public int32 function image_format_bytes_per_pixel(int32 format) {
+    if (format == GFX_IMAGE_FORMAT_R8_UNORM) {
+        return 1 as int32;
+    }
+    if (format == GFX_IMAGE_FORMAT_RG8_UNORM) {
+        return 2 as int32;
+    }
+    if (format == GFX_IMAGE_FORMAT_RGBA16_FLOAT) {
+        return 8 as int32;
+    }
     if (format == GFX_IMAGE_FORMAT_RGBA32_FLOAT) {
         return 16 as int32;
     }
@@ -4687,6 +4875,89 @@ uint32 function image_format_usage(int32 format) {
         usage = usage | vk_ext.GFX_VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     }
     return usage;
+}
+
+// Deterministic format-feature table used by the test backend. It mirrors the
+// Vulkan format-feature bits so validation behaves the same on both backends:
+// every known color format supports sampling, color attachment, transfers,
+// blitting, and (except integer formats) linear filtering; storage images are
+// limited to the 32-bit and 16-bit float formats; depth formats support depth
+// attachment and transfers but not linear filtering.
+uint32 function test_image_format_features(int32 format) {
+    if (image_format_vk(format) < (0 as int32)) {
+        return 0 as uint32;
+    }
+    var uint32 features =
+        vk_ext.GFX_VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        vk_ext.GFX_VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+        vk_ext.GFX_VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+        vk_ext.GFX_VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+        vk_ext.GFX_VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    if (image_format_is_depth(format)) {
+        return features | vk_ext.GFX_VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    }
+    features = features | vk_ext.GFX_VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+    if (format != GFX_IMAGE_FORMAT_R32_UINT) {
+        features = features | vk_ext.GFX_VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    }
+    if (format == GFX_IMAGE_FORMAT_RGBA32_FLOAT ||
+        format == GFX_IMAGE_FORMAT_RGBA16_FLOAT ||
+        format == GFX_IMAGE_FORMAT_R32_FLOAT ||
+        format == GFX_IMAGE_FORMAT_R32_UINT) {
+        features = features | vk_ext.GFX_VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    }
+    return features;
+}
+
+// Queries optimal-tiling format features for a format. On the real Vulkan
+// backend this asks the physical device; on the test backend it uses the
+// deterministic table above. Unknown formats report zero features.
+uint32 function image_format_features(
+    borrow ptr GfxDeviceState device,
+    int32 format
+) {
+    let int32 format_vk = image_format_vk(format);
+    if (format_vk < (0 as int32)) {
+        return 0 as uint32;
+    }
+    if ((*device).owner.test_backend) {
+        return test_image_format_features(format);
+    }
+    let vk_ext.GfxPfnGetPhysicalDeviceFormatProperties fn_props =
+        (*device).owner.ext.pfn_get_physical_device_format_properties;
+    if (fn_props == nullptr) {
+        return 0 as uint32;
+    }
+    var vt.VkFormatProperties props = vt.VkFormatProperties {
+        linearTilingFeatures: 0 as uint32,
+        optimalTilingFeatures: 0 as uint32,
+        bufferFeatures: 0 as uint32
+    };
+    fn_props((*device).record.physical_device, format_vk, &props);
+    return props.optimalTilingFeatures;
+}
+
+uint32 function image_usage_required_features(uint32 usage) {
+    var uint32 features = 0 as uint32;
+    if ((usage & GFX_IMAGE_USAGE_TRANSFER_SRC) != (0 as uint32)) {
+        features = features | vk_ext.GFX_VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+    }
+    if ((usage & GFX_IMAGE_USAGE_TRANSFER_DST) != (0 as uint32)) {
+        features = features | vk_ext.GFX_VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    }
+    if ((usage & GFX_IMAGE_USAGE_SAMPLED) != (0 as uint32)) {
+        features = features | vk_ext.GFX_VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    }
+    if ((usage & GFX_IMAGE_USAGE_STORAGE) != (0 as uint32)) {
+        features = features | vk_ext.GFX_VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    }
+    if ((usage & GFX_IMAGE_USAGE_COLOR_ATTACHMENT) != (0 as uint32)) {
+        features = features | vk_ext.GFX_VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+    }
+    if ((usage & GFX_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT) != (0 as uint32)) {
+        features = features | vk_ext.GFX_VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    }
+    return features;
 }
 
 int32 function max_mip_levels_for(int32 width, int32 height) {
@@ -8414,7 +8685,15 @@ public void function render_target_init(
         render_target_rollback(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
         return;
     }
-    image_init(color_img, device, width, height, 1 as int32, color_format);
+    image_init(
+        color_img,
+        device,
+        width,
+        height,
+        1 as int32,
+        color_format,
+        GFX_IMAGE_USAGE_DEFAULT
+    );
     if (!image_is_valid(color_img)) {
         render_target_rollback(
             state, image_error_kind(color_img), image_error_code(color_img)
@@ -8448,7 +8727,15 @@ public void function render_target_init(
         return;
     }
     if (has_depth) {
-        image_init(depth_img, device, width, height, 1 as int32, depth_format);
+        image_init(
+            depth_img,
+            device,
+            width,
+            height,
+            1 as int32,
+            depth_format,
+            GFX_IMAGE_USAGE_DEFAULT
+        );
         if (!image_is_valid(depth_img)) {
             render_target_rollback(
                 state, image_error_kind(depth_img), image_error_code(depth_img)
@@ -12402,6 +12689,7 @@ public void function texture_init(
     int32 height,
     int32 mip_levels,
     int32 format,
+    uint32 requested_usage,
     borrow ptr uint8 pixels,
     uint64 byte_count,
     int32 min_filter,
@@ -12424,7 +12712,7 @@ public void function texture_init(
         texture_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
         return;
     }
-    image_init(img, device, width, height, 1 as int32, format);
+    image_init(img, device, width, height, 1 as int32, format, requested_usage);
     if (!image_is_valid(img)) {
         texture_fail(
             state,
@@ -13861,6 +14149,7 @@ public void function material_init(
         height,
         1 as int32,
         GFX_IMAGE_FORMAT_RGBA8_UNORM,
+        GFX_IMAGE_USAGE_DEFAULT,
         pixels,
         byte_count,
         min_filter,

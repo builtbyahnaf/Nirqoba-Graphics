@@ -1,0 +1,365 @@
+import nirqoba_graphics as gfx;
+
+// Additional image formats, format-feature discovery, and explicit image
+// usage validation (unknown bits, class mismatch, unsupported features) on
+// both the real Vulkan backend and the deterministic test backend.
+
+bool function failed_with(gfx.GraphicsError error, gfx.ErrorKind kind) {
+    return gfx.graphics_failed(error) && error.kind == kind;
+}
+
+int function check(bool condition, int failures) {
+    print(condition);
+    if (!condition) { return failures + 1; }
+    return failures;
+}
+
+gfx.ImageFormat function format_at(int index) {
+    if (index == 0) { return gfx.ImageFormat.Rgba8Unorm; }
+    if (index == 1) { return gfx.ImageFormat.Rgba8Srgb; }
+    if (index == 2) { return gfx.ImageFormat.Bgra8Unorm; }
+    if (index == 3) { return gfx.ImageFormat.Bgra8Srgb; }
+    if (index == 4) { return gfx.ImageFormat.Rgba32Float; }
+    if (index == 5) { return gfx.ImageFormat.Depth32Float; }
+    if (index == 6) { return gfx.ImageFormat.R8Unorm; }
+    if (index == 7) { return gfx.ImageFormat.Rg8Unorm; }
+    if (index == 8) { return gfx.ImageFormat.Rgba16Float; }
+    if (index == 9) { return gfx.ImageFormat.R32Float; }
+    return gfx.ImageFormat.R32Uint;
+}
+
+int32 function expected_bpp(int index) {
+    if (index == 6) { return 1 as int32; }
+    if (index == 7) { return 2 as int32; }
+    if (index == 8) { return 8 as int32; }
+    if (index == 4) { return 16 as int32; }
+    return 4 as int32;
+}
+
+bool function is_test_storage_format(int index) {
+    return index == 4 || index == 8 || index == 9 || index == 10;
+}
+
+int function failed_create_with_usage(
+    borrow ptr gfx.Device device,
+    gfx.ImageFormat fmt,
+    uint32 usage,
+    gfx.ErrorKind kind,
+    int failures
+) {
+    var gfx.Image img = (*device).create_image(
+        gfx.image_desc_with_usage(4 as int32, 4 as int32, 1 as int32, fmt, usage)
+    );
+    failures = check(!img.is_valid(), failures);
+    failures = check(failed_with(img.last_error(), kind), failures);
+    failures = check(img.usage() == (0 as uint32), failures);
+    img.destroy();
+    return failures;
+}
+
+int function roundtrip(
+    borrow ptr gfx.Device device,
+    gfx.ImageFormat fmt,
+    uint32 expected_usage,
+    int failures
+) {
+    var gfx.Image img = (*device).create_image(
+        gfx.image_desc(4 as int32, 4 as int32, 1 as int32, fmt)
+    );
+    failures = check(img.is_valid(), failures);
+    if (!img.is_valid()) {
+        return failures;
+    }
+    failures = check(img.format() == fmt, failures);
+    failures = check(img.width() == (4 as int32), failures);
+    failures = check(img.height() == (4 as int32), failures);
+    failures = check(img.usage() == expected_usage, failures);
+    let int total = (4 as int) * (4 as int) * (gfx.image_format_bytes_per_pixel(fmt) as int);
+    var ptr uint8 src = memory.allocate<uint8>(total);
+    var ptr uint8 dst = memory.allocate<uint8>(total);
+    var int i = 0;
+    while (i < total) {
+        src[i] = ((i * 29 + 11) % 251) as uint8;
+        dst[i] = 0 as uint8;
+        i = i + 1;
+    }
+    failures = check(!gfx.graphics_failed(img.upload(src, total as uint64)), failures);
+    failures = check(!gfx.graphics_failed(img.readback(dst, total as uint64)), failures);
+    var bool same = true;
+    i = 0;
+    while (i < total) {
+        if (dst[i] != src[i]) { same = false; }
+        i = i + 1;
+    }
+    failures = check(same, failures);
+    img.destroy();
+    memory.deallocate(src);
+    memory.deallocate(dst);
+    return failures;
+}
+
+int function main() {
+    var int failures = 0;
+    let uint32 usage_color_default =
+        gfx.GFX_IMAGE_USAGE_TRANSFER_SRC |
+        gfx.GFX_IMAGE_USAGE_TRANSFER_DST |
+        gfx.GFX_IMAGE_USAGE_SAMPLED |
+        gfx.GFX_IMAGE_USAGE_COLOR_ATTACHMENT;
+    let uint32 usage_depth_default =
+        gfx.GFX_IMAGE_USAGE_TRANSFER_SRC |
+        gfx.GFX_IMAGE_USAGE_TRANSFER_DST |
+        gfx.GFX_IMAGE_USAGE_SAMPLED |
+        gfx.GFX_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT;
+
+    // Bytes per pixel for every known format and an unknown enum value.
+    var int f = 0;
+    while (f < 11) {
+        let gfx.ImageFormat fmt = format_at(f);
+        failures = check(
+            gfx.image_format_bytes_per_pixel(fmt) == expected_bpp(f),
+            failures
+        );
+        f = f + 1;
+    }
+    failures = check(
+        gfx.image_format_bytes_per_pixel(42 as gfx.ImageFormat) == (0 as int32),
+        failures
+    );
+
+    // Deterministic test backend discovery table.
+    var gfx.Instance test_inst = gfx.Instance.create_with(gfx.BackendKind.Test);
+    var gfx.Adapter test_adapter = test_inst.request_adapter();
+    var gfx.Device test_dev = test_adapter.request_device();
+    var int index = 0;
+    while (index < 11) {
+        let gfx.ImageFormat fmt = format_at(index);
+        let gfx.FormatSupport sup = test_dev.format_support(fmt);
+        let bool depth = index == 5;
+        failures = check(sup.supported, failures);
+        failures = check(sup.sampled, failures);
+        failures = check(sup.transfer_src, failures);
+        failures = check(sup.transfer_dst, failures);
+        failures = check(sup.blit_src, failures);
+        failures = check(sup.blit_dst, failures);
+        failures = check(sup.color_attachment == !depth, failures);
+        failures = check(sup.depth_stencil_attachment == depth, failures);
+        failures = check(sup.storage == is_test_storage_format(index), failures);
+        failures = check(sup.linear_filter == (index != 5 && index != 10), failures);
+        failures = check(sup.is_depth == depth, failures);
+        failures = check(sup.bytes_per_pixel == expected_bpp(index), failures);
+        failures = check(sup.max_width == (16384 as int32), failures);
+        failures = check(sup.max_height == (16384 as int32), failures);
+        failures = check(sup.max_mip_levels == (15 as int32), failures);
+        index = index + 1;
+    }
+    let gfx.FormatSupport unknown_sup =
+        test_dev.format_support(42 as gfx.ImageFormat);
+    failures = check(!unknown_sup.supported, failures);
+    failures = check(!unknown_sup.sampled, failures);
+    failures = check(!unknown_sup.storage, failures);
+    failures = check(!unknown_sup.color_attachment, failures);
+    failures = check(!unknown_sup.depth_stencil_attachment, failures);
+    failures = check(unknown_sup.max_width == (0 as int32), failures);
+    failures = check(unknown_sup.max_mip_levels == (0 as int32), failures);
+    failures = check(unknown_sup.bytes_per_pixel == (0 as int32), failures);
+
+    // Test backend creation, usage reporting, and upload/readback for the new
+    // formats.
+    index = 6;
+    while (index < 11) {
+        let gfx.ImageFormat fmt = format_at(index);
+        failures = roundtrip(&test_dev, fmt, usage_color_default, failures);
+        index = index + 1;
+    }
+    failures = roundtrip(
+        &test_dev, gfx.ImageFormat.Depth32Float, usage_depth_default, failures
+    );
+
+    // Test backend usage validation.
+    let gfx.ResourceStats test_base = test_dev.resource_stats();
+    failures = failed_create_with_usage(
+        &test_dev, gfx.ImageFormat.Rgba8Unorm, 64 as uint32,
+        gfx.ErrorKind.InvalidArgument, failures
+    );
+    failures = failed_create_with_usage(
+        &test_dev, gfx.ImageFormat.Rgba8Unorm,
+        68 as uint32, gfx.ErrorKind.InvalidArgument, failures
+    );
+    failures = failed_create_with_usage(
+        &test_dev, gfx.ImageFormat.R8Unorm,
+        gfx.GFX_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT,
+        gfx.ErrorKind.InvalidArgument, failures
+    );
+    failures = failed_create_with_usage(
+        &test_dev, gfx.ImageFormat.Depth32Float,
+        gfx.GFX_IMAGE_USAGE_COLOR_ATTACHMENT,
+        gfx.ErrorKind.InvalidArgument, failures
+    );
+    failures = failed_create_with_usage(
+        &test_dev, gfx.ImageFormat.Depth32Float,
+        gfx.GFX_IMAGE_USAGE_STORAGE,
+        gfx.ErrorKind.InvalidArgument, failures
+    );
+    failures = failed_create_with_usage(
+        &test_dev, gfx.ImageFormat.Rgba8Unorm,
+        gfx.GFX_IMAGE_USAGE_STORAGE,
+        gfx.ErrorKind.Unsupported, failures
+    );
+    failures = failed_create_with_usage(
+        &test_dev, gfx.ImageFormat.Rgba8Srgb,
+        gfx.GFX_IMAGE_USAGE_STORAGE,
+        gfx.ErrorKind.Unsupported, failures
+    );
+    failures = failed_create_with_usage(
+        &test_dev, gfx.ImageFormat.R8Unorm,
+        gfx.GFX_IMAGE_USAGE_STORAGE,
+        gfx.ErrorKind.Unsupported, failures
+    );
+    failures = failed_create_with_usage(
+        &test_dev, 42 as gfx.ImageFormat,
+        gfx.GFX_IMAGE_USAGE_SAMPLED, gfx.ErrorKind.InvalidArgument, failures
+    );
+    let gfx.ResourceStats test_after = test_dev.resource_stats();
+    failures = check(test_after.live_images == test_base.live_images, failures);
+
+    var gfx.Image explicit_storage = test_dev.create_image(
+        gfx.image_desc_with_usage(
+            4 as int32, 4 as int32, 1 as int32,
+            gfx.ImageFormat.R32Uint, gfx.GFX_IMAGE_USAGE_STORAGE
+        )
+    );
+    failures = check(explicit_storage.is_valid(), failures);
+    failures = check(explicit_storage.usage() == gfx.GFX_IMAGE_USAGE_STORAGE, failures);
+    failures = check(explicit_storage.format() == gfx.ImageFormat.R32Uint, failures);
+    explicit_storage.destroy();
+
+    var gfx.Image sampled_color = test_dev.create_image(
+        gfx.image_desc_with_usage(
+            4 as int32, 4 as int32, 1 as int32,
+            gfx.ImageFormat.Rgba16Float,
+            gfx.GFX_IMAGE_USAGE_SAMPLED | gfx.GFX_IMAGE_USAGE_TRANSFER_DST
+        )
+    );
+    failures = check(sampled_color.is_valid(), failures);
+    failures = check(
+        sampled_color.usage() ==
+            (gfx.GFX_IMAGE_USAGE_SAMPLED | gfx.GFX_IMAGE_USAGE_TRANSFER_DST),
+        failures
+    );
+    sampled_color.destroy();
+
+    // Real Vulkan backend: discovery, creation, explicit usage, and upload /
+    // readback byte equality for the new formats.
+    var gfx.Instance instance = gfx.Instance.create();
+    var gfx.Adapter adapter = instance.request_adapter();
+    var gfx.Device device = adapter.request_device();
+    if (!device.is_valid()) {
+        print("device-invalid");
+        return 1;
+    }
+    index = 0;
+    while (index < 11) {
+        let gfx.ImageFormat fmt = format_at(index);
+        let gfx.FormatSupport sup = device.format_support(fmt);
+        let bool depth = index == 5;
+        failures = check(sup.supported, failures);
+        failures = check(sup.sampled, failures);
+        failures = check(sup.transfer_src, failures);
+        failures = check(sup.transfer_dst, failures);
+        failures = check(sup.is_depth == depth, failures);
+        failures = check(sup.bytes_per_pixel == expected_bpp(index), failures);
+        failures = check(sup.max_width > (0 as int32), failures);
+        failures = check(sup.max_height > (0 as int32), failures);
+        failures = check(sup.max_mip_levels > (0 as int32), failures);
+        failures = check(sup.max_width <= (16384 as int32), failures);
+        failures = check(sup.max_height <= (16384 as int32), failures);
+        if (index >= 6) {
+            failures = roundtrip(&device, fmt, usage_color_default, failures);
+        }
+        index = index + 1;
+    }
+    let gfx.FormatSupport hw_unknown =
+        device.format_support(42 as gfx.ImageFormat);
+    failures = check(!hw_unknown.supported, failures);
+    failures = check(hw_unknown.bytes_per_pixel == (0 as int32), failures);
+
+    // Explicit usage rejections that are class or usage-bit violations are
+    // backend independent.
+    failures = failed_create_with_usage(
+        &device, gfx.ImageFormat.Rgba8Unorm, 64 as uint32,
+        gfx.ErrorKind.InvalidArgument, failures
+    );
+    failures = failed_create_with_usage(
+        &device, gfx.ImageFormat.R32Float,
+        gfx.GFX_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT,
+        gfx.ErrorKind.InvalidArgument, failures
+    );
+    failures = failed_create_with_usage(
+        &device, gfx.ImageFormat.Depth32Float,
+        gfx.GFX_IMAGE_USAGE_COLOR_ATTACHMENT,
+        gfx.ErrorKind.InvalidArgument, failures
+    );
+    failures = failed_create_with_usage(
+        &device, gfx.ImageFormat.Depth32Float,
+        gfx.GFX_IMAGE_USAGE_STORAGE,
+        gfx.ErrorKind.InvalidArgument, failures
+    );
+
+    // Feature-gated usage follows the discovered support.
+    let gfx.FormatSupport f32_sup =
+        device.format_support(gfx.ImageFormat.Rgba32Float);
+    if (f32_sup.storage) {
+        var gfx.Image storage_img = device.create_image(
+            gfx.image_desc_with_usage(
+                4 as int32, 4 as int32, 1 as int32,
+                gfx.ImageFormat.Rgba32Float, gfx.GFX_IMAGE_USAGE_STORAGE
+            )
+        );
+        failures = check(storage_img.is_valid(), failures);
+        failures = check(
+            storage_img.usage() == gfx.GFX_IMAGE_USAGE_STORAGE, failures
+        );
+        storage_img.destroy();
+    } else {
+        failures = failed_create_with_usage(
+            &device, gfx.ImageFormat.Rgba32Float, gfx.GFX_IMAGE_USAGE_STORAGE,
+            gfx.ErrorKind.Unsupported, failures
+        );
+    }
+    let gfx.FormatSupport srgb_sup =
+        device.format_support(gfx.ImageFormat.Rgba8Srgb);
+    if (!srgb_sup.storage) {
+        failures = failed_create_with_usage(
+            &device, gfx.ImageFormat.Rgba8Srgb, gfx.GFX_IMAGE_USAGE_STORAGE,
+            gfx.ErrorKind.Unsupported, failures
+        );
+    }
+    if (!device.format_support(gfx.ImageFormat.R32Uint).color_attachment) {
+        failures = failed_create_with_usage(
+            &device, gfx.ImageFormat.R32Uint,
+            gfx.GFX_IMAGE_USAGE_COLOR_ATTACHMENT,
+            gfx.ErrorKind.Unsupported, failures
+        );
+    }
+
+    // Invalid device contracts.
+    var gfx.Instance null_instance = gfx.Instance.create_with(gfx.BackendKind.Null);
+    var gfx.Adapter null_adapter = null_instance.request_adapter();
+    var gfx.Device null_device = null_adapter.request_device();
+    let gfx.FormatSupport null_sup =
+        null_device.format_support(gfx.ImageFormat.Rgba8Unorm);
+    failures = check(!null_sup.supported, failures);
+    failures = check(null_sup.max_width == (0 as int32), failures);
+    failures = check(null_sup.bytes_per_pixel == (0 as int32), failures);
+    var gfx.Image null_img = null_device.create_image(
+        gfx.image_desc(4 as int32, 4 as int32, 1 as int32, gfx.ImageFormat.R8Unorm)
+    );
+    failures = check(!null_img.is_valid(), failures);
+    failures = check(
+        failed_with(null_img.last_error(), gfx.ErrorKind.InvalidState), failures
+    );
+
+    print("resources_formats-complete");
+    print(failures == 0);
+    return failures;
+}

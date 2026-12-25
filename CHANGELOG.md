@@ -28,6 +28,15 @@ uses its own release version, independent of the Nirqoba compiler version.
   `buffer` submodule `readback_buffer_desc` re-export, buffer module version 3).
   Readback buffers always request coherent host-visible transfer-destination
   memory.
+- More image formats (`R8Unorm`, `Rg8Unorm`, `Rgba16Float`, `R32Float`,
+  `R32Uint`) with format-feature discovery: `FormatSupport`,
+  `empty_format_support()`, `Device.format_support(format)`, and
+  `image_format_bytes_per_pixel(format)` (1, 2, 8, 16, or 4 bytes per pixel).
+- Explicit image usage: `ImageDesc.usage`, the `GFX_IMAGE_USAGE_*` constants,
+  `image_desc_with_usage(...)`, and `Image.usage()`. Unknown bits and class
+  mismatches are `InvalidArgument`; usage the device format does not support
+  (queried from `vkGetPhysicalDeviceFormatProperties`) is `Unsupported`. The
+  test backend uses a deterministic feature table.
 
 ### Fixed
 

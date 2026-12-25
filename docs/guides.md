@@ -289,13 +289,26 @@ let gfx.GraphicsError up = img.upload(pixels, 256 as uint64);
 ```
 
 - Supported formats: `Rgba8Unorm`, `Rgba8Srgb`, `Bgra8Unorm`, `Bgra8Srgb`,
-  `Rgba32Float`, and `Depth32Float`. Images are 2D, device-local, optimal
-  tiling, with positive width/height and a valid mip count.
+  `Rgba32Float`, `Depth32Float`, `R8Unorm`, `Rg8Unorm`, `Rgba16Float`,
+  `R32Float`, and `R32Uint`. Images are 2D, device-local, optimal tiling, with
+  positive width/height and a valid mip count.
 - `Image.upload(data, size)` and `Image.readback(out, size)` cover the base mip
-  only and require the exact base-level byte size (4 bytes per pixel for
-  8-bit RGBA/BGRA and `Rgba32Float`; depth readback is exposed through
-  `RenderTarget.read_depth`). Upload leaves the image in a shader-read layout;
-  readback stages to a host buffer and restores that layout.
+  only and require the exact base-level byte size
+  (`width * height * gfx.image_format_bytes_per_pixel(format)`; depth readback
+  is exposed through `RenderTarget.read_depth`). Upload leaves the image in a
+  shader-read layout; readback stages to a host buffer and restores that
+  layout.
+- `image_desc(...)` uses the default image usage (transfer source/destination,
+  sampled, plus color attachment for color formats or depth/stencil attachment
+  for depth formats). `image_desc_with_usage(width, height, mip_levels, format,
+  usage)` replaces it with an explicit combination of `GFX_IMAGE_USAGE_*` bits;
+  request transfer bits yourself when uploading or reading back such an image.
+  Unknown bits or class mismatches (for example `GFX_IMAGE_USAGE_STORAGE` or a
+  color attachment on `Depth32Float`) fail with `InvalidArgument`; usage the
+  format does not support on the device fails with `Unsupported`.
+- `device.format_support(format)` returns a `FormatSupport` describing the
+  device's features and limits for that format before you allocate anything.
+  `image.usage()` reports the requested bits for a live image.
 - `ImageView` is created for the full 2D mip chain. Use it as a color
   attachment, depth attachment, or sampled image where the format is allowed.
 - `Image.generate_mipmaps()` fills upper levels for 8-bit RGBA8/BGRA8 UNORM/sRGB

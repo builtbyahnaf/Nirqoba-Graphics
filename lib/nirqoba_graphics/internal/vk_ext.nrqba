@@ -241,6 +241,22 @@ public type GfxPfnGetPhysicalDeviceFeatures2 = ptr fn(
     ptr GfxVkPhysicalDeviceFeatures2
 ) -> void;
 
+public type GfxPfnGetPhysicalDeviceFormatProperties = ptr fn(
+    vt.VkPhysicalDevice,
+    int32,
+    ptr vt.VkFormatProperties
+) -> void;
+
+public type GfxPfnGetPhysicalDeviceImageFormatProperties = ptr fn(
+    vt.VkPhysicalDevice,
+    int32,
+    int32,
+    int32,
+    uint32,
+    uint32,
+    ptr vt.VkImageFormatProperties
+) -> int32;
+
 // Additional instance-level entry points loaded through `vkGetInstanceProcAddr`.
 // The shared `vulkan.VulkanInstance` already owns instance, queue-family,
 // device, and surface entry points.
@@ -249,6 +265,8 @@ public class GfxVkInstanceExt {
     public GfxPfnGetPhysicalDeviceMemoryProperties pfn_get_physical_device_memory_properties;
     public GfxPfnEnumerateDeviceExtensionProperties pfn_enumerate_device_extension_properties;
     public GfxPfnGetPhysicalDeviceFeatures2 pfn_get_physical_device_features2;
+    public GfxPfnGetPhysicalDeviceFormatProperties pfn_get_physical_device_format_properties;
+    public GfxPfnGetPhysicalDeviceImageFormatProperties pfn_get_physical_device_image_format_properties;
 
     public static function load(vt.VkInstance instance) -> GfxVkInstanceExt {
         return GfxVkInstanceExt {
@@ -263,7 +281,14 @@ public class GfxVkInstanceExt {
                     as GfxPfnEnumerateDeviceExtensionProperties,
             pfn_get_physical_device_features2:
                 vk.vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFeatures2")
-                    as GfxPfnGetPhysicalDeviceFeatures2
+                    as GfxPfnGetPhysicalDeviceFeatures2,
+            pfn_get_physical_device_format_properties:
+                vk.vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceFormatProperties")
+                    as GfxPfnGetPhysicalDeviceFormatProperties,
+            pfn_get_physical_device_image_format_properties:
+                vk.vkGetInstanceProcAddr(
+                    instance, "vkGetPhysicalDeviceImageFormatProperties"
+                ) as GfxPfnGetPhysicalDeviceImageFormatProperties
         };
     }
 }
@@ -294,12 +319,27 @@ public const int32 GFX_VK_QUERY_TYPE_TIMESTAMP = 2;
 public const uint32 GFX_VK_QUERY_RESULT_64_BIT = 0x00000001;
 public const uint32 GFX_VK_QUERY_RESULT_WAIT_BIT = 0x00000002;
 
+public const int32 GFX_VK_FORMAT_R8_UNORM = 9;
+public const int32 GFX_VK_FORMAT_R8G8_UNORM = 16;
 public const int32 GFX_VK_FORMAT_R8G8B8A8_UNORM = 37;
 public const int32 GFX_VK_FORMAT_R8G8B8A8_SRGB = 43;
 public const int32 GFX_VK_FORMAT_B8G8R8A8_UNORM = 44;
 public const int32 GFX_VK_FORMAT_B8G8R8A8_SRGB = 50;
+public const int32 GFX_VK_FORMAT_R16G16B16A16_SFLOAT = 97;
+public const int32 GFX_VK_FORMAT_R32_UINT = 98;
+public const int32 GFX_VK_FORMAT_R32_SFLOAT = 100;
 public const int32 GFX_VK_FORMAT_R32G32B32A32_SFLOAT = 109;
 public const int32 GFX_VK_FORMAT_D32_SFLOAT = 126;
+
+public const uint32 GFX_VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT = 0x00000001;
+public const uint32 GFX_VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT = 0x00000002;
+public const uint32 GFX_VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT = 0x00000080;
+public const uint32 GFX_VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT = 0x00000200;
+public const uint32 GFX_VK_FORMAT_FEATURE_BLIT_SRC_BIT = 0x00000400;
+public const uint32 GFX_VK_FORMAT_FEATURE_BLIT_DST_BIT = 0x00000800;
+public const uint32 GFX_VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT = 0x00001000;
+public const uint32 GFX_VK_FORMAT_FEATURE_TRANSFER_SRC_BIT = 0x00004000;
+public const uint32 GFX_VK_FORMAT_FEATURE_TRANSFER_DST_BIT = 0x00008000;
 
 public const uint32 GFX_VK_BUFFER_USAGE_TRANSFER_SRC_BIT = 0x00000001;
 public const uint32 GFX_VK_BUFFER_USAGE_TRANSFER_DST_BIT = 0x00000002;
