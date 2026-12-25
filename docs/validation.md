@@ -95,6 +95,15 @@ therefore prove the public API's validation order, error kinds, lifetime rules,
 and accounting, and must not be read as evidence of real GPU execution or
 driver behavior; real hardware coverage remains in the Vulkan-backed suites.
 
+The `0.2.1-beta` memory architecture work adds `tests/resources_memory_pool.nrqba`:
+default policy and validation of `set_memory_policy`, pool suballocation and
+block accounting, retention/reuse/trim behaviour, dedicated allocations and
+their immediate release, fragmentation statistics, budget rejection with
+empty-block reclamation and page-sized tight fallback, persistent mapping of
+pooled host-visible buffers with byte-exact round trips, and the test backend's
+no-pool contract. The same test runs the Vulkan path on the validated adapter
+and the deterministic test-backend path in one program.
+
 Shader test assets are committed SPIR-V binaries under `tests/shaders/`
 assembled by the committed Python helper `tools/make_spirv.py`; no `glslc` or
 `spirv-val` is required or available on the validation machine.
@@ -167,6 +176,18 @@ Phase 2 (`lifecycle_*.nrqba`):
 
 Phase 3 (`resources_*.nrqba`):
 
+- `resources_memory_pool.nrqba`: `memory_policy()`/`set_memory_policy()`
+  defaults and `InvalidArgument` validation; four 64 KiB buffers share one
+  2 MiB block with expected committed/live/free/reuse statistics and unchanged
+  `ResourceStats`; freed blocks are retained, reused, and released by
+  `trim_memory()`; dedicated blocks hold one allocation and are freed
+  immediately; non-adjacent frees report 500 permille fragmentation; a request
+  over the policy budget fails with `OutOfMemory` and increments
+  `budget_rejections`, empty blocks are reclaimed to admit a later request, and
+  a pooled request falls back to a page-aligned tight block; pooled
+  host-visible buffers map/write/read byte-exact while sharing one block; the
+  test backend reports defaults, zeroed stats, and `Unsupported` for policy
+  changes.
 - `resources_buffer.nrqba`: every buffer kind allocates on the real device;
   size, alignment, memory type, and host-visible/device-local flags report
   the driver's actual memory properties; mapping, writing, reading, upload and

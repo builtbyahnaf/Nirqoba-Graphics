@@ -1,0 +1,540 @@
+import nirqoba_graphics as gfx;
+
+// GPU memory pool policy, suballocation, dedicated allocations, statistics,
+// reuse, trimming, fragmentation monitoring, budget-aware allocation,
+// persistent mapping of pooled host-visible blocks, and test backend behavior.
+
+bool function failed_with(gfx.GraphicsError error, gfx.ErrorKind kind) {
+    return gfx.graphics_failed(error) && error.kind == kind;
+}
+
+int function check(bool condition, int failures) {
+    print(condition);
+    if (!condition) { return failures + 1; }
+    return failures;
+}
+
+gfx.Buffer function make_storage(borrow ptr gfx.Device device, uint64 size) {
+    return (*device).create_buffer(gfx.buffer_desc(size, gfx.BufferKind.Storage, false));
+}
+
+int function main() {
+    var int failures = 0;
+
+    var gfx.Instance instance = gfx.Instance.create();
+    var gfx.Adapter adapter = instance.request_adapter();
+    var gfx.Device device = adapter.request_device();
+    if (!device.is_valid()) {
+        print("device-invalid");
+        return 1;
+    }
+
+    // ------------------------------------------------------------------
+    // 1. Default policy, initial statistics, and policy validation
+    // ------------------------------------------------------------------
+    let gfx.MemoryPolicy dflt = device.memory_policy();
+    failures = check(dflt.block_bytes == gfx.GFX_MEMORY_DEFAULT_BLOCK_BYTES, failures);
+    failures = check(dflt.block_bytes == (8388608 as uint64), failures);
+    failures = check(dflt.max_block_bytes == (67108864 as uint64), failures);
+    failures = check(dflt.dedicated_threshold == (16777216 as uint64), failures);
+    failures = check(dflt.allow_growth, failures);
+    failures = check(dflt.keep_empty_blocks, failures);
+    failures = check(dflt.use_heap_budget, failures);
+    failures = check(dflt.budget_bytes == (0 as uint64), failures);
+    failures = check(dflt.max_empty_blocks == (1 as int32), failures);
+    let gfx.MemoryPolicy dflt_fn = gfx.default_memory_policy();
+    failures = check(dflt_fn.block_bytes == dflt.block_bytes, failures);
+    failures = check(dflt_fn.max_block_bytes == dflt.max_block_bytes, failures);
+    failures = check(dflt_fn.dedicated_threshold == dflt.dedicated_threshold, failures);
+    failures = check(dflt_fn.allow_growth == dflt.allow_growth, failures);
+    failures = check(dflt_fn.keep_empty_blocks == dflt.keep_empty_blocks, failures);
+    failures = check(dflt_fn.use_heap_budget == dflt.use_heap_budget, failures);
+    failures = check(dflt_fn.budget_bytes == dflt.budget_bytes, failures);
+    failures = check(dflt_fn.max_empty_blocks == dflt.max_empty_blocks, failures);
+
+    let gfx.MemoryStats initial = device.memory_stats();
+    failures = check(initial.block_count == (0 as int32), failures);
+    failures = check(initial.dedicated_block_count == (0 as int32), failures);
+    failures = check(initial.committed_bytes == (0 as uint64), failures);
+    failures = check(initial.live_bytes == (0 as uint64), failures);
+    failures = check(initial.live_reserved_bytes == (0 as uint64), failures);
+    failures = check(initial.peak_committed_bytes == (0 as uint64), failures);
+    failures = check(initial.live_allocations == (0 as int64), failures);
+    failures = check(initial.pooled_allocations_live == (0 as int64), failures);
+    failures = check(initial.dedicated_allocations_live == (0 as int64), failures);
+    failures = check(initial.total_allocations == (0 as int64), failures);
+    failures = check(initial.total_frees == (0 as int64), failures);
+    failures = check(initial.total_blocks_created == (0 as int64), failures);
+    failures = check(initial.total_blocks_destroyed == (0 as int64), failures);
+    failures = check(initial.total_pooled_allocations == (0 as int64), failures);
+    failures = check(initial.total_dedicated_allocations == (0 as int64), failures);
+    failures = check(initial.reuse_hits == (0 as int64), failures);
+    failures = check(initial.failed_allocations == (0 as int64), failures);
+    failures = check(initial.budget_rejections == (0 as int64), failures);
+    failures = check(initial.heap_bytes > (0 as uint64), failures);
+    failures = check(initial.budget_bytes == initial.heap_bytes, failures);
+    failures = check(initial.fragmentation_permille == (0 as uint32), failures);
+
+    var gfx.MemoryPolicy bad = dflt;
+    bad.block_bytes = 1024 as uint64;
+    failures = check(
+        failed_with(device.set_memory_policy(bad), gfx.ErrorKind.InvalidArgument),
+        failures
+    );
+    bad = dflt;
+    bad.max_block_bytes = bad.block_bytes - (4096 as uint64);
+    failures = check(
+        failed_with(device.set_memory_policy(bad), gfx.ErrorKind.InvalidArgument),
+        failures
+    );
+    bad = dflt;
+    bad.dedicated_threshold = 0 as uint64;
+    failures = check(
+        failed_with(device.set_memory_policy(bad), gfx.ErrorKind.InvalidArgument),
+        failures
+    );
+    bad = dflt;
+    bad.max_empty_blocks = (0 - 1) as int32;
+    failures = check(
+        failed_with(device.set_memory_policy(bad), gfx.ErrorKind.InvalidArgument),
+        failures
+    );
+    let gfx.MemoryPolicy unchanged = device.memory_policy();
+    failures = check(unchanged.block_bytes == dflt.block_bytes, failures);
+    failures = check(unchanged.max_block_bytes == dflt.max_block_bytes, failures);
+    failures = check(unchanged.dedicated_threshold == dflt.dedicated_threshold, failures);
+    failures = check(unchanged.allow_growth == dflt.allow_growth, failures);
+    failures = check(unchanged.keep_empty_blocks == dflt.keep_empty_blocks, failures);
+    failures = check(unchanged.use_heap_budget == dflt.use_heap_budget, failures);
+    failures = check(unchanged.max_empty_blocks == dflt.max_empty_blocks, failures);
+
+    // ------------------------------------------------------------------
+    // 2. Suballocation from pools, retention, reuse, and trimming
+    // ------------------------------------------------------------------
+    var gfx.MemoryPolicy pool_pol = gfx.default_memory_policy();
+    pool_pol.block_bytes = 2097152 as uint64;
+    pool_pol.max_block_bytes = 8388608 as uint64;
+    pool_pol.allow_growth = false;
+    pool_pol.use_heap_budget = false;
+    failures = check(
+        gfx.graphics_failed(device.set_memory_policy(pool_pol)) == false,
+        failures
+    );
+    let gfx.MemoryPolicy applied = device.memory_policy();
+    failures = check(applied.block_bytes == (2097152 as uint64), failures);
+    failures = check(applied.max_block_bytes == (8388608 as uint64), failures);
+    failures = check(applied.allow_growth == false, failures);
+    failures = check(applied.use_heap_budget == false, failures);
+    failures = check(applied.keep_empty_blocks, failures);
+
+    var gfx.Buffer b0 = make_storage(&device, 65536 as uint64);
+    var gfx.Buffer b1 = make_storage(&device, 65536 as uint64);
+    var gfx.Buffer b2 = make_storage(&device, 65536 as uint64);
+    var gfx.Buffer b3 = make_storage(&device, 65536 as uint64);
+    failures = check(
+        b0.is_valid() && b1.is_valid() && b2.is_valid() && b3.is_valid(),
+        failures
+    );
+    let gfx.MemoryStats s4 = device.memory_stats();
+    failures = check(s4.block_count == (1 as int32), failures);
+    failures = check(s4.dedicated_block_count == (0 as int32), failures);
+    failures = check(s4.committed_bytes == (2097152 as uint64), failures);
+    failures = check(s4.committed_bytes == s4.peak_committed_bytes, failures);
+    failures = check(s4.cumulative_block_bytes == (2097152 as uint64), failures);
+    failures = check(s4.live_bytes == (262144 as uint64), failures);
+    failures = check(s4.live_bytes == s4.peak_live_bytes, failures);
+    failures = check(s4.live_reserved_bytes >= s4.live_bytes, failures);
+    failures = check(s4.live_allocations == (4 as int64), failures);
+    failures = check(s4.pooled_allocations_live == (4 as int64), failures);
+    failures = check(s4.dedicated_allocations_live == (0 as int64), failures);
+    failures = check(s4.total_allocations == (4 as int64), failures);
+    failures = check(s4.total_frees == (0 as int64), failures);
+    failures = check(s4.total_pooled_allocations == (4 as int64), failures);
+    failures = check(s4.total_dedicated_allocations == (0 as int64), failures);
+    failures = check(s4.total_blocks_created == (1 as int64), failures);
+    failures = check(s4.total_blocks_destroyed == (0 as int64), failures);
+    failures = check(s4.reuse_hits == (3 as int64), failures);
+    failures = check(s4.failed_allocations == (0 as int64), failures);
+    failures = check(s4.budget_rejections == (0 as int64), failures);
+    failures = check(s4.free_bytes == (2097152 as uint64) - (262144 as uint64), failures);
+    failures = check(s4.largest_free_block == s4.free_bytes, failures);
+    failures = check(s4.fragmentation_permille == (0 as uint32), failures);
+    failures = check(s4.budget_bytes == (0 as uint64), failures);
+    failures = check(s4.heap_bytes == (0 as uint64), failures);
+    let gfx.ResourceStats r4 = device.resource_stats();
+    failures = check(r4.live_buffers == (4 as int64), failures);
+    failures = check(r4.allocation_count == (4 as int64), failures);
+    failures = check(r4.allocated_bytes == s4.live_bytes, failures);
+    failures = check(r4.allocated_bytes == s4.live_reserved_bytes, failures);
+    failures = check(r4.total_allocated_bytes == (262144 as uint64), failures);
+
+    b0.destroy();
+    b1.destroy();
+    b2.destroy();
+    b3.destroy();
+    let gfx.MemoryStats s5 = device.memory_stats();
+    failures = check(s5.block_count == (1 as int32), failures);
+    failures = check(s5.committed_bytes == (2097152 as uint64), failures);
+    failures = check(s5.peak_committed_bytes == (2097152 as uint64), failures);
+    failures = check(s5.live_bytes == (0 as uint64), failures);
+    failures = check(s5.live_allocations == (0 as int64), failures);
+    failures = check(s5.total_frees == (4 as int64), failures);
+    failures = check(s5.free_bytes == (2097152 as uint64), failures);
+    failures = check(s5.largest_free_block == (2097152 as uint64), failures);
+    failures = check(s5.total_blocks_destroyed == (0 as int64), failures);
+
+    var gfx.Buffer c0 = make_storage(&device, 65536 as uint64);
+    var gfx.Buffer c1 = make_storage(&device, 65536 as uint64);
+    failures = check(c0.is_valid() && c1.is_valid(), failures);
+    let gfx.MemoryStats s6 = device.memory_stats();
+    failures = check(s6.block_count == (1 as int32), failures);
+    failures = check(s6.committed_bytes == (2097152 as uint64), failures);
+    failures = check(s6.total_blocks_created == (1 as int64), failures);
+    failures = check(s6.reuse_hits == (5 as int64), failures);
+    failures = check(s6.live_allocations == (2 as int64), failures);
+    failures = check(s6.free_bytes == (2097152 as uint64) - (131072 as uint64), failures);
+
+    c0.destroy();
+    c1.destroy();
+    let gfx.MemoryStats s7 = device.memory_stats();
+    failures = check(s7.block_count == (1 as int32), failures);
+    failures = check(s7.live_allocations == (0 as int64), failures);
+    failures = check(s7.committed_bytes == (2097152 as uint64), failures);
+    let uint64 trimmed = device.trim_memory();
+    failures = check(trimmed == (2097152 as uint64), failures);
+    let gfx.MemoryStats s8 = device.memory_stats();
+    failures = check(s8.block_count == (0 as int32), failures);
+    failures = check(s8.committed_bytes == (0 as uint64), failures);
+    failures = check(s8.free_bytes == (0 as uint64), failures);
+    failures = check(s8.total_blocks_destroyed == (1 as int64), failures);
+    failures = check(device.trim_memory() == (0 as uint64), failures);
+
+    // ------------------------------------------------------------------
+    // 3. Dedicated allocations for resources at the threshold
+    // ------------------------------------------------------------------
+    var gfx.MemoryPolicy ded_pol = device.memory_policy();
+    ded_pol.dedicated_threshold = 1024 as uint64;
+    failures = check(
+        gfx.graphics_failed(device.set_memory_policy(ded_pol)) == false,
+        failures
+    );
+    var gfx.Buffer d0 = make_storage(&device, 4096 as uint64);
+    failures = check(d0.is_valid(), failures);
+    let gfx.MemoryStats d1 = device.memory_stats();
+    failures = check(d1.block_count == (1 as int32), failures);
+    failures = check(d1.dedicated_block_count == (1 as int32), failures);
+    failures = check(d1.dedicated_allocations_live == (1 as int64), failures);
+    failures = check(d1.pooled_allocations_live == (0 as int64), failures);
+    failures = check(d1.live_allocations == (1 as int64), failures);
+    failures = check(d1.total_dedicated_allocations == (1 as int64), failures);
+    failures = check(d1.total_pooled_allocations == s8.total_pooled_allocations, failures);
+    failures = check(d1.reuse_hits == s8.reuse_hits, failures);
+    failures = check(d1.committed_bytes >= (4096 as uint64), failures);
+    failures = check(d1.committed_bytes <= (16384 as uint64), failures);
+    failures = check(d1.free_bytes == (0 as uint64), failures);
+    let gfx.ResourceStats dr = device.resource_stats();
+    failures = check(dr.live_buffers == (1 as int64), failures);
+    failures = check(dr.allocated_bytes == (4096 as uint64), failures);
+    failures = check(dr.allocated_bytes == d1.live_bytes, failures);
+    d0.destroy();
+    let gfx.MemoryStats d2 = device.memory_stats();
+    failures = check(d2.block_count == (0 as int32), failures);
+    failures = check(d2.dedicated_block_count == (0 as int32), failures);
+    failures = check(d2.dedicated_allocations_live == (0 as int64), failures);
+    failures = check(d2.committed_bytes == (0 as uint64), failures);
+    failures = check(d2.live_allocations == (0 as int64), failures);
+    failures = check(d2.total_blocks_destroyed == (2 as int64), failures);
+
+    // ------------------------------------------------------------------
+    // 4. Fragmentation monitoring inside a shared block
+    // ------------------------------------------------------------------
+    var gfx.MemoryPolicy frag_pol = device.memory_policy();
+    frag_pol.block_bytes = 524288 as uint64;
+    frag_pol.max_block_bytes = 524288 as uint64;
+    frag_pol.dedicated_threshold = 67108864 as uint64;
+    failures = check(
+        gfx.graphics_failed(device.set_memory_policy(frag_pol)) == false,
+        failures
+    );
+    var gfx.Buffer f0 = make_storage(&device, 131072 as uint64);
+    var gfx.Buffer f1 = make_storage(&device, 131072 as uint64);
+    var gfx.Buffer f2 = make_storage(&device, 131072 as uint64);
+    var gfx.Buffer f3 = make_storage(&device, 131072 as uint64);
+    failures = check(
+        f0.is_valid() && f1.is_valid() && f2.is_valid() && f3.is_valid(),
+        failures
+    );
+    let gfx.MemoryStats f_all = device.memory_stats();
+    failures = check(f_all.block_count == (1 as int32), failures);
+    failures = check(f_all.committed_bytes == (524288 as uint64), failures);
+    failures = check(f_all.live_bytes == (524288 as uint64), failures);
+    failures = check(f_all.live_reserved_bytes == (524288 as uint64), failures);
+    failures = check(f_all.free_bytes == (0 as uint64), failures);
+    failures = check(f_all.largest_free_block == (0 as uint64), failures);
+    failures = check(f_all.fragmentation_permille == (0 as uint32), failures);
+
+    // Freeing two non-adjacent buffers leaves two separate 128 KiB free
+    // ranges; adjacent ranges would coalesce instead.
+    f0.destroy();
+    f2.destroy();
+    let gfx.MemoryStats f_mid = device.memory_stats();
+    failures = check(f_mid.block_count == (1 as int32), failures);
+    failures = check(f_mid.live_bytes == (262144 as uint64), failures);
+    failures = check(f_mid.live_allocations == (2 as int64), failures);
+    failures = check(f_mid.free_bytes == (262144 as uint64), failures);
+    failures = check(f_mid.largest_free_block == (131072 as uint64), failures);
+    failures = check(f_mid.fragmentation_permille == (500 as uint32), failures);
+
+    f1.destroy();
+    f3.destroy();
+    let gfx.MemoryStats f_empty = device.memory_stats();
+    failures = check(f_empty.live_bytes == (0 as uint64), failures);
+    failures = check(f_empty.live_allocations == (0 as int64), failures);
+    failures = check(f_empty.free_bytes == (524288 as uint64), failures);
+    failures = check(f_empty.largest_free_block == (524288 as uint64), failures);
+    failures = check(f_empty.fragmentation_permille == (0 as uint32), failures);
+    let uint64 frag_trim = device.trim_memory();
+    failures = check(frag_trim == (524288 as uint64), failures);
+    let gfx.MemoryStats f_zero = device.memory_stats();
+    failures = check(f_zero.block_count == (0 as int32), failures);
+    failures = check(f_zero.committed_bytes == (0 as uint64), failures);
+    failures = check(f_zero.total_blocks_destroyed == (3 as int64), failures);
+
+    // ------------------------------------------------------------------
+    // 5. Budget rejection, reclamation under pressure, and tight blocks
+    // ------------------------------------------------------------------
+    var gfx.MemoryPolicy budget_pol = gfx.default_memory_policy();
+    budget_pol.block_bytes = 2097152 as uint64;
+    budget_pol.max_block_bytes = 4194304 as uint64;
+    budget_pol.dedicated_threshold = 67108864 as uint64;
+    budget_pol.allow_growth = false;
+    budget_pol.use_heap_budget = false;
+    budget_pol.keep_empty_blocks = true;
+    budget_pol.max_empty_blocks = 1 as int32;
+    budget_pol.budget_bytes = 4194304 as uint64;
+    failures = check(
+        gfx.graphics_failed(device.set_memory_policy(budget_pol)) == false,
+        failures
+    );
+    let gfx.MemoryStats b_base = device.memory_stats();
+    failures = check(b_base.budget_bytes == (4194304 as uint64), failures);
+
+    var gfx.Buffer a0 = make_storage(&device, 1992294 as uint64);
+    failures = check(a0.is_valid(), failures);
+    let gfx.MemoryStats b1s = device.memory_stats();
+    failures = check(b1s.block_count == (1 as int32), failures);
+    failures = check(b1s.committed_bytes == (2097152 as uint64), failures);
+    failures = check(b1s.committed_bytes <= b1s.budget_bytes, failures);
+    failures = check(b1s.live_allocations == (1 as int64), failures);
+
+    var gfx.Buffer big = make_storage(&device, 3145728 as uint64);
+    failures = check(!big.is_valid(), failures);
+    failures = check(failed_with(big.last_error(), gfx.ErrorKind.OutOfMemory), failures);
+    let gfx.MemoryStats b2s = device.memory_stats();
+    failures = check(b2s.block_count == (1 as int32), failures);
+    failures = check(b2s.committed_bytes == (2097152 as uint64), failures);
+    failures = check(b2s.budget_rejections == b_base.budget_rejections + (1 as int64), failures);
+    failures = check(
+        b2s.failed_allocations == b_base.failed_allocations + (1 as int64),
+        failures
+    );
+    failures = check(b2s.live_allocations == (1 as int64), failures);
+
+    a0.destroy();
+    let gfx.MemoryStats b3s = device.memory_stats();
+    failures = check(b3s.block_count == (1 as int32), failures);
+    failures = check(b3s.committed_bytes == (2097152 as uint64), failures);
+    failures = check(b3s.live_allocations == (0 as int64), failures);
+
+    var gfx.Buffer big2 = make_storage(&device, 3145728 as uint64);
+    failures = check(big2.is_valid(), failures);
+    let gfx.MemoryStats b4s = device.memory_stats();
+    failures = check(b4s.block_count == (1 as int32), failures);
+    failures = check(b4s.committed_bytes >= (3145728 as uint64), failures);
+    failures = check(b4s.committed_bytes <= (3153920 as uint64), failures);
+    failures = check(b4s.committed_bytes <= b4s.budget_bytes, failures);
+    failures = check(b4s.total_blocks_destroyed == b3s.total_blocks_destroyed + (1 as int64), failures);
+    failures = check(b4s.live_allocations == (1 as int64), failures);
+    failures = check(b4s.reuse_hits == b3s.reuse_hits, failures);
+
+    big2.destroy();
+    failures = check(device.trim_memory() == b4s.committed_bytes, failures);
+    let gfx.MemoryStats b5s = device.memory_stats();
+    failures = check(b5s.block_count == (0 as int32), failures);
+    failures = check(b5s.committed_bytes == (0 as uint64), failures);
+
+    // Tight fallback: a request that fits the budget only when the new block
+    // is page-sized instead of the preferred block_bytes.
+    var gfx.MemoryPolicy tight_pol = gfx.default_memory_policy();
+    tight_pol.block_bytes = 4194304 as uint64;
+    tight_pol.max_block_bytes = 8388608 as uint64;
+    tight_pol.dedicated_threshold = 67108864 as uint64;
+    tight_pol.allow_growth = false;
+    tight_pol.use_heap_budget = false;
+    tight_pol.budget_bytes = 2097152 as uint64;
+    failures = check(
+        gfx.graphics_failed(device.set_memory_policy(tight_pol)) == false,
+        failures
+    );
+    var gfx.Buffer t0 = make_storage(&device, 1048576 as uint64);
+    failures = check(t0.is_valid(), failures);
+    let gfx.MemoryStats t1s = device.memory_stats();
+    failures = check(t1s.block_count == (1 as int32), failures);
+    failures = check(t1s.committed_bytes >= (1048576 as uint64), failures);
+    failures = check(t1s.committed_bytes <= (1052672 as uint64), failures);
+    failures = check(t1s.committed_bytes <= (2097152 as uint64), failures);
+    failures = check(t1s.committed_bytes < (4194304 as uint64), failures);
+    var gfx.Buffer t_fail = make_storage(&device, 1048576 as uint64);
+    failures = check(!t_fail.is_valid(), failures);
+    failures = check(failed_with(t_fail.last_error(), gfx.ErrorKind.OutOfMemory), failures);
+    let gfx.MemoryStats t2s = device.memory_stats();
+    failures = check(t2s.live_allocations == (1 as int64), failures);
+    failures = check(t2s.block_count == (1 as int32), failures);
+    t0.destroy();
+    let uint64 t_trim = device.trim_memory();
+    failures = check(t_trim == t1s.committed_bytes, failures);
+    let gfx.MemoryStats t3s = device.memory_stats();
+    failures = check(t3s.block_count == (0 as int32), failures);
+    failures = check(t3s.committed_bytes == (0 as uint64), failures);
+
+    // ------------------------------------------------------------------
+    // 6. Persistent mapping of pooled host-visible buffers
+    // ------------------------------------------------------------------
+    failures = check(
+        gfx.graphics_failed(device.set_memory_policy(dflt)) == false,
+        failures
+    );
+    let gfx.MemoryStats m_base = device.memory_stats();
+    let gfx.ResourceStats mr_base = device.resource_stats();
+    var gfx.Buffer m0 = device.create_buffer(
+        gfx.buffer_desc(256 as uint64, gfx.BufferKind.Storage, true)
+    );
+    var gfx.Buffer m1 = device.create_buffer(
+        gfx.buffer_desc(256 as uint64, gfx.BufferKind.Storage, true)
+    );
+    var gfx.Buffer m2 = device.create_buffer(
+        gfx.buffer_desc(256 as uint64, gfx.BufferKind.Storage, true)
+    );
+    failures = check(m0.is_valid() && m1.is_valid() && m2.is_valid(), failures);
+    let gfx.MemoryStats m1s = device.memory_stats();
+    failures = check(m1s.block_count == (1 as int32), failures);
+    failures = check(m1s.committed_bytes == (8388608 as uint64), failures);
+    failures = check(m1s.live_allocations == m_base.live_allocations + (3 as int64), failures);
+    failures = check(m1s.pooled_allocations_live == m_base.pooled_allocations_live + (3 as int64), failures);
+    failures = check(m1s.total_dedicated_allocations == m_base.total_dedicated_allocations, failures);
+    let gfx.ResourceStats mr1s = device.resource_stats();
+    failures = check(mr1s.live_buffers == mr_base.live_buffers + (3 as int64), failures);
+    failures = check(
+        mr1s.allocation_count == mr_base.allocation_count + (3 as int64),
+        failures
+    );
+    failures = check(mr1s.allocated_bytes == mr_base.allocated_bytes + (768 as uint64), failures);
+    failures = check(
+        m1s.live_bytes - m_base.live_bytes == (768 as uint64),
+        failures
+    );
+
+    failures = check(gfx.graphics_failed(m0.map()) == false, failures);
+    failures = check(gfx.graphics_failed(m1.map()) == false, failures);
+    failures = check(gfx.graphics_failed(m2.map()) == false, failures);
+    var ptr uint8 p0 = memory.allocate<uint8>(256);
+    var ptr uint8 p1 = memory.allocate<uint8>(256);
+    var ptr uint8 p2 = memory.allocate<uint8>(256);
+    var int i = 0;
+    while (i < 256) {
+        p0[i] = (i as uint8);
+        p1[i] = ((255 - i) as uint8);
+        p2[i] = ((i * 2) as uint8);
+        i = i + 1;
+    }
+    failures = check(
+        gfx.graphics_failed(m0.write(0 as uint64, p0, 256 as uint64)) == false,
+        failures
+    );
+    failures = check(
+        gfx.graphics_failed(m1.write(0 as uint64, p1, 256 as uint64)) == false,
+        failures
+    );
+    failures = check(
+        gfx.graphics_failed(m2.write(0 as uint64, p2, 256 as uint64)) == false,
+        failures
+    );
+    var ptr uint8 r0 = memory.allocate<uint8>(256);
+    var ptr uint8 r1 = memory.allocate<uint8>(256);
+    var ptr uint8 r2 = memory.allocate<uint8>(256);
+    failures = check(
+        gfx.graphics_failed(m0.read(0 as uint64, r0, 256 as uint64)) == false,
+        failures
+    );
+    failures = check(
+        gfx.graphics_failed(m1.read(0 as uint64, r1, 256 as uint64)) == false,
+        failures
+    );
+    failures = check(
+        gfx.graphics_failed(m2.read(0 as uint64, r2, 256 as uint64)) == false,
+        failures
+    );
+    var bool same = true;
+    i = 0;
+    while (i < 256) {
+        if (r0[i] != p0[i] || r1[i] != p1[i] || r2[i] != p2[i]) {
+            same = false;
+        }
+        i = i + 1;
+    }
+    failures = check(same, failures);
+    m0.unmap();
+    m1.unmap();
+    m2.unmap();
+    failures = check(gfx.graphics_failed(m0.last_error()) == false, failures);
+    m0.destroy();
+    m1.destroy();
+    m2.destroy();
+    let gfx.MemoryStats m_after = device.memory_stats();
+    failures = check(m_after.live_allocations == m_base.live_allocations, failures);
+    failures = check(m_after.live_bytes == m_base.live_bytes, failures);
+    failures = check(m_after.block_count == (1 as int32), failures);
+    failures = check(m_after.committed_bytes == (8388608 as uint64), failures);
+    let uint64 m_trim = device.trim_memory();
+    failures = check(m_trim == (8388608 as uint64), failures);
+    let gfx.MemoryStats m_zero = device.memory_stats();
+    failures = check(m_zero.block_count == (0 as int32), failures);
+    failures = check(m_zero.committed_bytes == (0 as uint64), failures);
+
+    // ------------------------------------------------------------------
+    // 7. Test backend: deterministic defaults, no GPU pools
+    // ------------------------------------------------------------------
+    var gfx.Instance test_inst = gfx.Instance.create_with(gfx.BackendKind.Test);
+    var gfx.Adapter test_adapter = test_inst.request_adapter();
+    var gfx.Device test_dev = test_adapter.request_device();
+    let gfx.MemoryPolicy tp = test_dev.memory_policy();
+    failures = check(tp.block_bytes == gfx.GFX_MEMORY_DEFAULT_BLOCK_BYTES, failures);
+    failures = check(tp.max_block_bytes == gfx.GFX_MEMORY_DEFAULT_MAX_BLOCK_BYTES, failures);
+    failures = check(tp.dedicated_threshold == gfx.GFX_MEMORY_DEFAULT_DEDICATED_THRESHOLD, failures);
+    failures = check(tp.allow_growth, failures);
+    failures = check(tp.keep_empty_blocks, failures);
+    failures = check(tp.use_heap_budget, failures);
+    failures = check(tp.max_empty_blocks == (1 as int32), failures);
+    let gfx.MemoryStats ts = test_dev.memory_stats();
+    failures = check(ts.block_count == (0 as int32), failures);
+    failures = check(ts.committed_bytes == (0 as uint64), failures);
+    failures = check(ts.live_allocations == (0 as int64), failures);
+    failures = check(ts.budget_bytes == (0 as uint64), failures);
+    failures = check(
+        failed_with(test_dev.set_memory_policy(gfx.default_memory_policy()), gfx.ErrorKind.Unsupported),
+        failures
+    );
+    failures = check(test_dev.trim_memory() == (0 as uint64), failures);
+    var gfx.Buffer tb = test_dev.create_buffer(
+        gfx.buffer_desc(64 as uint64, gfx.BufferKind.Storage, true)
+    );
+    failures = check(tb.is_valid(), failures);
+    let gfx.MemoryStats ts2 = test_dev.memory_stats();
+    failures = check(ts2.live_allocations == (0 as int64), failures);
+    failures = check(ts2.committed_bytes == (0 as uint64), failures);
+    tb.destroy();
+
+    print("resources_memory_pool-complete");
+    print(failures == 0);
+    return failures;
+}
