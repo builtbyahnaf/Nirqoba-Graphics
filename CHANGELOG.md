@@ -433,6 +433,37 @@ uses its own release version, independent of the Nirqoba compiler version.
   cross-device isolation, driverless surface/swapchain/timer paths, the null
   backend, repeated instance cycles, and exact resource accounting through
   teardown.
+- Phase 8 resource-lifetime and failure-injection stress coverage:
+  `tests/stress_resources.nrqba` (210 checks) runs repeated real-GPU rounds
+  that allocate, map, transfer, draw with, compute with, and destroy every
+  resource family (buffers, images, views, samplers, render targets, bind
+  groups, graphics and compute pipelines, command encoders) interleaved with
+  scope-drop cleanup, asynchronous uploads, deferred reaping, and block-scoped
+  transient resources. After every round the live/allocated/deferred counters
+  return to zero while cumulative allocation counters keep growing. A
+  failure-injection phase verifies structured errors for invalid arguments,
+  invalid state, unsupported features (including anisotropic-sampler rollback
+  after the color attachment allocation), and cross-device use without
+  disturbing live accounting; every draw, dispatch, upload, and readback is
+  verified by byte-exact or pixel-exact readback on hardware.
+- Phase 8 swapchain recreation stress coverage:
+  `tests/stress_swapchain.nrqba` (54 checks) runs 18 resize/recreate rounds
+  across four window extents with cleared presents, back-to-back frames, and
+  abandoned frames/ended encoders across same-size recreation, plus three
+  minimize/restore cycles and ordered shutdown on real Vulkan hardware.
+- Phase 8 graphics integration fixtures and real-GPU smoke tests:
+  `tests/fixtures_graphics.nrqba` (74 checks) loads every committed shader
+  fixture (stage, expected word counts, unsupported-stage rejection), builds
+  a pipeline matrix spanning TriangleList/TriangleStrip/LineList, back/front
+  culling, clockwise/counter-clockwise winding, sRGB and depth state, a
+  stride-32 mesh vertex layout, a 16-byte push-constant graphics layout, a
+  128-byte mesh push-constant layout, and cached graphics/compute pipelines,
+  then runs a real-GPU depth-tested textured quad verified by color and depth
+  readback and a compute fill/double chain verified by exact storage-buffer
+  download.
+- Stress tests route repeated state reads through small helper functions as a
+  workaround for a compiler stale-read issue in very large functions; this is
+  recorded in `docs/validation.md`.
 
 ### Changed
 

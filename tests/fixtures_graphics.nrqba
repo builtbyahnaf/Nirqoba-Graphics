@@ -1,0 +1,602 @@
+import nirqoba_graphics as gfx;
+
+// Graphics fixture suite on real Vulkan hardware. Exercises every committed
+// shader fixture through the loader, builds a fixture set of graphics and
+// compute pipelines covering the vertex-layout, topology, cull, depth, sRGB,
+// caching, and descriptor-layout variants, then runs two real-GPU smoke
+// workloads: a depth-tested textured quad pass verified by color and depth
+// readback, and a compute fill + double pipeline chain verified by exact
+// buffer download.
+
+bool function failed_with(gfx.GraphicsError error, gfx.ErrorKind kind) {
+    return gfx.graphics_failed(error) && error.kind == kind;
+}
+
+int function check(bool condition, int failures) {
+    if (!condition) { return failures + 1; }
+    return failures;
+}
+
+bool function all_pixels_are(
+    borrow ptr uint8 data,
+    int pixel_count,
+    uint8 r,
+    uint8 g,
+    uint8 b,
+    uint8 a
+) {
+    var int i = 0;
+    while (i < pixel_count) {
+        let int o = i * 4;
+        if (data[o] != r) { return false; }
+        if (data[o + 1] != g) { return false; }
+        if (data[o + 2] != b) { return false; }
+        if (data[o + 3] != a) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+int function main() {
+    var int failures = 0;
+
+    var gfx.Instance instance = gfx.Instance.create();
+    var gfx.Adapter adapter = instance.request_adapter();
+    var gfx.Device device = adapter.request_device();
+    if (!device.is_valid()) {
+        print("device-invalid");
+        return 1;
+    }
+
+    // ------------------------------------------------------------------
+    // 1. Shader fixtures
+    // ------------------------------------------------------------------
+    var gfx.Shader vs_full =
+        device.create_shader("tests/shaders/fullscreen.vert.spv");
+    var gfx.Shader vs_uv =
+        device.create_shader("tests/shaders/fullscreen_uv.vert.spv");
+    var gfx.Shader vs_color =
+        device.create_shader("tests/shaders/color.vert.spv");
+    var gfx.Shader vs_mesh =
+        device.create_shader("tests/shaders/mesh.vert.spv");
+    var gfx.Shader vs_sprite =
+        device.create_shader("tests/shaders/sprite.vert.spv");
+    failures = check(
+        vs_full.is_valid() && vs_full.stage() == gfx.ShaderStage.Vertex &&
+        vs_full.word_count() == (151 as uint32),
+        failures
+    );
+    failures = check(
+        vs_uv.is_valid() && vs_uv.stage() == gfx.ShaderStage.Vertex &&
+        vs_uv.word_count() == (168 as uint32),
+        failures
+    );
+    failures = check(
+        vs_color.is_valid() && vs_color.stage() == gfx.ShaderStage.Vertex &&
+        vs_color.word_count() == (128 as uint32),
+        failures
+    );
+    failures = check(
+        vs_mesh.is_valid() && vs_mesh.stage() == gfx.ShaderStage.Vertex &&
+        vs_mesh.word_count() > (0 as uint32),
+        failures
+    );
+    failures = check(
+        vs_sprite.is_valid() && vs_sprite.stage() == gfx.ShaderStage.Vertex &&
+        vs_sprite.word_count() > (0 as uint32),
+        failures
+    );
+
+    var gfx.Shader fs_solid =
+        device.create_shader("tests/shaders/solid.frag.spv");
+    var gfx.Shader fs_color =
+        device.create_shader("tests/shaders/color.frag.spv");
+    var gfx.Shader fs_uniform =
+        device.create_shader("tests/shaders/uniform.frag.spv");
+    var gfx.Shader fs_push =
+        device.create_shader("tests/shaders/push.frag.spv");
+    var gfx.Shader fs_texture =
+        device.create_shader("tests/shaders/texture.frag.spv");
+    var gfx.Shader fs_lod =
+        device.create_shader("tests/shaders/explicit_lod.frag.spv");
+    var gfx.Shader fs_storage =
+        device.create_shader("tests/shaders/storage.frag.spv");
+    var gfx.Shader fs_material =
+        device.create_shader("tests/shaders/material.frag.spv");
+    var gfx.Shader fs_sprite =
+        device.create_shader("tests/shaders/sprite.frag.spv");
+    var gfx.Shader fs_mesh =
+        device.create_shader("tests/shaders/mesh.frag.spv");
+    failures = check(
+        fs_solid.is_valid() && fs_solid.stage() == gfx.ShaderStage.Fragment &&
+        fs_solid.word_count() == (70 as uint32),
+        failures
+    );
+    failures = check(
+        fs_color.is_valid() && fs_color.stage() == gfx.ShaderStage.Fragment &&
+        fs_color.word_count() == (102 as uint32),
+        failures
+    );
+    failures = check(
+        fs_uniform.is_valid() &&
+        fs_uniform.stage() == gfx.ShaderStage.Fragment &&
+        fs_uniform.word_count() == (104 as uint32),
+        failures
+    );
+    failures = check(
+        fs_push.is_valid() && fs_push.stage() == gfx.ShaderStage.Fragment &&
+        fs_push.word_count() == (96 as uint32),
+        failures
+    );
+    failures = check(
+        fs_texture.is_valid() &&
+        fs_texture.stage() == gfx.ShaderStage.Fragment &&
+        fs_texture.word_count() == (116 as uint32),
+        failures
+    );
+    failures = check(
+        fs_lod.is_valid() && fs_lod.stage() == gfx.ShaderStage.Fragment &&
+        fs_lod.word_count() > (0 as uint32),
+        failures
+    );
+    failures = check(
+        fs_storage.is_valid() && fs_storage.stage() == gfx.ShaderStage.Fragment &&
+        fs_storage.word_count() > (0 as uint32),
+        failures
+    );
+    failures = check(
+        fs_material.is_valid() &&
+        fs_material.stage() == gfx.ShaderStage.Fragment &&
+        fs_material.word_count() > (0 as uint32),
+        failures
+    );
+    failures = check(
+        fs_sprite.is_valid() && fs_sprite.stage() == gfx.ShaderStage.Fragment &&
+        fs_sprite.word_count() > (0 as uint32),
+        failures
+    );
+    failures = check(
+        fs_mesh.is_valid() && fs_mesh.stage() == gfx.ShaderStage.Fragment &&
+        fs_mesh.word_count() > (0 as uint32),
+        failures
+    );
+
+    var gfx.Shader sh_fill =
+        device.create_shader("tests/shaders/compute_fill.spv");
+    var gfx.Shader sh_double =
+        device.create_shader("tests/shaders/compute_double.spv");
+    failures = check(
+        sh_fill.is_valid() && sh_fill.stage() == gfx.ShaderStage.Compute &&
+        sh_fill.word_count() > (0 as uint32),
+        failures
+    );
+    failures = check(
+        sh_double.is_valid() && sh_double.stage() == gfx.ShaderStage.Compute &&
+        sh_double.word_count() > (0 as uint32),
+        failures
+    );
+
+    // Geometry-stage fixture is rejected as unsupported, not loaded.
+    var gfx.Shader sh_unsupported =
+        device.create_shader("tests/shaders/unsupported_stage.spv");
+    failures = check(!sh_unsupported.is_valid(), failures);
+    failures = check(
+        failed_with(sh_unsupported.last_error(), gfx.ErrorKind.Unsupported),
+        failures
+    );
+    failures = check(sh_unsupported.last_error().code == (3 as int32), failures);
+
+    // ------------------------------------------------------------------
+    // 2. Pipeline fixtures
+    // ------------------------------------------------------------------
+    var gfx.PipelineLayout empty_layout =
+        device.create_pipeline_layout(0 as uint32);
+    // push.frag reads a vec4 push-constant block (16 bytes).
+    var gfx.PipelineLayout push_layout =
+        device.create_pipeline_layout(16 as uint32);
+    failures = check(empty_layout.is_valid() && push_layout.is_valid(), failures);
+    failures = check(
+        push_layout.push_constant_size() == (16 as uint32) &&
+        push_layout.set_layout_count() == (0 as int32),
+        failures
+    );
+
+    var gfx.BindGroupLayoutDesc bgl_tex_desc =
+        gfx.empty_bind_group_layout_desc();
+    gfx.bind_group_layout_add_binding(
+        &bgl_tex_desc, 0 as uint32, gfx.DescriptorKind.CombinedImageSampler,
+        gfx.ShaderStage.Fragment
+    );
+    var gfx.BindGroupLayout bgl_tex =
+        device.create_bind_group_layout(bgl_tex_desc);
+    var gfx.PipelineLayout pl_tex =
+        device.create_pipeline_layout_1(&bgl_tex, 0 as uint32);
+    // mesh.vert uses a 128-byte push-constant block (mvp + model).
+    var gfx.PipelineLayout pl_mesh =
+        device.create_pipeline_layout_1(&bgl_tex, 128 as uint32);
+
+    var gfx.BindGroupLayoutDesc bgl_compute_desc =
+        gfx.empty_bind_group_layout_desc();
+    gfx.bind_group_layout_add_binding(
+        &bgl_compute_desc, 0 as uint32, gfx.DescriptorKind.StorageBuffer,
+        gfx.ShaderStage.Compute
+    );
+    var gfx.BindGroupLayout bgl_compute =
+        device.create_bind_group_layout(bgl_compute_desc);
+    var gfx.PipelineLayout pl_compute =
+        device.create_pipeline_layout_1(&bgl_compute, 4 as uint32);
+    failures = check(
+        bgl_tex.is_valid() && pl_tex.is_valid() && pl_mesh.is_valid() &&
+        bgl_compute.is_valid() && pl_compute.is_valid(),
+        failures
+    );
+    failures = check(
+        pl_tex.push_constant_size() == (0 as uint32) &&
+        pl_compute.push_constant_size() == (4 as uint32),
+        failures
+    );
+
+    var gfx.PipelineCache cache = device.create_pipeline_cache();
+    failures = check(cache.is_valid(), failures);
+
+    // 2a. Fullscreen solid pipeline with the default description.
+    var gfx.Pipeline p_solid = device.create_graphics_pipeline(
+        &empty_layout, &vs_full, &fs_solid, gfx.default_pipeline_desc()
+    );
+    failures = check(p_solid.is_valid(), failures);
+    failures = check(
+        !p_solid.is_compute() && !p_solid.is_cached() &&
+        !p_solid.uses_depth() &&
+        p_solid.topology() == gfx.PrimitiveTopology.TriangleList &&
+        p_solid.color_format() == gfx.ImageFormat.Rgba8Unorm,
+        failures
+    );
+
+    // 2b. Textured quad pipeline (combined image sampler, no push constants).
+    var gfx.Pipeline p_tex = device.create_graphics_pipeline(
+        &pl_tex, &vs_uv, &fs_texture, gfx.default_pipeline_desc()
+    );
+    failures = check(p_tex.is_valid() && !p_tex.uses_depth(), failures);
+
+    // 2c. Depth-tested textured quad for the depth smoke pass.
+    var gfx.PipelineDesc tex_depth_desc = gfx.default_pipeline_desc();
+    tex_depth_desc.depth_test = true;
+    tex_depth_desc.depth_write = true;
+    var gfx.Pipeline p_tex_depth = device.create_graphics_pipeline(
+        &pl_tex, &vs_uv, &fs_texture, tex_depth_desc
+    );
+    failures = check(p_tex_depth.is_valid(), failures);
+    failures = check(
+        p_tex_depth.uses_depth() &&
+        p_tex_depth.topology() == gfx.PrimitiveTopology.TriangleList,
+        failures
+    );
+
+    // 2d. Strip topology, front-face culling, clockwise winding, sRGB target.
+    var gfx.PipelineDesc strip_desc = gfx.default_pipeline_desc();
+    strip_desc.topology = gfx.PrimitiveTopology.TriangleStrip;
+    strip_desc.cull_mode = gfx.CullMode.Front;
+    strip_desc.front_face = gfx.FrontFace.Clockwise;
+    strip_desc.color_format = gfx.ImageFormat.Rgba8Srgb;
+    strip_desc.depth_test = true;
+    strip_desc.depth_write = true;
+    var gfx.Pipeline p_strip = device.create_graphics_pipeline(
+        &empty_layout, &vs_full, &fs_solid, strip_desc
+    );
+    failures = check(p_strip.is_valid(), failures);
+    failures = check(
+        p_strip.topology() == gfx.PrimitiveTopology.TriangleStrip &&
+        p_strip.color_format() == gfx.ImageFormat.Rgba8Srgb &&
+        p_strip.uses_depth(),
+        failures
+    );
+
+    // 2e. Line-list topology with back-face culling.
+    var gfx.PipelineDesc line_desc = gfx.default_pipeline_desc();
+    line_desc.topology = gfx.PrimitiveTopology.LineList;
+    line_desc.cull_mode = gfx.CullMode.Back;
+    var gfx.Pipeline p_lines = device.create_graphics_pipeline(
+        &empty_layout, &vs_full, &fs_solid, line_desc
+    );
+    failures = check(p_lines.is_valid(), failures);
+    failures = check(
+        p_lines.topology() == gfx.PrimitiveTopology.LineList, failures
+    );
+
+    // 2f. 3D mesh pipeline: stride-32 vertex layout (pos, uv, normal).
+    var gfx.PipelineDesc mesh_desc = gfx.default_pipeline_desc();
+    gfx.pipeline_desc_add_vertex_binding(
+        &mesh_desc, gfx.vertex_binding_desc(0 as uint32, 32 as uint32, false)
+    );
+    gfx.pipeline_desc_add_vertex_attribute(
+        &mesh_desc,
+        gfx.vertex_attribute_desc(
+            0 as uint32, 0 as uint32, gfx.VertexFormat.Float32x3, 0 as uint32
+        )
+    );
+    gfx.pipeline_desc_add_vertex_attribute(
+        &mesh_desc,
+        gfx.vertex_attribute_desc(
+            1 as uint32, 0 as uint32, gfx.VertexFormat.Float32x2, 12 as uint32
+        )
+    );
+    gfx.pipeline_desc_add_vertex_attribute(
+        &mesh_desc,
+        gfx.vertex_attribute_desc(
+            2 as uint32, 0 as uint32, gfx.VertexFormat.Float32x3, 20 as uint32
+        )
+    );
+    mesh_desc.cull_mode = gfx.CullMode.Back;
+    mesh_desc.front_face = gfx.FrontFace.CounterClockwise;
+    mesh_desc.depth_test = true;
+    mesh_desc.depth_write = true;
+    var gfx.Pipeline p_mesh = device.create_graphics_pipeline(
+        &pl_mesh, &vs_mesh, &fs_mesh, mesh_desc
+    );
+    failures = check(p_mesh.is_valid(), failures);
+    failures = check(p_mesh.uses_depth() && !p_mesh.is_cached(), failures);
+
+    // 2g. Push-constant pipeline with a 4-byte push-only layout.
+    var gfx.Pipeline p_push = device.create_graphics_pipeline(
+        &push_layout, &vs_full, &fs_push, gfx.default_pipeline_desc()
+    );
+    failures = check(p_push.is_valid(), failures);
+
+    // 2h. Cached graphics and compute pipelines against one device cache.
+    var gfx.Pipeline p_cached = device.create_graphics_pipeline_cached(
+        &cache, &empty_layout, &vs_full, &fs_solid, gfx.default_pipeline_desc()
+    );
+    var gfx.Pipeline p_fill = device.create_compute_pipeline(
+        &sh_fill, &pl_compute
+    );
+    var gfx.Pipeline p_double = device.create_compute_pipeline_cached(
+        &sh_double, &pl_compute, &cache
+    );
+    failures = check(p_cached.is_valid() && p_cached.is_cached(), failures);
+    failures = check(p_fill.is_valid() && p_fill.is_compute(), failures);
+    failures = check(!p_fill.is_cached(), failures);
+    failures = check(
+        p_double.is_valid() && p_double.is_compute() && p_double.is_cached(),
+        failures
+    );
+
+    // ------------------------------------------------------------------
+    // 3. Real-GPU smoke: depth-tested textured quad
+    // ------------------------------------------------------------------
+    var gfx.SamplerDesc nearest_desc = gfx.sampler_desc(
+        gfx.Filter.Nearest, gfx.Filter.Nearest,
+        gfx.AddressMode.ClampToEdge, gfx.AddressMode.ClampToEdge,
+        gfx.AddressMode.ClampToEdge, false, 1.0 as float
+    );
+    var gfx.Sampler sampler = device.create_sampler(nearest_desc);
+    var gfx.Image image = device.create_image(
+        gfx.image_desc(
+            2 as int32, 2 as int32, 1 as int32, gfx.ImageFormat.Rgba8Unorm
+        )
+    );
+    var gfx.ImageView view = image.create_view();
+    failures = check(
+        sampler.is_valid() && image.is_valid() && view.is_valid(), failures
+    );
+
+    var ptr uint8 tex_pixels = memory.allocate<uint8>(16);
+    var int ti = 0;
+    while (ti < 16) {
+        tex_pixels[ti] = 180 as uint8;
+        tex_pixels[ti + 1] = 90 as uint8;
+        tex_pixels[ti + 2] = 30 as uint8;
+        tex_pixels[ti + 3] = 255 as uint8;
+        ti = ti + 4;
+    }
+    failures = check(
+        !gfx.graphics_failed(image.upload(tex_pixels, 16 as uint64)), failures
+    );
+
+    var gfx.RenderTarget target = device.create_render_target(
+        gfx.render_target_desc(
+            8 as int32, 8 as int32, gfx.ImageFormat.Rgba8Unorm, true
+        )
+    );
+    failures = check(target.is_valid() && target.has_depth(), failures);
+
+    var gfx.BindGroup group = device.create_bind_group(&pl_tex, 0 as uint32);
+    failures = check(
+        !gfx.graphics_failed(
+            group.update_image_sampler(0 as uint32, &view, &sampler)
+        ),
+        failures
+    );
+    failures = check(group.is_complete(), failures);
+
+    var gfx.RenderPassDesc rp = gfx.default_render_pass_desc();
+    rp.use_depth = true;
+    rp.clear_r = 0.0 as float;
+    rp.clear_g = 0.0 as float;
+    rp.clear_b = 0.0 as float;
+    rp.clear_a = 1.0 as float;
+    rp.clear_depth_value = 1.0 as float;
+
+    {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        failures = check(
+            !gfx.graphics_failed(enc.begin_render_target_pass(&target, rp)),
+            failures
+        );
+        // The color-only textured pipeline does not match a depth pass.
+        failures = check(
+            failed_with(enc.bind_pipeline(&p_tex), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(enc.bind_group(0 as uint32, &group)), failures
+        );
+        failures = check(
+            !gfx.graphics_failed(enc.bind_pipeline(&p_tex_depth)), failures
+        );
+        failures = check(
+            !gfx.graphics_failed(
+                enc.draw(3 as uint32, 1 as uint32, 0 as uint32, 0 as uint32)
+            ),
+            failures
+        );
+        failures = check(!gfx.graphics_failed(enc.end_render_pass()), failures);
+        failures = check(!gfx.graphics_failed(enc.end()), failures);
+        failures = check(
+            !gfx.graphics_failed(enc.submit_and_wait()), failures
+        );
+        failures = check(enc.is_complete(), failures);
+        enc.destroy();
+    }
+
+    var ptr uint8 color_out = memory.allocate<uint8>(256);
+    var ptr float depth_out = memory.allocate<float>(256);
+    var ptr uint8 depth_bytes = depth_out as ptr uint8;
+    failures = check(
+        !gfx.graphics_failed(target.read_color(color_out, 256 as uint64)),
+        failures
+    );
+    failures = check(
+        all_pixels_are(color_out, 64, 180 as uint8, 90 as uint8, 30 as uint8, 255 as uint8),
+        failures
+    );
+    failures = check(
+        !gfx.graphics_failed(target.read_depth(depth_bytes, 256 as uint64)),
+        failures
+    );
+    // Depth writes stay within the normalized [0, 1] range.
+    failures = check(
+        depth_out[0] >= (0.0 as float) && depth_out[0] <= (1.0 as float) &&
+        depth_out[63] >= (0.0 as float) && depth_out[63] <= (1.0 as float),
+        failures
+    );
+
+    // ------------------------------------------------------------------
+    // 4. Real-GPU smoke: compute fill + double chain
+    // ------------------------------------------------------------------
+    var gfx.Buffer storage = gfx.create_storage_buffer(&device, 64 as uint64);
+    var gfx.BindGroup cgroup = device.create_bind_group(
+        &pl_compute, 0 as uint32
+    );
+    failures = check(
+        storage.is_valid() &&
+        !gfx.graphics_failed(
+            cgroup.update_buffer(
+                0 as uint32, &storage, 0 as uint64, 0 as uint64
+            )
+        ),
+        failures
+    );
+    failures = check(cgroup.is_complete(), failures);
+
+    var ptr float pc_val = memory.allocate<float>(4);
+    var ptr uint8 pc_bytes = pc_val as ptr uint8;
+    pc_val[0] = 0.75 as float;
+
+    {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        failures = check(
+            !gfx.graphics_failed(enc.bind_pipeline(&p_fill)), failures
+        );
+        failures = check(
+            !gfx.graphics_failed(enc.bind_group(0 as uint32, &cgroup)),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(
+                enc.push_constants(0 as uint32, 4 as uint32, pc_bytes)
+            ),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(
+                enc.dispatch(4 as uint32, 1 as uint32, 1 as uint32)
+            ),
+            failures
+        );
+        failures = check(!gfx.graphics_failed(enc.compute_barrier()), failures);
+        failures = check(
+            !gfx.graphics_failed(enc.bind_pipeline(&p_double)), failures
+        );
+        failures = check(
+            !gfx.graphics_failed(
+                enc.dispatch(4 as uint32, 1 as uint32, 1 as uint32)
+            ),
+            failures
+        );
+        failures = check(!gfx.graphics_failed(enc.end()), failures);
+        failures = check(
+            !gfx.graphics_failed(enc.submit_and_wait()), failures
+        );
+        enc.destroy();
+    }
+
+    var ptr float raw = memory.allocate<float>(64);
+    var ptr uint8 raw_bytes = raw as ptr uint8;
+    failures = check(
+        !gfx.graphics_failed(storage.download(raw_bytes, 64 as uint64)),
+        failures
+    );
+    var float expected = 1.5 as float;
+    var int ci = 0;
+    while (ci < 16) {
+        failures = check(raw[ci] == expected, failures);
+        expected = expected + (2.0 as float);
+        ci = ci + 1;
+    }
+
+    // ------------------------------------------------------------------
+    // 5. Cleanup
+    // ------------------------------------------------------------------
+    failures = check(!gfx.graphics_failed(device.wait_idle()), failures);
+
+    cgroup.destroy();
+    storage.destroy();
+    group.destroy();
+    target.destroy();
+    view.destroy();
+    image.destroy();
+    sampler.destroy();
+    p_double.destroy();
+    p_fill.destroy();
+    p_cached.destroy();
+    p_push.destroy();
+    p_mesh.destroy();
+    p_lines.destroy();
+    p_strip.destroy();
+    p_tex_depth.destroy();
+    p_tex.destroy();
+    p_solid.destroy();
+    cache.destroy();
+    pl_compute.destroy();
+    bgl_compute.destroy();
+    pl_mesh.destroy();
+    pl_tex.destroy();
+    bgl_tex.destroy();
+    push_layout.destroy();
+    empty_layout.destroy();
+    sh_unsupported.destroy();
+    sh_double.destroy();
+    sh_fill.destroy();
+    fs_mesh.destroy();
+    fs_sprite.destroy();
+    fs_material.destroy();
+    fs_storage.destroy();
+    fs_lod.destroy();
+    fs_texture.destroy();
+    fs_push.destroy();
+    fs_uniform.destroy();
+    fs_color.destroy();
+    fs_solid.destroy();
+    vs_sprite.destroy();
+    vs_mesh.destroy();
+    vs_color.destroy();
+    vs_uv.destroy();
+    vs_full.destroy();
+
+    device.destroy();
+    adapter.destroy();
+    instance.destroy();
+
+    print(failures == 0);
+    return failures;
+}

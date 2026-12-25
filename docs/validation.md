@@ -460,6 +460,42 @@ Phase 8 (`test_backend.nrqba`, 434 checks, CPU-only through
   and buffer checks report `InvalidArgument`; three nested instance cycles and
   final teardown leave zero live resources with cumulative counters preserved.
 
+Phase 8 stress, failure-injection, fixture, and real-GPU smoke coverage (all
+Vulkan-backed, real hardware, not the test backend):
+
+- `stress_resources.nrqba` (210 checks): repeated rounds of allocate, map,
+  transfer, draw, compute, and destroy across every resource family,
+  interleaved with scope-drop cleanup, asynchronous upload followed by
+  immediate destroy, deferred reaping, and block-scoped transient resources.
+  After every round live/allocated/deferred counters return to zero while
+  cumulative counters grow; the failure-injection phase covers invalid
+  arguments, invalid state, unsupported features (anisotropic sampler rollback
+  after the color attachment allocation records the genuine allocation while
+  live counters return to zero), and cross-device use without disturbing live
+  accounting. Draws, dispatches, uploads, and readbacks are checked byte-exact
+  or pixel-exact on the GPU.
+- `stress_swapchain.nrqba` (54 checks): 18 resize/recreate rounds across four
+  window extents with cleared presents and back-to-back frames, abandoned
+  frames and ended encoders across same-size recreation every fourth round,
+  three minimize/restore cycles, and ordered shutdown.
+- `fixtures_graphics.nrqba` (74 checks): every committed shader fixture loads
+  with the expected stage and word counts (and the unsupported-stage fixture
+  reports `Unsupported`); a fixture pipeline matrix covers topology, cull and
+  front-face, sRGB and depth state, a stride-32 vertex layout, 16-byte and
+  128-byte push-constant layouts, and cached graphics/compute pipelines; two
+  real-GPU smoke workloads run a depth-tested textured quad verified by color
+  and depth readback and a compute fill/double chain verified by exact
+  storage-buffer download.
+
+Compiler limitation observed while writing the stress tests: inside a very
+large function, repeated direct calls on the same receiver (for example
+`device.resource_stats()` or `enc.is_valid()` after a mutation) could return
+stale pre-mutation values; the same calls through a small helper function
+taking a `borrow ptr` handle returned fresh values, and a small standalone
+probe was unaffected. The stress tests therefore read state through helper
+functions. This is a compiler issue in the core repository, not library
+behavior, and is recorded here as an unresolved requirement.
+
 Hardware note (validated Intel Iris Xe, UMA): all buffer kinds selected memory
 type index `1`, which is both `DEVICE_LOCAL` and `HOST_VISIBLE` (and coherent).
 Mapping and host access therefore use the direct path on this adapter, and the

@@ -1,0 +1,344 @@
+import win32;
+import win32.types as wtypes;
+import win32.user32 as wuser;
+import nirqoba_graphics as gfx;
+
+// Real-GPU swapchain recreation stress on Windows + Vulkan. Repeatedly resizes
+// a hidden window, recreates the swapchain to the new client extent, presents
+// cleared frames between recreations, abandons in-flight frames and ended
+// encoders across recreation, and cycles minimize/restore three times. Every
+// presented frame is acquired, cleared, submitted, and presented through the
+// real Vulkan swapchain.
+
+extern "C" __stdcall wtypes.BOOL function SetWindowPos(
+    wtypes.HWND hWnd,
+    ptr void hWndInsertAfter,
+    int32 x,
+    int32 y,
+    int32 cx,
+    int32 cy,
+    uint32 flags
+);
+
+bool function failed_with(gfx.GraphicsError error, gfx.ErrorKind kind) {
+    return gfx.graphics_failed(error) && error.kind == kind;
+}
+
+int function check(bool condition, int failures) {
+    if (!condition) { return failures + 1; }
+    return failures;
+}
+
+// Small query helpers keep state reads out of the long test body: the compiler
+// can otherwise reuse a stale result for repeated direct method calls on the
+// same receiver within one large function.
+bool function swap_valid(borrow ptr gfx.Swapchain swap) {
+    return swap.is_valid();
+}
+
+bool function swap_minimized(borrow ptr gfx.Swapchain swap) {
+    return swap.is_minimized();
+}
+
+int32 function swap_width(borrow ptr gfx.Swapchain swap) {
+    return swap.width();
+}
+
+int32 function swap_height(borrow ptr gfx.Swapchain swap) {
+    return swap.height();
+}
+
+int32 function swap_image_count(borrow ptr gfx.Swapchain swap) {
+    return swap.image_count();
+}
+
+// Acquires a frame, clears it through a frame-attached render pass, submits
+// the ended encoder, presents, and waits. Returns true when every step passed
+// and the presented frame matched the swapchain extent.
+bool function present_cleared(
+    borrow ptr gfx.Device device,
+    borrow ptr gfx.Swapchain swap,
+    float r,
+    float g,
+    float b
+) {
+    var gfx.Frame frame = (*swap).acquire_frame();
+    if (!frame.is_valid()) {
+        print("stress-swap: acquire failed");
+        return false;
+    }
+    if (frame.width() != (*swap).width() ||
+        frame.height() != (*swap).height()) {
+        print("stress-swap: frame extent mismatch");
+        return false;
+    }
+    var gfx.CommandEncoder enc = (*device).create_command_encoder();
+    var gfx.RenderPassDesc rp = gfx.default_render_pass_desc();
+    rp.clear_r = r;
+    rp.clear_g = g;
+    rp.clear_b = b;
+    rp.clear_a = 1.0 as float;
+    rp.use_depth = false;
+    let gfx.GraphicsError e_begin = enc.begin_render_pass_frame(&frame, rp);
+    if (gfx.graphics_failed(e_begin)) {
+        print("stress-swap: begin failed");
+        return false;
+    }
+    let gfx.GraphicsError e_pass = enc.end_render_pass();
+    if (gfx.graphics_failed(e_pass)) {
+        print("stress-swap: end pass failed");
+        return false;
+    }
+    let gfx.GraphicsError e_end = enc.end();
+    if (gfx.graphics_failed(e_end)) {
+        print("stress-swap: end failed");
+        return false;
+    }
+    let gfx.GraphicsError e_submit = enc.submit();
+    if (gfx.graphics_failed(e_submit)) {
+        print("stress-swap: submit failed");
+        return false;
+    }
+    let gfx.GraphicsError e_present = frame.present();
+    if (gfx.graphics_failed(e_present)) {
+        print("stress-swap: present failed");
+        return false;
+    }
+    let gfx.GraphicsError e_wait = enc.wait();
+    if (gfx.graphics_failed(e_wait)) {
+        print("stress-swap: wait failed");
+        return false;
+    }
+    enc.destroy();
+    return true;
+}
+
+// Holds a frame and an ended-but-never-submitted encoder recorded against it,
+// recreates the swapchain at the same size, and verifies that the stale frame
+// and encoder are both rejected while the swapchain stays usable.
+int function abandon_frame(
+    borrow ptr gfx.Device device,
+    borrow ptr gfx.Swapchain swap,
+    int failures
+) {
+    var gfx.Frame frame = (*swap).acquire_frame();
+    failures = check(frame.is_valid(), failures);
+    var gfx.CommandEncoder enc = (*device).create_command_encoder();
+    var gfx.RenderPassDesc rp = gfx.default_render_pass_desc();
+    rp.use_depth = false;
+    let gfx.GraphicsError e_begin = enc.begin_render_pass_frame(&frame, rp);
+    let gfx.GraphicsError e_pass = enc.end_render_pass();
+    let gfx.GraphicsError e_end = enc.end();
+    failures = check(!gfx.graphics_failed(e_begin), failures);
+    failures = check(!gfx.graphics_failed(e_pass), failures);
+    failures = check(!gfx.graphics_failed(e_end), failures);
+
+    let int32 rw = swap_width(swap);
+    let int32 rh = swap_height(swap);
+    let gfx.GraphicsError e_recreate = (*swap).recreate(rw, rh);
+    failures = check(!gfx.graphics_failed(e_recreate), failures);
+    failures = check(swap_valid(swap), failures);
+    failures = check(!frame.is_valid(), failures);
+    failures = check(
+        failed_with(frame.present(), gfx.ErrorKind.InvalidState), failures
+    );
+    failures = check(
+        failed_with(enc.submit(), gfx.ErrorKind.InvalidState), failures
+    );
+    enc.destroy();
+    frame.destroy();
+    failures = check(!frame.is_valid(), failures);
+    failures = check(swap_valid(swap), failures);
+    return failures;
+}
+
+int function main() {
+    var int failures = 0;
+    let int rounds = 18;
+
+    var win32.NativeWindow window = win32.NativeWindow.create(
+        "NirqobaGraphicsStressSwapTest",
+        "Nirqoba Graphics Stress Swapchain Test",
+        200 as int32,
+        150 as int32,
+        false
+    );
+    if (!window.is_valid()) {
+        print("window-invalid");
+        return 1;
+    }
+
+    {
+        var gfx.Instance instance = gfx.Instance.create();
+        var gfx.Adapter adapter = instance.request_adapter();
+        var gfx.Device device = adapter.request_device();
+        if (!device.is_valid()) {
+            print("device-invalid");
+            return 1;
+        }
+        var gfx.Surface surface = instance.create_surface(window.handle());
+        if (!surface.is_valid()) {
+            print("surface-invalid");
+            return 1;
+        }
+
+        var gfx.SwapchainDesc sc_desc = gfx.default_swapchain_desc(
+            200 as int32, 150 as int32
+        );
+        var gfx.Swapchain swap = device.create_swapchain(&surface, sc_desc);
+        // The swapchain extent follows the window client area, which is
+        // smaller than the outer window size requested at creation.
+        let int32 base_w = swap_width(&swap);
+        let int32 base_h = swap_height(&swap);
+        failures = check(swap_valid(&swap), failures);
+        failures = check(swap_image_count(&swap) >= (2 as int32), failures);
+        failures = check(
+            base_w >= (1 as int32) && base_w <= (200 as int32), failures
+        );
+        failures = check(
+            base_h >= (1 as int32) && base_h <= (150 as int32), failures
+        );
+        failures = check(
+            present_cleared(
+                &device, &swap, 0.1 as float, 0.2 as float, 0.3 as float
+            ),
+            failures
+        );
+
+        // ---- 1. resize and recreate stress ----
+        var int r = 0;
+        while (r < rounds) {
+            let int mode = r % 4;
+            var int tw = 240;
+            var int th = 180;
+            if (mode == 1) { tw = 200; th = 150; }
+            if (mode == 2) { tw = 320; th = 240; }
+            if (mode == 3) { tw = 160; th = 120; }
+            let wtypes.BOOL moved = SetWindowPos(
+                window.handle(), nullptr, 0 as int32, 0 as int32,
+                tw as int32, th as int32, 0x0016 as uint32
+            );
+            failures = check(moved != (0 as wtypes.BOOL), failures);
+            window.poll_events();
+            let gfx.GraphicsError e_re = swap.recreate(
+                tw as int32, th as int32
+            );
+            failures = check(!gfx.graphics_failed(e_re), failures);
+            failures = check(swap_valid(&swap), failures);
+            failures = check(!swap_minimized(&swap), failures);
+            failures = check(
+                swap_width(&swap) >= (1 as int32) &&
+                swap_width(&swap) <= (tw as int32),
+                failures
+            );
+            failures = check(
+                swap_height(&swap) >= (1 as int32) &&
+                swap_height(&swap) <= (th as int32),
+                failures
+            );
+            let float shade = ((r % 5) as float) * (0.15 as float);
+            failures = check(
+                present_cleared(&device, &swap, shade, 0.2 as float, 0.4 as float),
+                failures
+            );
+            if ((r % 3) == 0) {
+                // Back-to-back frames exercise acquire across in-flight frames.
+                failures = check(
+                    present_cleared(
+                        &device, &swap, 0.3 as float, shade, 0.2 as float
+                    ),
+                    failures
+                );
+            }
+            if ((r % 4) == 3) {
+                failures = abandon_frame(&device, &swap, failures);
+                failures = check(
+                    present_cleared(
+                        &device, &swap, 0.2 as float, 0.4 as float, shade
+                    ),
+                    failures
+                );
+            }
+            r = r + 1;
+        }
+        failures = check(swap_valid(&swap), failures);
+        failures = check(!swap_minimized(&swap), failures);
+
+        // ---- 2. minimize and restore cycles ----
+        let wtypes.BOOL back = SetWindowPos(
+            window.handle(), nullptr, 0 as int32, 0 as int32,
+            200 as int32, 150 as int32, 0x0016 as uint32
+        );
+        failures = check(back != (0 as wtypes.BOOL), failures);
+        window.poll_events();
+        let gfx.GraphicsError e_back = swap.recreate(200 as int32, 150 as int32);
+        failures = check(!gfx.graphics_failed(e_back), failures);
+        failures = check(swap_valid(&swap), failures);
+        failures = check(swap_width(&swap) == base_w, failures);
+        failures = check(swap_height(&swap) == base_h, failures);
+
+        var int c = 0;
+        while (c < 3) {
+            wuser.ShowWindow(window.handle(), 6 as int32);
+            window.poll_events();
+            let gfx.GraphicsError e_min = swap.recreate(
+                200 as int32, 150 as int32
+            );
+            failures = check(!gfx.graphics_failed(e_min), failures);
+            failures = check(swap_minimized(&swap), failures);
+            failures = check(!swap_valid(&swap), failures);
+            failures = check(swap_image_count(&swap) == (0 as int32), failures);
+            failures = check(swap_width(&swap) == (0 as int32), failures);
+            failures = check(swap_height(&swap) == (0 as int32), failures);
+            {
+                var gfx.Frame lost = swap.acquire_frame();
+                failures = check(!lost.is_valid(), failures);
+                failures = check(
+                    failed_with(
+                        lost.last_error(), gfx.ErrorKind.SwapchainOutOfDate
+                    ),
+                    failures
+                );
+            }
+            let gfx.GraphicsError e_still = swap.recreate(
+                200 as int32, 150 as int32
+            );
+            failures = check(!gfx.graphics_failed(e_still), failures);
+            failures = check(swap_minimized(&swap), failures);
+            failures = check(!swap_valid(&swap), failures);
+
+            wuser.ShowWindow(window.handle(), 9 as int32);
+            window.poll_events();
+            let gfx.GraphicsError e_restore = swap.recreate(
+                200 as int32, 150 as int32
+            );
+            failures = check(!gfx.graphics_failed(e_restore), failures);
+            failures = check(!swap_minimized(&swap), failures);
+            failures = check(swap_valid(&swap), failures);
+            failures = check(swap_width(&swap) == base_w, failures);
+            failures = check(swap_height(&swap) == base_h, failures);
+            failures = check(
+                present_cleared(
+                    &device, &swap, 0.4 as float, 0.3 as float, 0.2 as float
+                ),
+                failures
+            );
+            c = c + 1;
+        }
+
+        // ---- 3. ordered shutdown ----
+        failures = check(!gfx.graphics_failed(device.wait_idle()), failures);
+        swap.destroy();
+        failures = check(!swap.is_valid(), failures);
+        surface.destroy();
+        failures = check(!surface.is_valid(), failures);
+        device.destroy();
+        adapter.destroy();
+        instance.destroy();
+    }
+
+    window.destroy();
+    failures = check(!window.is_valid(), failures);
+    print(failures == 0);
+    return failures;
+}
