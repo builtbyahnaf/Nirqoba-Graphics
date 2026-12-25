@@ -464,6 +464,22 @@ uses its own release version, independent of the Nirqoba compiler version.
 - Stress tests route repeated state reads through small helper functions as a
   workaround for a compiler stale-read issue in very large functions; this is
   recorded in `docs/validation.md`.
+- `0.1.0` documentation set: `docs/getting-started.md` (SDK integration and
+  dependency setup, quickstart, and examples), `docs/api-reference.md` (every
+  public type, enum, helper, and class method with module versions and fixed
+  limits), `docs/guides.md` (shader loading and descriptor rules, pipelines and
+  push-constant sizing, buffers/images/textures/render targets, offscreen and
+  windowed recording, compute, render graph, meshes/materials/post-processing,
+  statistics and timers, lifetimes, and Nirqoba language notes), and
+  `docs/limitations.md` (consolidated feature gaps, unverified areas,
+  unresolved compiler requirements, and release status).
+- 2D sprite example, `examples/2d_sprites`: a Win32 960x540 window with a
+  swapchain, a procedural 8x8 checker texture bound through a combined image
+  sampler, an 80-byte push-constant layout for `sprite.vert.spv` /
+  `sprite.frag.spv`, the shared quad mesh, four tinted bouncing sprites,
+  resize/minimize recreation, and a `--frames=N` exit option. Built and run on
+  the validated Vulkan hardware (`--frames=3` presented 3 frames, exit 0), and
+  the existing `examples/rotating_cube` was reverified the same way.
 
 ### Changed
 

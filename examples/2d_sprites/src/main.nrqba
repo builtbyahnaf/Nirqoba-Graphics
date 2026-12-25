@@ -1,0 +1,436 @@
+import env;
+import list;
+import math3d;
+import nirqoba_graphics as gfx;
+import result;
+import string;
+import time;
+import win32;
+
+// Nirqoba Graphics - 2D sprites
+//
+// The minimal 2D rendering workflow of Nirqoba Graphics:
+//
+//   * a real Win32 window presenting through a Vulkan surface and swapchain
+//   * the built-in unit quad mesh (`create_quad_mesh`) shared by every sprite
+//   * an 8x8 procedural checker texture sampled through a combined image
+//     sampler descriptor set
+//   * the built-in sprite shaders (`sprite.vert.spv`, `sprite.frag.spv`) with
+//     an 80-byte push constant block: a clip-space transform from
+//     `quad_2d_matrix` and a tint colour
+//   * four tinted sprites bouncing vertically at different phases
+//   * swapchain recreation on resize, minimize, and out-of-date results
+//
+// Usage:
+//
+//   sprites_2d [--frames=N]
+//
+// With `--frames=N` the example presents N frames and exits, which makes it
+// usable as an automated smoke test. Without it the sprites animate until the
+// window is closed.
+
+// Reports a failed graphics call with context; returns true on failure.
+bool function step_failed(gfx.GraphicsError err, string what) {
+    if (!gfx.graphics_failed(err)) {
+        return false;
+    }
+    print("error:");
+    print(what);
+    print(gfx.error_kind_name(err.kind));
+    return true;
+}
+
+// Records, submits, and presents one sprite frame. Returns 0 when the frame
+// was presented, 1 when the swapchain is out of date (including a minimized
+// window) and should be recreated, and 2 on a fatal error.
+int function render_frame(
+    borrow ptr gfx.Device device,
+    borrow ptr gfx.Swapchain swap,
+    borrow ptr gfx.Pipeline pipeline,
+    borrow ptr gfx.BindGroup bind_group,
+    borrow ptr gfx.Mesh mesh,
+    borrow mut ptr float pc,
+    float time_seconds
+) {
+    var gfx.Frame frame = (*swap).acquire_frame();
+    if (!frame.is_valid()) {
+        let gfx.GraphicsError acquired = frame.last_error();
+        if (acquired.kind == gfx.ErrorKind.SwapchainOutOfDate ||
+            (*swap).is_minimized()) {
+            return 1;
+        }
+        print("error: frame acquisition failed");
+        print(gfx.error_kind_name(acquired.kind));
+        return 2;
+    }
+
+    var gfx.CommandEncoder enc = (*device).create_command_encoder();
+    var gfx.RenderPassDesc rp = gfx.default_render_pass_desc();
+    // 2D rendering has no depth attachment.
+    rp.use_depth = false;
+    rp.clear_r = 0.05 as float;
+    rp.clear_g = 0.06 as float;
+    rp.clear_b = 0.09 as float;
+    rp.clear_a = 1.0 as float;
+
+    var ptr uint8 pc_bytes = pc as ptr uint8;
+    var bool ok = true;
+    if (step_failed(enc.begin_render_pass_frame(&frame, rp), "begin render pass")) {
+        ok = false;
+    }
+    if (ok && step_failed(
+        enc.bind_group(0 as uint32, bind_group), "bind texture group"
+    )) {
+        ok = false;
+    }
+    if (ok && step_failed(enc.bind_pipeline(pipeline), "bind pipeline")) {
+        ok = false;
+    }
+    // The quad mesh binds its vertex and index buffers once; every sprite
+    // reuses them and differs only in push constants.
+    if (ok && step_failed((*mesh).bind(&enc), "bind quad mesh")) {
+        ok = false;
+    }
+
+    var int i = 0;
+    while (ok && i < 4) {
+        let float fi = i as float;
+        let float phase = time_seconds * (0.45 as float) + fi * (0.27 as float);
+        var int whole = phase as int;
+        let float saw = phase - (whole as float);
+        // Triangle wave in [0, 1] so each sprite bounces up and down.
+        var float bounce = saw * (2.0 as float);
+        if (bounce > (1.0 as float)) {
+            bounce = (2.0 as float) - bounce;
+        }
+
+        let float width = 0.42 as float;
+        let float height = 0.42 as float;
+        let float x = -0.95 as float + fi * (0.5 as float);
+        let float y = -0.30 as float + bounce * (0.58 as float);
+
+        var float tr = 1.0 as float;
+        var float tg = 0.36 as float;
+        var float tb = 0.36 as float;
+        if (i == 1) {
+            tr = 0.38 as float;
+            tg = 0.92 as float;
+            tb = 0.46 as float;
+        } else if (i == 2) {
+            tr = 0.36 as float;
+            tg = 0.58 as float;
+            tb = 1.0 as float;
+        } else if (i == 3) {
+            tr = 1.0 as float;
+            tg = 0.86 as float;
+            tb = 0.36 as float;
+        }
+
+        let math3d.Mat4 xform = gfx.quad_2d_matrix(x, y, width, height);
+        let math3d.Vec4 tint = math3d.vec4_new(tr, tg, tb, 1.0 as float);
+        gfx.sprite_write_push_constants(xform, tint, pc);
+        if (ok && step_failed(
+            enc.push_constants(0 as uint32, 80 as uint32, pc_bytes),
+            "push constants"
+        )) {
+            ok = false;
+        }
+        if (ok && step_failed((*mesh).draw(&enc), "draw sprite")) {
+            ok = false;
+        }
+        i = i + 1;
+    }
+
+    if (ok && step_failed(enc.end_render_pass(), "end render pass")) {
+        ok = false;
+    }
+    if (ok && step_failed(enc.end(), "end command buffer")) {
+        ok = false;
+    }
+    if (!ok) {
+        frame.destroy();
+        enc.destroy();
+        return 2;
+    }
+    if (step_failed(enc.submit(), "submit")) {
+        frame.destroy();
+        enc.destroy();
+        return 2;
+    }
+    let gfx.GraphicsError presented = frame.present();
+    if (presented.kind == gfx.ErrorKind.SwapchainOutOfDate) {
+        enc.wait();
+        enc.destroy();
+        return 1;
+    }
+    if (step_failed(presented, "present")) {
+        enc.wait();
+        enc.destroy();
+        return 2;
+    }
+    if (step_failed(enc.wait(), "wait for frame")) {
+        enc.destroy();
+        return 2;
+    }
+    enc.destroy();
+    return 0;
+}
+
+int function main() {
+    let int window_width = 960;
+    let int window_height = 540;
+
+    // ---- command line -------------------------------------------------
+    var int max_frames = 0; // 0 animates until the window is closed
+    var list.List<string_owned> argv = env.args();
+    var int arg_i = 0;
+    while (arg_i < argv.len) {
+        let string arg = string.at(&argv, arg_i);
+        if (string.starts_with(arg, "--frames=")) {
+            let string_owned digits = string.substring(arg, 9, arg.length);
+            let result.Result<int64, int> parsed = string.parse_int(digits);
+            let int64 value = match parsed {
+                Result.Ok(v) => v,
+                Result.Err(e) => 0 as int64
+            };
+            if (value > (0 as int64)) {
+                max_frames = value as int;
+            }
+        }
+        arg_i = arg_i + 1;
+    }
+
+    // ---- window, instance, device, surface ----------------------------
+    var win32.NativeWindow window = win32.NativeWindow.create(
+        "NirqobaSprites2D",
+        "Nirqoba Graphics - 2D Sprites",
+        window_width as int32,
+        window_height as int32,
+        true
+    );
+    if (!window.is_valid()) {
+        print("error: could not create a Win32 window");
+        return 1;
+    }
+    var gfx.Instance instance = gfx.Instance.create();
+    if (!instance.is_valid()) {
+        print("error: could not create a Vulkan instance");
+        window.destroy();
+        return 1;
+    }
+    var gfx.Adapter adapter = instance.request_adapter();
+    var gfx.Device device = adapter.request_device();
+    if (!device.is_valid()) {
+        print("error: could not create a Vulkan device");
+        adapter.destroy();
+        instance.destroy();
+        window.destroy();
+        return 1;
+    }
+    var gfx.Surface surface = instance.create_surface(window.handle());
+    if (!surface.is_valid()) {
+        print("error: could not create a Vulkan surface");
+        device.destroy();
+        adapter.destroy();
+        instance.destroy();
+        window.destroy();
+        return 1;
+    }
+
+    // ---- swapchain ----------------------------------------------------
+    var gfx.SwapchainDesc swap_desc = gfx.default_swapchain_desc(
+        window_width as int32, window_height as int32
+    );
+    swap_desc.frames_in_flight = 2 as int32;
+    var gfx.Swapchain swap = device.create_swapchain(&surface, swap_desc);
+    if (!swap.is_valid()) {
+        print("error: could not create a swapchain");
+        print(gfx.error_kind_name(swap.last_error().kind));
+        surface.destroy();
+        device.destroy();
+        adapter.destroy();
+        instance.destroy();
+        window.destroy();
+        return 1;
+    }
+
+    // ---- checker texture ----------------------------------------------
+    // 8x8 RGBA8 checkerboard: white and light grey cells, tinted per sprite.
+    var ptr uint8 texels = memory.allocate<uint8>(256);
+    var int row = 0;
+    while (row < 8) {
+        var int col = 0;
+        while (col < 8) {
+            let int o = (row * 8 + col) * 4;
+            let uint8 cell = 255 as uint8;
+            let uint8 shade = 170 as uint8;
+            if (((row + col) % 2) == 0) {
+                texels[o] = cell;
+                texels[o + 1] = cell;
+                texels[o + 2] = cell;
+            } else {
+                texels[o] = shade;
+                texels[o + 1] = shade;
+                texels[o + 2] = shade;
+            }
+            texels[o + 3] = 255 as uint8;
+            col = col + 1;
+        }
+        row = row + 1;
+    }
+    let gfx.SamplerDesc sampler_desc = gfx.sampler_desc(
+        gfx.Filter.Nearest,
+        gfx.Filter.Nearest,
+        gfx.AddressMode.ClampToEdge,
+        gfx.AddressMode.ClampToEdge,
+        gfx.AddressMode.ClampToEdge,
+        false,
+        1.0 as float
+    );
+    var gfx.Texture texture = device.create_texture(
+        gfx.image_desc(
+            8 as int32, 8 as int32, 1 as int32, gfx.ImageFormat.Rgba8Unorm
+        ),
+        texels,
+        256 as uint64,
+        sampler_desc
+    );
+
+    // ---- pipeline ------------------------------------------------------
+    var gfx.BindGroupLayoutDesc bgl_desc = gfx.empty_bind_group_layout_desc();
+    gfx.bind_group_layout_add_binding(
+        &bgl_desc,
+        0 as uint32,
+        gfx.DescriptorKind.CombinedImageSampler,
+        gfx.ShaderStage.Fragment
+    );
+    var gfx.BindGroupLayout bgl = device.create_bind_group_layout(bgl_desc);
+    // sprite.vert/frag consume an 80-byte push constant block.
+    var gfx.PipelineLayout pl = device.create_pipeline_layout_1(
+        &bgl, 80 as uint32
+    );
+    var gfx.Shader vs = device.create_shader("shaders/sprite.vert.spv");
+    var gfx.Shader fs = device.create_shader("shaders/sprite.frag.spv");
+
+    var gfx.PipelineDesc pipe_desc = gfx.default_pipeline_desc();
+    gfx.pipeline_desc_apply_vertex_layout(
+        &pipe_desc, gfx.vertex_layout_position_uv()
+    );
+    pipe_desc.cull_mode = gfx.CullMode.None;
+    pipe_desc.color_format = swap.format();
+    var gfx.Pipeline pipeline = device.create_graphics_pipeline(
+        &pl, &vs, &fs, pipe_desc
+    );
+    var gfx.BindGroup bind_group = device.create_bind_group(&pl, 0 as uint32);
+    let gfx.GraphicsError tex_bind = texture.bind(&bind_group, 0 as uint32);
+
+    // The unit quad mesh: positions in [0, 1], Uint16 indices, position_uv
+    // layout (stride 20 bytes).
+    var gfx.Mesh mesh = gfx.create_quad_mesh(&device);
+
+    if (!texture.is_valid() || !vs.is_valid() || !fs.is_valid() ||
+        !bgl.is_valid() || !pl.is_valid() || !pipeline.is_valid() ||
+        !bind_group.is_valid() || !bind_group.is_complete() ||
+        !mesh.is_valid() || gfx.graphics_failed(tex_bind)) {
+        print("error: could not create the sprite pipeline");
+        print(gfx.error_kind_name(pipeline.last_error().kind));
+        mesh.destroy();
+        bind_group.destroy();
+        pipeline.destroy();
+        fs.destroy();
+        vs.destroy();
+        pl.destroy();
+        bgl.destroy();
+        texture.destroy();
+        swap.destroy();
+        surface.destroy();
+        device.destroy();
+        adapter.destroy();
+        instance.destroy();
+        window.destroy();
+        return 1;
+    }
+
+    // 20 float32: a 4x4 transform followed by a vec4 tint, pushed as 80 bytes.
+    var ptr float pc = memory.allocate<float>(80);
+
+    // ---- render loop ---------------------------------------------------
+    var int presented_frames = 0;
+    var bool running = true;
+    var int exit_code = 0;
+    var time.Timer timer = time.Timer.create();
+
+    while (running) {
+        var bool size_changed = false;
+        while (running && !size_changed) {
+            if (!window.poll_events()) {
+                running = false;
+            } else {
+                let float t = timer.elapsed_seconds() as float;
+                let int status = render_frame(
+                    &device,
+                    &swap,
+                    &pipeline,
+                    &bind_group,
+                    &mesh,
+                    pc,
+                    t
+                );
+                if (status == 0) {
+                    presented_frames = presented_frames + 1;
+                    if (max_frames > 0 && presented_frames >= max_frames) {
+                        running = false;
+                    }
+                } else if (status == 1) {
+                    let gfx.GraphicsError rec = swap.recreate(
+                        window_width as int32, window_height as int32
+                    );
+                    if (rec.kind == gfx.ErrorKind.None) {
+                        size_changed = true;
+                    } else if (rec.kind == gfx.ErrorKind.SwapchainOutOfDate) {
+                        // Minimized (zero extent): throttle and retry.
+                        var time.Timer throttle = time.Timer.create();
+                        var bool waited = false;
+                        while (!waited) {
+                            if (throttle.elapsed_seconds() >= 0.016) {
+                                waited = true;
+                            }
+                        }
+                    } else {
+                        print("error: swapchain recreation failed");
+                        print(gfx.error_kind_name(rec.kind));
+                        exit_code = 1;
+                        running = false;
+                    }
+                } else {
+                    exit_code = 1;
+                    running = false;
+                }
+            }
+        }
+    }
+
+    // ---- shutdown ------------------------------------------------------
+    device.wait_idle();
+    bind_group.destroy();
+    mesh.destroy();
+    texture.destroy();
+    pipeline.destroy();
+    fs.destroy();
+    vs.destroy();
+    pl.destroy();
+    bgl.destroy();
+    swap.destroy();
+    surface.destroy();
+    device.destroy();
+    adapter.destroy();
+    instance.destroy();
+    window.destroy();
+
+    print("presented frames:");
+    print(presented_frames);
+    if (max_frames > 0 && presented_frames < max_frames) {
+        exit_code = 1;
+    }
+    return exit_code;
+}

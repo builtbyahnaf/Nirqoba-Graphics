@@ -1,0 +1,17 @@
+[package]
+name = "sprites_2d"
+version = "0.1.0"
+authors = ["Muhammad Tahmid Ahnaf"]
+description = "Animated 2D checker sprites rendered with Nirqoba Graphics"
+
+[bin]
+name = "sprites_2d"
+path = "src/main.nrqba"
+
+[dependencies]
+nirqoba_graphics = { path = "../.." }
+win32 = { path = "../../lib/win32" }
+vulkan = { path = "../../lib/vulkan" }
+
+[build]
+link_libs = ["vulkan-1", "user32", "kernel32", "gdi32", "winmm", "nirqoba_image"]

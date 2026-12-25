@@ -487,6 +487,19 @@ Vulkan-backed, real hardware, not the test backend):
   and depth readback and a compute fill/double chain verified by exact
   storage-buffer download.
 
+Phase 8 documentation and examples: `docs/getting-started.md`,
+`docs/api-reference.md`, `docs/guides.md`, and `docs/limitations.md` were added
+alongside the architecture, boundary, platform, and validation documents. The
+new 2D sprite example (`examples/2d_sprites`) and the existing 3D cube example
+(`examples/rotating_cube`) were built and run on the validated machine with
+`--frames=3`; each presented 3 frames and exited 0 (`2d_sprites` about 364 ms,
+`rotating_cube` about 321 ms, both including startup and warm-up). Example
+window output is not read back because swapchain images are color-attachment
+only; the example runs check the build, the public API workflow, presentation,
+and clean shutdown. Their rendering paths (sprite/quad push constants, combined
+image sampling, textured depth-tested mesh) are covered by pixel readback in
+the Vulkan-backed tests and fixtures above.
+
 Compiler limitation observed while writing the stress tests: inside a very
 large function, repeated direct calls on the same receiver (for example
 `device.resource_stats()` or `enc.is_valid()` after a mutation) could return
