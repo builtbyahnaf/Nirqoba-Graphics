@@ -439,6 +439,73 @@ from `win32.vulkan`.
   `storage.frag.spv` reads element 0 of a read-only storage buffer at set 0
   binding 0 and outputs `vec4(value, 0, 0, 1)`.
 
+## Texture utilities, post-processing, statistics, and timing (Phase 7)
+
+- CPU pixel conversion is a pure helper with no device state:
+  `texture_convert_pixels(src_format, dst_format, src, dst, width, height)`
+  validates non-null buffers, positive dimensions, and formats in the
+  8-bit/RGBA32Float range (depth and unknown formats are `InvalidArgument`).
+  Same-format conversions copy whole texels (16 bytes per `Rgba32Float` texel,
+  4 otherwise). `Rgba32Float` sources and sRGB sources targeting
+  `Rgba32Float` are `Unsupported`. UNORM RGBA8/BGRA8 to `Rgba32Float` expands
+  each channel with `byte / 255` and reorders BGRA to RGBA. Between 8-bit
+  formats, RGBA→RGBA and BGRA→BGRA copy bytes unchanged (sRGB and UNORM are
+  never decoded), while mixed RGBA/BGRA pairs swap red and blue.
+- Mipmap generation lives on the internal image state and is exposed as
+  `Image.generate_mipmaps()`. It validates the live image, rejects
+  single-level images with `InvalidArgument`, accepts only RGBA8/BGRA8
+  UNORM/sRGB with `Unsupported` otherwise, and requires the
+  `vkCmdBlitImage` entry point. Each level 1..N-1 is transitioned from
+  `UNDEFINED` to `TRANSFER_DST`, blitted with linear filtering from the
+  previous level at halved (minimum 1) dimensions, and transitioned to
+  `TRANSFER_SRC` for the next step; the full range then moves to
+  `SHADER_READ_ONLY_OPTIMAL` and the image layout is recorded only after the
+  transfer fence is verified. Base-level `readback` and `upload` semantics are
+  unchanged.
+- Device capabilities now report timestamp support and the timestamp period in
+  nanoseconds, derived from the physical device limits in the same adapter
+  snapshot that fills the other capability fields.
+- `GfxGpuTimerState` owns one timestamp query pool (two queries). Creation
+  requires a live device, timestamp support, a positive period, and the query
+  pool / timestamp / results entry points. `CommandEncoder.start_timer` and
+  `end_timer` require a recording encoder outside a render pass, a live timer
+  on the same device, and exclusive ownership of one open timer per encoder;
+  start records a query reset and a top-of-pipe timestamp write, end records a
+  bottom-of-pipe timestamp write and marks the pair as recorded. `GpuTimer.read`
+  queries both slots as 64-bit results without the wait bit: an incomplete pair
+  or `VK_NOT_READY` is a successful read with `available == false`, and a ready
+  pair returns ticks plus elapsed milliseconds from the timestamp period.
+- `GfxPostProcessState` embeds a `GfxPipelineState` built from an embedded
+  full-screen vertex SPIR-V module (`FULLSCREEN_UV_SPIRV`, a clip-space
+  triangle that passes UVs to the fragment stage) and the caller's fragment
+  shader and one-set pipeline layout. Creation validates the shader stage,
+  device identity, layout set count, and color format (RGBA8/BGRA8
+  UNORM/sRGB), uses a temporary shader state that is destroyed and freed after
+  pipeline creation, and rolls back the embedded pipeline on failure. `apply`
+  validates the encoder (recording, not in a pass), target (live, color-only,
+  matching format), and bind group (live, complete, set 0, serial matching),
+  then records a complete target pass with clearing disabled, binds the group
+  and pipeline, draws three vertices, and ends the pass. Any bind or draw
+  failure ends the pass and is recorded on the post-process handle.
+- `GfxCommandEncoderState` carries ten `int64` recording counters, zeroed
+  when the encoder is initialized. They are incremented only after a command
+  has been recorded
+  successfully: render passes on `end_render_pass`, draw and indexed-draw
+  counts on the draw calls, dispatches, global barriers (including the compute
+  barrier helpers), push-constant calls, pipeline bindings, descriptor-set
+  bindings (one per set re-bound by `bind_pipeline`, plus each `bind_group`
+  after a pipeline is bound), and vertex/index buffer bindings. Failed
+  validation returns before any counter changes.
+- `internal/vk_ext.nrqba` adds query-pool creation and destruction,
+  `vkCmdResetQueryPool`, `vkCmdWriteTimestamp`, `vkGetQueryPoolResults`, and
+  `vkCmdBlitImage` entry points with their `@repr(C)` structs and constants;
+  the device extension table loads them alongside the existing command
+  pointers.
+- `nirqoba_graphics.texture` (module version 4) adds `GpuTiming` and
+  `convert_pixels`; `nirqoba_graphics.render` (module version 6) adds
+  `RenderStats`, `GpuTiming`, `GpuTimer`, `PostProcess`, `empty_render_stats`,
+  and `empty_gpu_timing`.
+
 ## Error and naming conventions
 
 - Functions that can fail return `GraphicsError` or write one through an output

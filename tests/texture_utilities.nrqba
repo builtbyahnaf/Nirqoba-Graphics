@@ -1,0 +1,1414 @@
+import nirqoba_graphics as gfx;
+import nirqoba_graphics.texture as gtex;
+import nirqoba_graphics.render as grender;
+
+// Texture utilities and post-processing foundations on real hardware: CPU
+// pixel conversion, GPU mipmap generation verified with explicit-LOD sampling,
+// full-screen post-process composite, per-encoder render statistics, GPU
+// timestamp timers, error paths, and teardown.
+
+bool function pixel_is(
+    borrow ptr uint8 data,
+    int index,
+    uint8 r,
+    uint8 g,
+    uint8 b,
+    uint8 a
+) {
+    let int o = index * 4;
+    if (data[o] != r) { return false; }
+    if (data[o + 1] != g) { return false; }
+    if (data[o + 2] != b) { return false; }
+    if (data[o + 3] != a) { return false; }
+    return true;
+}
+
+bool function half_red_blue(borrow ptr uint8 data, int width, int height) {
+    var int y = 0;
+    while (y < height) {
+        var int x = 0;
+        while (x < width) {
+            let int idx = y * width + x;
+            if (x < width / 2) {
+                if (!pixel_is(
+                    data, idx, 255 as uint8, 0 as uint8, 0 as uint8, 255 as uint8
+                )) {
+                    return false;
+                }
+            } else {
+                if (!pixel_is(
+                    data, idx, 0 as uint8, 0 as uint8, 255 as uint8, 255 as uint8
+                )) {
+                    return false;
+                }
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return true;
+}
+
+bool function all_purple(borrow ptr uint8 data, int count) {
+    var int i = 0;
+    while (i < count) {
+        let int o = i * 4;
+        let uint8 r = data[o];
+        let uint8 g = data[o + 1];
+        let uint8 b = data[o + 2];
+        let uint8 a = data[o + 3];
+        if (r < (120 as uint8) || r > (135 as uint8)) { return false; }
+        if (g > (8 as uint8)) { return false; }
+        if (b < (120 as uint8) || b > (135 as uint8)) { return false; }
+        if (a < (250 as uint8)) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+bool function same_bytes(borrow ptr uint8 a, borrow ptr uint8 b, int count) {
+    var int i = 0;
+    while (i < count) {
+        if (a[i] != b[i]) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+bool function close_f(float actual, float expected) {
+    let float diff = actual - expected;
+    let float tolerance = 0.001 as float;
+    if (diff < (0.0 as float)) {
+        return ((0.0 as float) - diff) <= tolerance;
+    }
+    return diff <= tolerance;
+}
+
+bool function failed_with(gfx.GraphicsError error, gfx.ErrorKind kind) {
+    return gfx.graphics_failed(error) && error.kind == kind;
+}
+
+gfx.RenderStats function stats_make(
+    int passes,
+    int draws,
+    int indexed,
+    int dispatches,
+    int barriers,
+    int push,
+    int pipelines,
+    int descriptors,
+    int vertex_buffers,
+    int index_buffers
+) {
+    return gfx.RenderStats {
+        render_passes: passes as int64,
+        draw_calls: draws as int64,
+        indexed_draw_calls: indexed as int64,
+        dispatches: dispatches as int64,
+        barriers: barriers as int64,
+        push_constant_calls: push as int64,
+        pipeline_bindings: pipelines as int64,
+        descriptor_bindings: descriptors as int64,
+        vertex_buffer_bindings: vertex_buffers as int64,
+        index_buffer_bindings: index_buffers as int64
+    };
+}
+
+bool function stats_eq(gfx.RenderStats a, gfx.RenderStats b) {
+    return a.render_passes == b.render_passes &&
+        a.draw_calls == b.draw_calls &&
+        a.indexed_draw_calls == b.indexed_draw_calls &&
+        a.dispatches == b.dispatches &&
+        a.barriers == b.barriers &&
+        a.push_constant_calls == b.push_constant_calls &&
+        a.pipeline_bindings == b.pipeline_bindings &&
+        a.descriptor_bindings == b.descriptor_bindings &&
+        a.vertex_buffer_bindings == b.vertex_buffer_bindings &&
+        a.index_buffer_bindings == b.index_buffer_bindings;
+}
+
+int function check(bool condition, int failures) {
+    print(condition);
+    if (!condition) { return failures + 1; }
+    return failures;
+}
+
+int function main() {
+    var int failures = 0;
+
+    var gfx.Instance instance = gfx.Instance.create();
+    var gfx.Adapter adapter = instance.request_adapter();
+    var gfx.Device device = adapter.request_device();
+    if (!device.is_valid()) {
+        print("device-invalid");
+        return 1;
+    }
+
+    failures = check(gtex.texture_module_version() == (4 as int32), failures);
+    failures = check(grender.render_module_version() == (6 as int32), failures);
+
+    // Capabilities expose timestamp support and the timestamp period.
+    let gfx.DeviceCapabilities caps = device.capabilities();
+    failures = check(caps.supports_timestamps, failures);
+    failures = check(caps.timestamp_period_ns > (0.0 as float), failures);
+    let gfx.DeviceInfo dev_info = device.info();
+    failures = check(
+        dev_info.capabilities.supports_timestamps == caps.supports_timestamps,
+        failures
+    );
+
+    // Default snapshots are zeroed / unavailable.
+    failures = check(
+        stats_eq(gfx.empty_render_stats(), stats_make(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+        failures
+    );
+    failures = check(
+        stats_eq(grender.empty_render_stats(), gfx.empty_render_stats()), failures
+    );
+    let gfx.GpuTiming default_timing = gfx.empty_gpu_timing();
+    failures = check(!default_timing.available, failures);
+    failures = check(default_timing.start_ticks == (0 as uint64), failures);
+    failures = check(default_timing.end_ticks == (0 as uint64), failures);
+    failures = check(
+        default_timing.elapsed_ms == (0.0 as float), failures
+    );
+    failures = check(
+        !grender.empty_gpu_timing().available, failures
+    );
+
+    // --- CPU pixel conversion ---------------------------------------------
+    var ptr uint8 src = memory.allocate<uint8>(16);
+    var ptr uint8 dst = memory.allocate<uint8>(16);
+    src[0] = 10 as uint8;
+    src[1] = 20 as uint8;
+    src[2] = 30 as uint8;
+    src[3] = 40 as uint8;
+    src[4] = 50 as uint8;
+    src[5] = 60 as uint8;
+    src[6] = 70 as uint8;
+    src[7] = 80 as uint8;
+    var int i = 0;
+    while (i < 16) {
+        dst[i] = 0 as uint8;
+        i = i + 1;
+    }
+
+    // RGBA8 UNORM -> BGRA8 UNORM through the texture submodule wrapper swaps
+    // red and blue and preserves green, alpha, and row order.
+    failures = check(
+        !gfx.graphics_failed(
+            gtex.convert_pixels(
+                gfx.ImageFormat.Rgba8Unorm,
+                gfx.ImageFormat.Bgra8Unorm,
+                src,
+                dst,
+                2 as int32,
+                1 as int32
+            )
+        ),
+        failures
+    );
+    failures = check(
+        pixel_is(dst, 0, 30 as uint8, 20 as uint8, 10 as uint8, 40 as uint8),
+        failures
+    );
+    failures = check(
+        pixel_is(dst, 1, 70 as uint8, 60 as uint8, 50 as uint8, 80 as uint8),
+        failures
+    );
+
+    // BGRA8 UNORM -> RGBA8 UNORM swaps back.
+    failures = check(
+        !gfx.graphics_failed(
+            gfx.texture_convert_pixels(
+                gfx.ImageFormat.Bgra8Unorm,
+                gfx.ImageFormat.Rgba8Unorm,
+                dst,
+                src,
+                2 as int32,
+                1 as int32
+            )
+        ),
+        failures
+    );
+    failures = check(
+        pixel_is(src, 0, 10 as uint8, 20 as uint8, 30 as uint8, 40 as uint8),
+        failures
+    );
+    failures = check(
+        pixel_is(src, 1, 50 as uint8, 60 as uint8, 70 as uint8, 80 as uint8),
+        failures
+    );
+
+    // Same format copies every byte unchanged.
+    i = 0;
+    while (i < 16) {
+        dst[i] = 7 as uint8;
+        i = i + 1;
+    }
+    failures = check(
+        !gfx.graphics_failed(
+            gfx.texture_convert_pixels(
+                gfx.ImageFormat.Rgba8Unorm,
+                gfx.ImageFormat.Rgba8Unorm,
+                src,
+                dst,
+                2 as int32,
+                1 as int32
+            )
+        ),
+        failures
+    );
+    failures = check(same_bytes(src, dst, 8), failures);
+
+    // SRGB 8-bit conversions never linearise; only channel order changes.
+    failures = check(
+        !gfx.graphics_failed(
+            gfx.texture_convert_pixels(
+                gfx.ImageFormat.Rgba8Srgb,
+                gfx.ImageFormat.Bgra8Srgb,
+                src,
+                dst,
+                2 as int32,
+                1 as int32
+            )
+        ),
+        failures
+    );
+    failures = check(
+        pixel_is(dst, 0, 30 as uint8, 20 as uint8, 10 as uint8, 40 as uint8),
+        failures
+    );
+    failures = check(
+        !gfx.graphics_failed(
+            gfx.texture_convert_pixels(
+                gfx.ImageFormat.Bgra8Srgb,
+                gfx.ImageFormat.Rgba8Srgb,
+                dst,
+                src,
+                2 as int32,
+                1 as int32
+            )
+        ),
+        failures
+    );
+    failures = check(
+        pixel_is(src, 1, 50 as uint8, 60 as uint8, 70 as uint8, 80 as uint8),
+        failures
+    );
+    // Same channel family copies bytes without any sRGB decode.
+    i = 0;
+    while (i < 16) {
+        dst[i] = 9 as uint8;
+        i = i + 1;
+    }
+    failures = check(
+        !gfx.graphics_failed(
+            gfx.texture_convert_pixels(
+                gfx.ImageFormat.Rgba8Srgb,
+                gfx.ImageFormat.Rgba8Unorm,
+                src,
+                dst,
+                2 as int32,
+                1 as int32
+            )
+        ),
+        failures
+    );
+    failures = check(same_bytes(src, dst, 8), failures);
+    failures = check(
+        !gfx.graphics_failed(
+            gfx.texture_convert_pixels(
+                gfx.ImageFormat.Bgra8Unorm,
+                gfx.ImageFormat.Bgra8Srgb,
+                dst,
+                src,
+                2 as int32,
+                1 as int32
+            )
+        ),
+        failures
+    );
+    failures = check(same_bytes(dst, src, 8), failures);
+
+    // UNORM RGBA8 -> Rgba32Float expands each byte to byte / 255.
+    src[0] = 0 as uint8;
+    src[1] = 128 as uint8;
+    src[2] = 255 as uint8;
+    src[3] = 64 as uint8;
+    src[4] = 255 as uint8;
+    src[5] = 0 as uint8;
+    src[6] = 51 as uint8;
+    src[7] = 255 as uint8;
+    var ptr uint8 float_dst = memory.allocate<uint8>(32);
+    var ptr float out_f = float_dst as ptr float;
+    failures = check(
+        !gfx.graphics_failed(
+            gfx.texture_convert_pixels(
+                gfx.ImageFormat.Rgba8Unorm,
+                gfx.ImageFormat.Rgba32Float,
+                src,
+                float_dst,
+                2 as int32,
+                1 as int32
+            )
+        ),
+        failures
+    );
+    failures = check(close_f(out_f[0], 0.0 as float), failures);
+    failures = check(close_f(out_f[1], 0.5019608 as float), failures);
+    failures = check(close_f(out_f[2], 1.0 as float), failures);
+    failures = check(close_f(out_f[3], 0.2509804 as float), failures);
+    failures = check(close_f(out_f[4], 1.0 as float), failures);
+    failures = check(close_f(out_f[5], 0.0 as float), failures);
+    failures = check(close_f(out_f[6], 0.2 as float), failures);
+    failures = check(close_f(out_f[7], 1.0 as float), failures);
+
+    // BGRA8 UNORM -> Rgba32Float reorders channels while expanding.
+    src[0] = 30 as uint8;
+    src[1] = 20 as uint8;
+    src[2] = 10 as uint8;
+    src[3] = 40 as uint8;
+    failures = check(
+        !gfx.graphics_failed(
+            gfx.texture_convert_pixels(
+                gfx.ImageFormat.Bgra8Unorm,
+                gfx.ImageFormat.Rgba32Float,
+                src,
+                float_dst,
+                1 as int32,
+                1 as int32
+            )
+        ),
+        failures
+    );
+    failures = check(close_f(out_f[0], 0.0392157 as float), failures);
+    failures = check(close_f(out_f[1], 0.0784314 as float), failures);
+    failures = check(close_f(out_f[2], 0.1176471 as float), failures);
+    failures = check(close_f(out_f[3], 0.1568627 as float), failures);
+
+    // Same-format Rgba32Float copies bytes.
+    out_f[0] = 1.25 as float;
+    out_f[1] = 0.5 as float;
+    var ptr uint8 float_dst2 = memory.allocate<uint8>(16);
+    var ptr float out_f2 = float_dst2 as ptr float;
+    failures = check(
+        !gfx.graphics_failed(
+            gfx.texture_convert_pixels(
+                gfx.ImageFormat.Rgba32Float,
+                gfx.ImageFormat.Rgba32Float,
+                float_dst,
+                float_dst2,
+                1 as int32,
+                1 as int32
+            )
+        ),
+        failures
+    );
+    failures = check(out_f2[0] == (1.25 as float), failures);
+    failures = check(out_f2[1] == (0.5 as float), failures);
+
+    // Unsupported and invalid conversions.
+    failures = check(
+        failed_with(
+            gfx.texture_convert_pixels(
+                gfx.ImageFormat.Rgba8Srgb,
+                gfx.ImageFormat.Rgba32Float,
+                src,
+                float_dst,
+                1 as int32,
+                1 as int32
+            ),
+            gfx.ErrorKind.Unsupported
+        ),
+        failures
+    );
+    failures = check(
+        failed_with(
+            gfx.texture_convert_pixels(
+                gfx.ImageFormat.Bgra8Srgb,
+                gfx.ImageFormat.Rgba32Float,
+                src,
+                float_dst,
+                1 as int32,
+                1 as int32
+            ),
+            gfx.ErrorKind.Unsupported
+        ),
+        failures
+    );
+    failures = check(
+        failed_with(
+            gfx.texture_convert_pixels(
+                gfx.ImageFormat.Rgba32Float,
+                gfx.ImageFormat.Rgba8Unorm,
+                float_dst,
+                dst,
+                1 as int32,
+                1 as int32
+            ),
+            gfx.ErrorKind.Unsupported
+        ),
+        failures
+    );
+    failures = check(
+        failed_with(
+            gfx.texture_convert_pixels(
+                gfx.ImageFormat.Depth32Float,
+                gfx.ImageFormat.Rgba8Unorm,
+                src,
+                dst,
+                1 as int32,
+                1 as int32
+            ),
+            gfx.ErrorKind.InvalidArgument
+        ),
+        failures
+    );
+    failures = check(
+        failed_with(
+            gfx.texture_convert_pixels(
+                gfx.ImageFormat.Rgba8Unorm,
+                gfx.ImageFormat.Depth32Float,
+                src,
+                dst,
+                1 as int32,
+                1 as int32
+            ),
+            gfx.ErrorKind.InvalidArgument
+        ),
+        failures
+    );
+    failures = check(
+        failed_with(
+            gfx.texture_convert_pixels(
+                42 as gfx.ImageFormat,
+                gfx.ImageFormat.Rgba8Unorm,
+                src,
+                dst,
+                1 as int32,
+                1 as int32
+            ),
+            gfx.ErrorKind.InvalidArgument
+        ),
+        failures
+    );
+    failures = check(
+        failed_with(
+            gfx.texture_convert_pixels(
+                gfx.ImageFormat.Rgba8Unorm,
+                42 as gfx.ImageFormat,
+                src,
+                dst,
+                1 as int32,
+                1 as int32
+            ),
+            gfx.ErrorKind.InvalidArgument
+        ),
+        failures
+    );
+    @Nullable var ptr uint8 null_data = nullptr;
+    failures = check(
+        failed_with(
+            gfx.texture_convert_pixels(
+                gfx.ImageFormat.Rgba8Unorm,
+                gfx.ImageFormat.Bgra8Unorm,
+                null_data,
+                dst,
+                1 as int32,
+                1 as int32
+            ),
+            gfx.ErrorKind.InvalidArgument
+        ),
+        failures
+    );
+    failures = check(
+        failed_with(
+            gfx.texture_convert_pixels(
+                gfx.ImageFormat.Rgba8Unorm,
+                gfx.ImageFormat.Bgra8Unorm,
+                src,
+                null_data,
+                1 as int32,
+                1 as int32
+            ),
+            gfx.ErrorKind.InvalidArgument
+        ),
+        failures
+    );
+    failures = check(
+        failed_with(
+            gfx.texture_convert_pixels(
+                gfx.ImageFormat.Rgba8Unorm,
+                gfx.ImageFormat.Bgra8Unorm,
+                src,
+                dst,
+                0 as int32,
+                1 as int32
+            ),
+            gfx.ErrorKind.InvalidArgument
+        ),
+        failures
+    );
+    failures = check(
+        failed_with(
+            gfx.texture_convert_pixels(
+                gfx.ImageFormat.Rgba8Unorm,
+                gfx.ImageFormat.Bgra8Unorm,
+                src,
+                dst,
+                1 as int32,
+                (0 - 1) as int32
+            ),
+            gfx.ErrorKind.InvalidArgument
+        ),
+        failures
+    );
+
+    // --- GPU resources -----------------------------------------------------
+    let gfx.ResourceStats base = device.resource_stats();
+
+    var gfx.Shader vs_uv = device.create_shader("tests/shaders/fullscreen_uv.vert.spv");
+    var gfx.Shader vs_full = device.create_shader("tests/shaders/fullscreen.vert.spv");
+    var gfx.Shader fs_lod = device.create_shader("tests/shaders/explicit_lod.frag.spv");
+    var gfx.Shader fs_texture = device.create_shader("tests/shaders/texture.frag.spv");
+    var gfx.Shader fs_solid = device.create_shader("tests/shaders/solid.frag.spv");
+    var gfx.Shader sh_fill = device.create_shader("tests/shaders/compute_fill.spv");
+    failures = check(
+        vs_uv.is_valid() && vs_full.is_valid() && fs_lod.is_valid() &&
+        fs_texture.is_valid() && fs_solid.is_valid() && sh_fill.is_valid(),
+        failures
+    );
+    failures = check(fs_lod.stage() == gfx.ShaderStage.Fragment, failures);
+    failures = check(sh_fill.stage() == gfx.ShaderStage.Compute, failures);
+
+    let gfx.SamplerDesc nearest_sampler = gfx.sampler_desc(
+        gfx.Filter.Nearest, gfx.Filter.Nearest,
+        gfx.AddressMode.ClampToEdge, gfx.AddressMode.ClampToEdge,
+        gfx.AddressMode.ClampToEdge,
+        false, 1.0 as float
+    );
+    var gfx.Sampler sampler = device.create_sampler(nearest_sampler);
+    failures = check(sampler.is_valid(), failures);
+
+    // Mipmapped 4x4 image: left half red, right half blue.
+    var gfx.Image img_mip = device.create_image(
+        gfx.image_desc(4 as int32, 4 as int32, 3 as int32, gfx.ImageFormat.Rgba8Unorm)
+    );
+    failures = check(img_mip.is_valid(), failures);
+    failures = check(img_mip.mip_levels() == (3 as int32), failures);
+    var gfx.ImageView view_mip = img_mip.create_view();
+    failures = check(view_mip.is_valid(), failures);
+
+    var ptr uint8 base_pixels = memory.allocate<uint8>(64);
+    var int y = 0;
+    while (y < 4) {
+        var int x = 0;
+        while (x < 4) {
+            let int o = (y * 4 + x) * 4;
+            if (x < 2) {
+                base_pixels[o] = 255 as uint8;
+                base_pixels[o + 1] = 0 as uint8;
+                base_pixels[o + 2] = 0 as uint8;
+            } else {
+                base_pixels[o] = 0 as uint8;
+                base_pixels[o + 1] = 0 as uint8;
+                base_pixels[o + 2] = 255 as uint8;
+            }
+            base_pixels[o + 3] = 255 as uint8;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    failures = check(
+        !gfx.graphics_failed(img_mip.upload(base_pixels, 64 as uint64)), failures
+    );
+
+    // Mipmap generation rejects single-level images and non-8-bit formats.
+    var gfx.Image img_flat = device.create_image(
+        gfx.image_desc(4 as int32, 4 as int32, 1 as int32, gfx.ImageFormat.Rgba8Unorm)
+    );
+    var gfx.Image img_f32 = device.create_image(
+        gfx.image_desc(4 as int32, 4 as int32, 2 as int32, gfx.ImageFormat.Rgba32Float)
+    );
+    failures = check(img_flat.is_valid() && img_f32.is_valid(), failures);
+    failures = check(
+        failed_with(img_flat.generate_mipmaps(), gfx.ErrorKind.InvalidArgument),
+        failures
+    );
+    failures = check(
+        img_flat.last_error().kind == gfx.ErrorKind.InvalidArgument, failures
+    );
+    failures = check(
+        failed_with(img_f32.generate_mipmaps(), gfx.ErrorKind.Unsupported),
+        failures
+    );
+    failures = check(
+        img_f32.last_error().kind == gfx.ErrorKind.Unsupported, failures
+    );
+    failures = check(
+        failed_with(img_f32.generate_mipmaps(), gfx.ErrorKind.Unsupported),
+        failures
+    );
+
+    // Generate the full chain and verify the base level is unchanged.
+    failures = check(!gfx.graphics_failed(img_mip.generate_mipmaps()), failures);
+    failures = check(img_mip.last_error().kind == gfx.ErrorKind.None, failures);
+    var ptr uint8 base_out = memory.allocate<uint8>(64);
+    failures = check(
+        !gfx.graphics_failed(img_mip.readback(base_out, 64 as uint64)), failures
+    );
+    failures = check(same_bytes(base_pixels, base_out, 64), failures);
+
+    // Pipelines and layouts.
+    var gfx.BindGroupLayoutDesc bgl_lod_desc = gfx.empty_bind_group_layout_desc();
+    gfx.bind_group_layout_add_binding(
+        &bgl_lod_desc, 0 as uint32, gfx.DescriptorKind.CombinedImageSampler,
+        gfx.ShaderStage.Fragment
+    );
+    var gfx.BindGroupLayout bgl_lod = device.create_bind_group_layout(bgl_lod_desc);
+    var gfx.PipelineLayout pl_lod = device.create_pipeline_layout_1(
+        &bgl_lod, 4 as uint32
+    );
+    var gfx.Pipeline p_lod = device.create_graphics_pipeline(
+        &pl_lod, &vs_uv, &fs_lod, gfx.default_pipeline_desc()
+    );
+
+    var gfx.BindGroupLayoutDesc bgl_tex_desc = gfx.empty_bind_group_layout_desc();
+    gfx.bind_group_layout_add_binding(
+        &bgl_tex_desc, 0 as uint32, gfx.DescriptorKind.CombinedImageSampler,
+        gfx.ShaderStage.Fragment
+    );
+    var gfx.BindGroupLayout bgl_tex = device.create_bind_group_layout(bgl_tex_desc);
+    var gfx.PipelineLayout pl_tex = device.create_pipeline_layout_1(
+        &bgl_tex, 0 as uint32
+    );
+    var gfx.Pipeline p_tex = device.create_graphics_pipeline(
+        &pl_tex, &vs_uv, &fs_texture, gfx.default_pipeline_desc()
+    );
+
+    var gfx.PipelineLayout empty_layout = device.create_pipeline_layout(0 as uint32);
+    var gfx.Pipeline p_solid = device.create_graphics_pipeline(
+        &empty_layout, &vs_full, &fs_solid, gfx.default_pipeline_desc()
+    );
+
+    var gfx.BindGroupLayoutDesc bgl_compute_desc = gfx.empty_bind_group_layout_desc();
+    gfx.bind_group_layout_add_binding(
+        &bgl_compute_desc, 0 as uint32, gfx.DescriptorKind.StorageBuffer,
+        gfx.ShaderStage.Compute
+    );
+    var gfx.BindGroupLayout bgl_compute =
+        device.create_bind_group_layout(bgl_compute_desc);
+    var gfx.PipelineLayout pl_compute = device.create_pipeline_layout_1(
+        &bgl_compute, 4 as uint32
+    );
+    var gfx.Pipeline p_compute = device.create_compute_pipeline(
+        &sh_fill, &pl_compute
+    );
+    failures = check(
+        pl_lod.is_valid() && p_lod.is_valid() && pl_tex.is_valid() &&
+        p_tex.is_valid() && pl_lod.push_constant_size() == (4 as uint32) &&
+        empty_layout.is_valid() && p_solid.is_valid() &&
+        pl_compute.is_valid() && p_compute.is_valid() && p_compute.is_compute(),
+        failures
+    );
+
+    var gfx.BindGroup g_lod = device.create_bind_group(&pl_lod, 0 as uint32);
+    failures = check(g_lod.is_valid(), failures);
+    failures = check(
+        !gfx.graphics_failed(
+            g_lod.update_image_sampler(0 as uint32, &view_mip, &sampler)
+        ),
+        failures
+    );
+    failures = check(g_lod.is_complete(), failures);
+
+    var gfx.Buffer storage = gfx.create_storage_buffer(&device, 64 as uint64);
+    var gfx.BindGroup g_compute = device.create_bind_group(
+        &pl_compute, 0 as uint32
+    );
+    failures = check(
+        storage.is_valid() &&
+        !gfx.graphics_failed(
+            g_compute.update_buffer(0 as uint32, &storage, 0 as uint64, 0 as uint64)
+        ),
+        failures
+    );
+    failures = check(g_compute.is_complete(), failures);
+
+    // Index buffer holding one triangle: indices 0, 1, 2.
+    var ptr uint16 tri_idx = memory.allocate<uint16>(4);
+    tri_idx[0] = 0 as uint16;
+    tri_idx[1] = 1 as uint16;
+    tri_idx[2] = 2 as uint16;
+    tri_idx[3] = 0 as uint16;
+    var gfx.Buffer idx_buf = device.create_buffer(
+        gfx.buffer_desc(8 as uint64, gfx.BufferKind.Index, true)
+    );
+    let gfx.GraphicsError idx_map = idx_buf.map();
+    let ptr uint8 idx_bytes = tri_idx as ptr uint8;
+    let gfx.GraphicsError idx_write = idx_buf.write(0 as uint64, idx_bytes, 8 as uint64);
+    failures = check(
+        idx_buf.is_valid() && !gfx.graphics_failed(idx_map) &&
+        !gfx.graphics_failed(idx_write),
+        failures
+    );
+
+    var gfx.RenderTargetDesc color_desc = gfx.render_target_desc(
+        8 as int32, 8 as int32, gfx.ImageFormat.Rgba8Unorm, false
+    );
+    var gfx.RenderTarget target = device.create_render_target_with_sampler(
+        color_desc, nearest_sampler
+    );
+    var gfx.RenderTarget pp_target = device.create_render_target_with_sampler(
+        color_desc, nearest_sampler
+    );
+    var gfx.RenderTarget target_depth = device.create_render_target(
+        gfx.render_target_desc(8 as int32, 8 as int32, gfx.ImageFormat.Rgba8Unorm, true)
+    );
+    var gfx.RenderTarget target_bgra = device.create_render_target_with_sampler(
+        gfx.render_target_desc(8 as int32, 8 as int32, gfx.ImageFormat.Bgra8Unorm, false),
+        nearest_sampler
+    );
+    failures = check(
+        target.is_valid() && pp_target.is_valid() && target_depth.is_valid() &&
+        target_bgra.is_valid(),
+        failures
+    );
+
+    var ptr uint8 pix = memory.allocate<uint8>(256);
+    var ptr float pc_f = memory.allocate<float>(4);
+    var ptr uint8 pc_bytes = pc_f as ptr uint8;
+
+    // --- Explicit-LOD mip probing -----------------------------------------
+    // LOD 1: 2x2 level with red left texels and blue right texels.
+    pc_f[0] = 1.0 as float;
+    {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        failures = check(
+            !gfx.graphics_failed(
+                enc.begin_render_target_pass(&target, default_color_only_pass())
+            ),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(enc.bind_group(0 as uint32, &g_lod)), failures
+        );
+        failures = check(!gfx.graphics_failed(enc.bind_pipeline(&p_lod)), failures);
+        failures = check(
+            !gfx.graphics_failed(
+                enc.push_constants(0 as uint32, 4 as uint32, pc_bytes)
+            ),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(
+                enc.draw(3 as uint32, 1 as uint32, 0 as uint32, 0 as uint32)
+            ),
+            failures
+        );
+        failures = check(!gfx.graphics_failed(enc.end_render_pass()), failures);
+        failures = check(!gfx.graphics_failed(enc.end()), failures);
+        failures = check(!gfx.graphics_failed(enc.submit_and_wait()), failures);
+        enc.destroy();
+    }
+    failures = check(
+        !gfx.graphics_failed(target.read_color(pix, 256 as uint64)), failures
+    );
+    failures = check(half_red_blue(pix, 8, 8), failures);
+
+    // LOD 2: 1x1 level averaged to purple.
+    pc_f[0] = 2.0 as float;
+    {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        failures = check(
+            !gfx.graphics_failed(
+                enc.begin_render_target_pass(&target, default_color_only_pass())
+            ),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(enc.bind_group(0 as uint32, &g_lod)), failures
+        );
+        failures = check(!gfx.graphics_failed(enc.bind_pipeline(&p_lod)), failures);
+        failures = check(
+            !gfx.graphics_failed(
+                enc.push_constants(0 as uint32, 4 as uint32, pc_bytes)
+            ),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(
+                enc.draw(3 as uint32, 1 as uint32, 0 as uint32, 0 as uint32)
+            ),
+            failures
+        );
+        failures = check(!gfx.graphics_failed(enc.end_render_pass()), failures);
+        failures = check(!gfx.graphics_failed(enc.end()), failures);
+        failures = check(!gfx.graphics_failed(enc.submit_and_wait()), failures);
+        enc.destroy();
+    }
+    failures = check(
+        !gfx.graphics_failed(target.read_color(pix, 256 as uint64)), failures
+    );
+    failures = check(all_purple(pix, 64), failures);
+
+    // --- Post-processing ---------------------------------------------------
+    var gfx.PostProcess pproc = device.create_post_process(
+        &fs_texture, &pl_tex, gfx.ImageFormat.Rgba8Unorm
+    );
+    failures = check(pproc.is_valid(), failures);
+    failures = check(pproc.color_format() == gfx.ImageFormat.Rgba8Unorm, failures);
+    failures = check(pproc.last_error().kind == gfx.ErrorKind.None, failures);
+
+    // Creation failures.
+    {
+        var gfx.PostProcess bad_vs = device.create_post_process(
+            &vs_uv, &pl_tex, gfx.ImageFormat.Rgba8Unorm
+        );
+        failures = check(!bad_vs.is_valid(), failures);
+        failures = check(
+            failed_with(bad_vs.last_error(), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+        bad_vs.destroy();
+    }
+    {
+        var gfx.PostProcess bad_layout = device.create_post_process(
+            &fs_texture, &empty_layout, gfx.ImageFormat.Rgba8Unorm
+        );
+        failures = check(!bad_layout.is_valid(), failures);
+        failures = check(
+            failed_with(bad_layout.last_error(), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+        bad_layout.destroy();
+    }
+    {
+        var gfx.PostProcess bad_fmt = device.create_post_process(
+            &fs_texture, &pl_tex, gfx.ImageFormat.Rgba32Float
+        );
+        failures = check(!bad_fmt.is_valid(), failures);
+        failures = check(
+            failed_with(bad_fmt.last_error(), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+        bad_fmt.destroy();
+    }
+    {
+        var gfx.PostProcess bad_depth_fmt = device.create_post_process(
+            &fs_texture, &pl_tex, gfx.ImageFormat.Depth32Float
+        );
+        failures = check(!bad_depth_fmt.is_valid(), failures);
+        failures = check(
+            failed_with(bad_depth_fmt.last_error(), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+        bad_depth_fmt.destroy();
+    }
+    {
+        var gfx.Shader fs_dead = device.create_shader("tests/shaders/texture.frag.spv");
+        fs_dead.destroy();
+        var gfx.PostProcess bad_shader = device.create_post_process(
+            &fs_dead, &pl_tex, gfx.ImageFormat.Rgba8Unorm
+        );
+        failures = check(!bad_shader.is_valid(), failures);
+        failures = check(
+            failed_with(bad_shader.last_error(), gfx.ErrorKind.InvalidState),
+            failures
+        );
+        bad_shader.destroy();
+        fs_dead.destroy();
+    }
+
+    var gfx.BindGroup g_pp = device.create_bind_group(&pl_tex, 0 as uint32);
+    failures = check(
+        g_pp.is_valid() &&
+        !gfx.graphics_failed(
+            g_pp.update_image_sampler(0 as uint32, &view_mip, &sampler)
+        ),
+        failures
+    );
+    var gfx.BindGroup g_pp_empty = device.create_bind_group(&pl_tex, 0 as uint32);
+    failures = check(g_pp_empty.is_valid() && !g_pp_empty.is_complete(), failures);
+
+    // Apply error paths before the successful composite.
+    {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        failures = check(
+            failed_with(
+                pproc.apply(&enc, &target_depth, &g_pp), gfx.ErrorKind.InvalidArgument
+            ),
+            failures
+        );
+        failures = check(
+            pproc.last_error().kind == gfx.ErrorKind.InvalidArgument, failures
+        );
+        failures = check(
+            failed_with(
+                pproc.apply(&enc, &target_bgra, &g_pp), gfx.ErrorKind.InvalidArgument
+            ),
+            failures
+        );
+        failures = check(
+            failed_with(
+                pproc.apply(&enc, &pp_target, &g_lod), gfx.ErrorKind.InvalidArgument
+            ),
+            failures
+        );
+        failures = check(
+            failed_with(
+                pproc.apply(&enc, &pp_target, &g_pp_empty),
+                gfx.ErrorKind.InvalidState
+            ),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(
+                enc.begin_render_target_pass(&pp_target, default_color_only_pass())
+            ),
+            failures
+        );
+        failures = check(
+            failed_with(
+                pproc.apply(&enc, &pp_target, &g_pp), gfx.ErrorKind.InvalidState
+            ),
+            failures
+        );
+        failures = check(!gfx.graphics_failed(enc.end_render_pass()), failures);
+        failures = check(!gfx.graphics_failed(enc.end()), failures);
+        failures = check(
+            failed_with(
+                pproc.apply(&enc, &pp_target, &g_pp), gfx.ErrorKind.InvalidState
+            ),
+            failures
+        );
+        enc.destroy();
+    }
+
+    // Composite: full-screen triangle samples the mipmapped base level.
+    {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        failures = check(
+            !gfx.graphics_failed(pproc.apply(&enc, &pp_target, &g_pp)), failures
+        );
+        failures = check(pproc.last_error().kind == gfx.ErrorKind.None, failures);
+        failures = check(
+            stats_eq(enc.stats(), stats_make(1, 1, 0, 0, 0, 0, 1, 1, 0, 0)),
+            failures
+        );
+        failures = check(!gfx.graphics_failed(enc.end()), failures);
+        failures = check(!gfx.graphics_failed(enc.submit_and_wait()), failures);
+        enc.destroy();
+    }
+    failures = check(
+        !gfx.graphics_failed(pp_target.read_color(pix, 256 as uint64)), failures
+    );
+    failures = check(half_red_blue(pix, 8, 8), failures);
+    failures = check(pp_target.last_error().kind == gfx.ErrorKind.None, failures);
+
+    // --- Render statistics -------------------------------------------------
+    // Graphics encoder: counting is exact for each successfully recorded call.
+    {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        failures = check(
+            stats_eq(enc.stats(), stats_make(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(
+                enc.begin_render_target_pass(&target, default_color_only_pass())
+            ),
+            failures
+        );
+        failures = check(
+            stats_eq(enc.stats(), stats_make(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            failures
+        );
+        // Bind group recorded before a pipeline is not yet a native binding.
+        failures = check(
+            !gfx.graphics_failed(enc.bind_group(0 as uint32, &g_lod)), failures
+        );
+        failures = check(
+            stats_eq(enc.stats(), stats_make(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            failures
+        );
+        failures = check(!gfx.graphics_failed(enc.bind_pipeline(&p_lod)), failures);
+        failures = check(
+            stats_eq(enc.stats(), stats_make(0, 0, 0, 0, 0, 0, 1, 1, 0, 0)),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(
+                enc.push_constants(0 as uint32, 4 as uint32, pc_bytes)
+            ),
+            failures
+        );
+        failures = check(
+            stats_eq(enc.stats(), stats_make(0, 0, 0, 0, 0, 1, 1, 1, 0, 0)),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(
+                enc.draw(3 as uint32, 1 as uint32, 0 as uint32, 0 as uint32)
+            ),
+            failures
+        );
+        failures = check(
+            stats_eq(enc.stats(), stats_make(0, 1, 0, 0, 0, 1, 1, 1, 0, 0)),
+            failures
+        );
+        // Failed commands leave the counters untouched.
+        failures = check(
+            failed_with(
+                enc.bind_group(1 as uint32, &g_lod), gfx.ErrorKind.InvalidArgument
+            ),
+            failures
+        );
+        failures = check(
+            failed_with(
+                enc.draw_indexed(
+                    3 as uint32, 1 as uint32, 0 as uint32, 0 as int32, 0 as uint32
+                ),
+                gfx.ErrorKind.InvalidState
+            ),
+            failures
+        );
+        failures = check(
+            stats_eq(enc.stats(), stats_make(0, 1, 0, 0, 0, 1, 1, 1, 0, 0)),
+            failures
+        );
+        failures = check(!gfx.graphics_failed(enc.end_render_pass()), failures);
+        failures = check(
+            stats_eq(enc.stats(), stats_make(1, 1, 0, 0, 0, 1, 1, 1, 0, 0)),
+            failures
+        );
+
+        // Second pass: rebound descriptor, one indexed draw, one plain draw.
+        failures = check(
+            !gfx.graphics_failed(
+                enc.begin_render_target_pass(&target, default_color_only_pass())
+            ),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(enc.bind_group(0 as uint32, &g_lod)), failures
+        );
+        failures = check(!gfx.graphics_failed(enc.bind_pipeline(&p_lod)), failures);
+        failures = check(
+            !gfx.graphics_failed(enc.bind_group(0 as uint32, &g_lod)), failures
+        );
+        failures = check(
+            stats_eq(enc.stats(), stats_make(1, 1, 0, 0, 0, 1, 2, 3, 0, 0)),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(
+                enc.bind_index_buffer(&idx_buf, 0 as uint64, gfx.IndexType.Uint16)
+            ),
+            failures
+        );
+        failures = check(
+            stats_eq(enc.stats(), stats_make(1, 1, 0, 0, 0, 1, 2, 3, 0, 1)),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(
+                enc.draw_indexed(
+                    3 as uint32, 1 as uint32, 0 as uint32, 0 as int32, 0 as uint32
+                )
+            ),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(
+                enc.draw(3 as uint32, 1 as uint32, 0 as uint32, 0 as uint32)
+            ),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(enc.end_render_pass()), failures
+        );
+        failures = check(
+            stats_eq(enc.stats(), stats_make(2, 3, 1, 0, 0, 1, 2, 3, 0, 1)),
+            failures
+        );
+        failures = check(!gfx.graphics_failed(enc.end()), failures);
+        failures = check(!gfx.graphics_failed(enc.submit_and_wait()), failures);
+        // Stats remain available after completion and are unchanged by submit.
+        failures = check(
+            stats_eq(enc.stats(), stats_make(2, 3, 1, 0, 0, 1, 2, 3, 0, 1)),
+            failures
+        );
+        enc.destroy();
+    }
+
+    // A fresh encoder starts from zero.
+    {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        failures = check(
+            stats_eq(enc.stats(), stats_make(0, 0, 0, 0, 0, 0, 0, 0, 0, 0)),
+            failures
+        );
+        enc.destroy();
+    }
+
+    // Compute encoder: pipeline, descriptor, push, dispatches, and barriers.
+    {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        pc_f[0] = 0.0 as float;
+        failures = check(
+            !gfx.graphics_failed(enc.bind_pipeline(&p_compute)), failures
+        );
+        failures = check(
+            stats_eq(enc.stats(), stats_make(0, 0, 0, 0, 0, 0, 1, 0, 0, 0)),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(enc.bind_group(0 as uint32, &g_compute)),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(
+                enc.push_constants(0 as uint32, 4 as uint32, pc_bytes)
+            ),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(
+                enc.dispatch(1 as uint32, 1 as uint32, 1 as uint32)
+            ),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(enc.compute_barrier()), failures
+        );
+        failures = check(
+            !gfx.graphics_failed(
+                enc.dispatch(1 as uint32, 1 as uint32, 1 as uint32)
+            ),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(enc.compute_to_graphics_barrier()), failures
+        );
+        // A failed dispatch does not count.
+        failures = check(
+            failed_with(
+                enc.dispatch(0 as uint32, 1 as uint32, 1 as uint32),
+                gfx.ErrorKind.InvalidArgument
+            ),
+            failures
+        );
+        failures = check(
+            stats_eq(enc.stats(), stats_make(0, 0, 0, 2, 2, 1, 1, 1, 0, 0)),
+            failures
+        );
+        failures = check(!gfx.graphics_failed(enc.end()), failures);
+        failures = check(!gfx.graphics_failed(enc.submit_and_wait()), failures);
+        enc.destroy();
+    }
+
+    // --- GPU timers --------------------------------------------------------
+    var gfx.GpuTimer timer = device.create_gpu_timer();
+    var gfx.GpuTimer timer2 = device.create_gpu_timer();
+    failures = check(timer.is_valid() && timer2.is_valid(), failures);
+    failures = check(timer.last_error().kind == gfx.ErrorKind.None, failures);
+
+    // No recorded pair: read succeeds and reports unavailable.
+    let gfx.GpuTiming t_empty = timer.read();
+    failures = check(!t_empty.available, failures);
+    failures = check(t_empty.elapsed_ms == (0.0 as float), failures);
+    failures = check(timer.last_error().kind == gfx.ErrorKind.None, failures);
+
+    {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        failures = check(
+            !gfx.graphics_failed(
+                enc.begin_render_target_pass(&target, default_color_only_pass())
+            ),
+            failures
+        );
+        // Timers cannot start or end inside a render pass.
+        failures = check(
+            failed_with(enc.start_timer(&timer), gfx.ErrorKind.InvalidState),
+            failures
+        );
+        failures = check(
+            failed_with(enc.end_timer(&timer), gfx.ErrorKind.InvalidState),
+            failures
+        );
+        failures = check(!gfx.graphics_failed(enc.end_render_pass()), failures);
+        // Ending without a start is rejected.
+        failures = check(
+            failed_with(enc.end_timer(&timer), gfx.ErrorKind.InvalidState),
+            failures
+        );
+        failures = check(!gfx.graphics_failed(enc.start_timer(&timer)), failures);
+        // A second open timer is rejected.
+        failures = check(
+            failed_with(enc.start_timer(&timer2), gfx.ErrorKind.InvalidState),
+            failures
+        );
+        // Ending a different timer is rejected.
+        failures = check(
+            failed_with(enc.end_timer(&timer2), gfx.ErrorKind.InvalidState),
+            failures
+        );
+        // Record a small render pass between the timestamps.
+        failures = check(
+            !gfx.graphics_failed(
+                enc.begin_render_target_pass(&target, default_color_only_pass())
+            ),
+            failures
+        );
+        failures = check(!gfx.graphics_failed(enc.bind_pipeline(&p_solid)), failures);
+        failures = check(
+            !gfx.graphics_failed(
+                enc.draw(3 as uint32, 1 as uint32, 0 as uint32, 0 as uint32)
+            ),
+            failures
+        );
+        failures = check(!gfx.graphics_failed(enc.end_render_pass()), failures);
+        failures = check(!gfx.graphics_failed(enc.end_timer(&timer)), failures);
+        failures = check(timer.last_error().kind == gfx.ErrorKind.None, failures);
+        // Before submission the pair cannot be read.
+        let gfx.GpuTiming t_pending = timer.read();
+        failures = check(!t_pending.available, failures);
+        failures = check(timer.last_error().kind == gfx.ErrorKind.None, failures);
+        failures = check(!gfx.graphics_failed(enc.end()), failures);
+        failures = check(!gfx.graphics_failed(enc.submit_and_wait()), failures);
+        // A completed encoder rejects timer recording.
+        failures = check(
+            failed_with(enc.start_timer(&timer2), gfx.ErrorKind.InvalidState),
+            failures
+        );
+        enc.destroy();
+    }
+
+    // A second timer records its own pair on a fresh encoder.
+    {
+        var gfx.CommandEncoder enc2 = device.create_command_encoder();
+        failures = check(!gfx.graphics_failed(enc2.start_timer(&timer2)), failures);
+        failures = check(!gfx.graphics_failed(enc2.end_timer(&timer2)), failures);
+        failures = check(!gfx.graphics_failed(enc2.end()), failures);
+        failures = check(!gfx.graphics_failed(enc2.submit_and_wait()), failures);
+        enc2.destroy();
+    }
+
+    let gfx.GpuTiming t_done = timer.read();
+    failures = check(t_done.available, failures);
+    failures = check(t_done.end_ticks >= t_done.start_ticks, failures);
+    failures = check(t_done.elapsed_ms >= (0.0 as float), failures);
+    failures = check(timer.last_error().kind == gfx.ErrorKind.None, failures);
+    let gfx.GpuTiming t_done2 = timer2.read();
+    failures = check(t_done2.available, failures);
+    failures = check(t_done2.elapsed_ms >= (0.0 as float), failures);
+
+    // Destroying a timer invalidates it and clears its query pool.
+    timer.destroy();
+    timer.destroy();
+    failures = check(!timer.is_valid(), failures);
+    let gfx.GpuTiming t_dead = timer.read();
+    failures = check(!t_dead.available, failures);
+    failures = check(
+        failed_with(timer.last_error(), gfx.ErrorKind.InvalidState), failures
+    );
+    {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        failures = check(
+            failed_with(enc.start_timer(&timer), gfx.ErrorKind.InvalidState),
+            failures
+        );
+        enc.destroy();
+    }
+    timer2.destroy();
+
+    // Destroying a disabled image and post-process handles.
+    img_flat.destroy();
+    img_flat.destroy();
+    failures = check(!img_flat.is_valid(), failures);
+    failures = check(
+        failed_with(img_flat.generate_mipmaps(), gfx.ErrorKind.InvalidState),
+        failures
+    );
+    img_f32.destroy();
+
+    pproc.destroy();
+    pproc.destroy();
+    failures = check(!pproc.is_valid(), failures);
+    {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        failures = check(
+            failed_with(
+                pproc.apply(&enc, &pp_target, &g_pp), gfx.ErrorKind.InvalidState
+            ),
+            failures
+        );
+        failures = check(
+            pproc.last_error().kind == gfx.ErrorKind.InvalidState, failures
+        );
+        enc.destroy();
+    }
+
+    // Teardown leaves no live resources.
+    g_pp_empty.destroy();
+    g_pp.destroy();
+    g_lod.destroy();
+    g_compute.destroy();
+    idx_buf.destroy();
+    storage.destroy();
+    target_bgra.destroy();
+    target_depth.destroy();
+    pp_target.destroy();
+    target.destroy();
+    sampler.destroy();
+    view_mip.destroy();
+    img_mip.destroy();
+    p_compute.destroy();
+    p_solid.destroy();
+    p_tex.destroy();
+    p_lod.destroy();
+    pl_compute.destroy();
+    empty_layout.destroy();
+    pl_tex.destroy();
+    pl_lod.destroy();
+    bgl_tex.destroy();
+    bgl_lod.destroy();
+    bgl_compute.destroy();
+    sh_fill.destroy();
+    fs_solid.destroy();
+    fs_texture.destroy();
+    fs_lod.destroy();
+    vs_full.destroy();
+    vs_uv.destroy();
+
+    let gfx.ResourceStats final_stats = device.resource_stats();
+    failures = check(final_stats.live_buffers == base.live_buffers, failures);
+    failures = check(final_stats.live_images == base.live_images, failures);
+    failures = check(
+        final_stats.live_image_views == base.live_image_views, failures
+    );
+    failures = check(final_stats.live_samplers == base.live_samplers, failures);
+    failures = check(final_stats.allocated_bytes == base.allocated_bytes, failures);
+    failures = check(final_stats.deferred_bytes == base.deferred_bytes, failures);
+    failures = check(
+        final_stats.allocation_count > base.allocation_count, failures
+    );
+    failures = check(
+        final_stats.total_allocated_bytes > base.total_allocated_bytes, failures
+    );
+
+    print(failures == 0);
+    return failures;
+}
+
+gfx.RenderPassDesc function default_color_only_pass() {
+    var gfx.RenderPassDesc rp = gfx.default_render_pass_desc();
+    rp.use_depth = false;
+    rp.clear_r = 0.0 as float;
+    rp.clear_g = 0.0 as float;
+    rp.clear_b = 0.0 as float;
+    rp.clear_a = 1.0 as float;
+    return rp;
+}

@@ -471,7 +471,9 @@ public DeviceCapabilities function empty_capabilities() {
         supports_sampled_images: false,
         supports_depth: false,
         supports_swapchain: false,
-        supports_timeline_semaphores: false
+        supports_timeline_semaphores: false,
+        supports_timestamps: false,
+        timestamp_period_ns: 0.0 as float
     };
 }
 
@@ -486,6 +488,8 @@ public struct DeviceCapabilities {
     public bool supports_depth;
     public bool supports_swapchain;
     public bool supports_timeline_semaphores;
+    public bool supports_timestamps;
+    public float timestamp_period_ns;
 }
 
 // A backend-independent snapshot of an adapter. DeviceInfo is the public
@@ -611,6 +615,33 @@ public struct ResourceStats {
     public uint64 allocated_bytes;
     public uint64 deferred_bytes;
     public uint64 total_allocated_bytes;
+}
+
+// Per-encoder counters of successfully recorded commands. draw_calls counts
+// every draw or draw_indexed call; indexed_draw_calls is the indexed subset.
+// descriptor_bindings counts every descriptor set bound by bind_group calls
+// recorded while a pipeline is bound (including sets rebound by bind_pipeline).
+public struct RenderStats {
+    public int64 render_passes;
+    public int64 draw_calls;
+    public int64 indexed_draw_calls;
+    public int64 dispatches;
+    public int64 barriers;
+    public int64 push_constant_calls;
+    public int64 pipeline_bindings;
+    public int64 descriptor_bindings;
+    public int64 vertex_buffer_bindings;
+    public int64 index_buffer_bindings;
+}
+
+// Result of reading a GPU timer. available is false until a completed
+// timestamp pair exists; elapsed_ms is derived from the difference between
+// the end and start timestamps using the device's timestamp period.
+public struct GpuTiming {
+    public bool available;
+    public uint64 start_ticks;
+    public uint64 end_ticks;
+    public float elapsed_ms;
 }
 
 public BufferDesc function buffer_desc(uint64 size, BufferKind kind, bool host_visible) {
@@ -1029,6 +1060,30 @@ public ResourceStats function empty_resource_stats() {
     };
 }
 
+public RenderStats function empty_render_stats() {
+    return RenderStats {
+        render_passes: 0 as int64,
+        draw_calls: 0 as int64,
+        indexed_draw_calls: 0 as int64,
+        dispatches: 0 as int64,
+        barriers: 0 as int64,
+        push_constant_calls: 0 as int64,
+        pipeline_bindings: 0 as int64,
+        descriptor_bindings: 0 as int64,
+        vertex_buffer_bindings: 0 as int64,
+        index_buffer_bindings: 0 as int64
+    };
+}
+
+public GpuTiming function empty_gpu_timing() {
+    return GpuTiming {
+        available: false,
+        start_ticks: 0 as uint64,
+        end_ticks: 0 as uint64,
+        elapsed_ms: 0.0 as float
+    };
+}
+
 BufferKind function buffer_kind_from_internal(int32 value) {
     if (value == internal.GFX_BUFFER_KIND_INDEX) {
         return BufferKind.Index;
@@ -1432,7 +1487,9 @@ public class Device {
             supports_sampled_images: out.supports_sampled_images,
             supports_depth: out.supports_depth,
             supports_swapchain: out.supports_swapchain,
-            supports_timeline_semaphores: out.supports_timeline_semaphores
+            supports_timeline_semaphores: out.supports_timeline_semaphores,
+            supports_timestamps: out.supports_timestamps,
+            timestamp_period_ns: out.timestamp_period_ns
         };
     }
 
@@ -1993,6 +2050,50 @@ public class Device {
             }
         }
         return CommandEncoder { state: encoder_state };
+    }
+
+    public function create_gpu_timer() -> GpuTimer {
+        var ptr internal.GfxGpuTimerState timer_state =
+            memory.allocate<internal.GfxGpuTimerState>(
+                sizeof(internal.GfxGpuTimerState)
+            );
+        if (timer_state != nullptr) {
+            if (self.state != nullptr) {
+                internal.gpu_timer_init(timer_state, &*self.state);
+            } else {
+                internal.gpu_timer_init_invalid(timer_state);
+            }
+        }
+        return GpuTimer { state: timer_state };
+    }
+
+    public function create_post_process(
+        borrow ptr Shader fragment_shader,
+        borrow ptr PipelineLayout layout,
+        ImageFormat color_format
+    ) -> PostProcess {
+        var ptr internal.GfxPostProcessState pp_state =
+            memory.allocate<internal.GfxPostProcessState>(
+                sizeof(internal.GfxPostProcessState)
+            );
+        if (pp_state != nullptr) {
+            if (self.state != nullptr && (*fragment_shader).state != nullptr &&
+                (*layout).state != nullptr) {
+                let ptr internal.GfxShaderState fs_in = &*(*fragment_shader).state;
+                let ptr internal.GfxPipelineLayoutState layout_in =
+                    &*(*layout).state;
+                internal.post_process_init(
+                    pp_state,
+                    &*self.state,
+                    &*fs_in,
+                    &*layout_in,
+                    color_format as int32
+                );
+            } else {
+                internal.post_process_init_invalid(pp_state);
+            }
+        }
+        return PostProcess { state: pp_state };
     }
 
     public function create_swapchain(
@@ -2591,6 +2692,17 @@ public class Image {
             return invalid_state_error();
         }
         let int32 kind = internal.image_readback(&*self.state, out_data, size);
+        return error_from_internal(kind, internal.image_error_code(&*self.state));
+    }
+
+    // Generates the full mip chain from the base level of an RGBA8/BGRA8
+    // UNORM or SRGB image. The image must have been created with mip_levels
+    // greater than one. After success the image is in a shader-read layout.
+    public function generate_mipmaps() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        let int32 kind = internal.image_generate_mipmaps(&*self.state);
         return error_from_internal(kind, internal.image_error_code(&*self.state));
     }
 
@@ -3646,6 +3758,52 @@ public class CommandEncoder {
             return invalid_state_error();
         }
         let int32 kind = internal.command_encoder_compute_to_graphics_barrier(&*self.state);
+        return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+    }
+
+    // Snapshot of the commands successfully recorded into this encoder.
+    public function stats() -> RenderStats {
+        if (self.state == nullptr) {
+            return empty_render_stats();
+        }
+        let internal.GfxRenderStatsOut out =
+            internal.command_encoder_stats(&*self.state);
+        return RenderStats {
+            render_passes: out.render_passes,
+            draw_calls: out.draw_calls,
+            indexed_draw_calls: out.indexed_draw_calls,
+            dispatches: out.dispatches,
+            barriers: out.barriers,
+            push_constant_calls: out.push_constant_calls,
+            pipeline_bindings: out.pipeline_bindings,
+            descriptor_bindings: out.descriptor_bindings,
+            vertex_buffer_bindings: out.vertex_buffer_bindings,
+            index_buffer_bindings: out.index_buffer_bindings
+        };
+    }
+
+    // Records the opening GPU timestamp of a timed region. Timers are
+    // recorded outside render passes and must be submitted; read the result
+    // on the timer after the submission has completed.
+    public function start_timer(borrow ptr GpuTimer timer) -> GraphicsError {
+        if (self.state == nullptr || (*timer).state == nullptr) {
+            return invalid_state_error();
+        }
+        var ptr internal.GfxGpuTimerState timer_state = &*(*timer).state;
+        let int32 kind = internal.command_encoder_start_timer(
+            &*self.state, &*timer_state
+        );
+        return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
+    }
+
+    public function end_timer(borrow ptr GpuTimer timer) -> GraphicsError {
+        if (self.state == nullptr || (*timer).state == nullptr) {
+            return invalid_state_error();
+        }
+        var ptr internal.GfxGpuTimerState timer_state = &*(*timer).state;
+        let int32 kind = internal.command_encoder_end_timer(
+            &*self.state, &*timer_state
+        );
         return error_from_internal(kind, internal.command_encoder_error_code(&*self.state));
     }
 
@@ -4936,4 +5094,147 @@ public GraphicsError function draw_scene_mesh(
     return error_from_internal(
         kind, internal.command_encoder_error_code(&*enc_state)
     );
+}
+
+// ---------------------------------------------------------------------------
+// Texture utilities, GPU timers, and post-processing
+// ---------------------------------------------------------------------------
+
+// Converts tightly packed 8-bit RGBA/BGRA rows to another 8-bit RGBA/BGRA
+// format (rewriting channel order only) or expands UNORM 8-bit pixels into
+// Rgba32Float. SRGB source bytes are never linearised. The same format copies
+// bytes unchanged. Depth formats and SRGB-to-float conversions are rejected.
+public GraphicsError function texture_convert_pixels(
+    ImageFormat src_format,
+    ImageFormat dst_format,
+    borrow ptr uint8 src,
+    borrow mut ptr uint8 dst,
+    int32 width,
+    int32 height
+) {
+    let int32 kind = internal.texture_convert_pixels(
+        src_format as int32,
+        dst_format as int32,
+        src,
+        dst,
+        width,
+        height
+    );
+    return error_from_internal(kind, 0 as int32);
+}
+
+// Measures GPU time between start_timer and end_timer calls recorded on an
+// encoder. A timer can be reused for later frames. read() never blocks: it
+// reports available = false until the submitted timestamp pair is ready.
+public class GpuTimer {
+    private owned ptr internal.GfxGpuTimerState state;
+
+    public function is_valid() -> bool {
+        return self.state != nullptr && internal.gpu_timer_is_valid(&*self.state);
+    }
+
+    public function last_error() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        return error_from_internal(
+            internal.gpu_timer_error_kind(&*self.state),
+            internal.gpu_timer_error_code(&*self.state)
+        );
+    }
+
+    public function read() -> GpuTiming {
+        if (self.state == nullptr) {
+            return empty_gpu_timing();
+        }
+        let internal.GfxGpuTimingOut out = internal.gpu_timer_read(&*self.state);
+        return GpuTiming {
+            available: out.available,
+            start_ticks: out.start_ticks,
+            end_ticks: out.end_ticks,
+            elapsed_ms: out.elapsed_ms
+        };
+    }
+
+    public function destroy() -> void {
+        if (self.state != nullptr) {
+            internal.gpu_timer_destroy(&*self.state);
+        }
+    }
+}
+
+impl Drop for GpuTimer {
+    void function drop() {
+        if (self.state != nullptr) {
+            self.destroy();
+        }
+    }
+}
+
+// Full-screen post-processing pass. Wraps a fragment shader with an embedded
+// full-screen triangle vertex shader and draws it into a color-only render
+// target whose format matches the shader output format.
+public class PostProcess {
+    private owned ptr internal.GfxPostProcessState state;
+
+    public function is_valid() -> bool {
+        return self.state != nullptr &&
+            internal.post_process_is_valid(&*self.state);
+    }
+
+    public function last_error() -> GraphicsError {
+        if (self.state == nullptr) {
+            return invalid_state_error();
+        }
+        return error_from_internal(
+            internal.post_process_error_kind(&*self.state),
+            internal.post_process_error_code(&*self.state)
+        );
+    }
+
+    public function color_format() -> ImageFormat {
+        if (self.state == nullptr) {
+            return ImageFormat.Rgba8Unorm;
+        }
+        return image_format_from_internal(
+            internal.post_process_color_format(&*self.state)
+        );
+    }
+
+    // Records a full-screen triangle into target without clearing it. The
+    // group must be a complete set-0 bind group compatible with the
+    // pipeline layout. The encoder must be recording and outside a pass.
+    public function apply(
+        borrow ptr CommandEncoder encoder,
+        borrow ptr RenderTarget target,
+        borrow ptr BindGroup group
+    ) -> GraphicsError {
+        if (self.state == nullptr || (*encoder).state == nullptr ||
+            (*target).state == nullptr || (*group).state == nullptr) {
+            return invalid_state_error();
+        }
+        var ptr internal.GfxCommandEncoderState enc = &*(*encoder).state;
+        var ptr internal.GfxRenderTargetState tgt = &*(*target).state;
+        var ptr internal.GfxBindGroupState grp = &*(*group).state;
+        let int32 kind = internal.post_process_apply(
+            &*self.state, &*enc, &*tgt, &*grp
+        );
+        return error_from_internal(
+            kind, internal.post_process_error_code(&*self.state)
+        );
+    }
+
+    public function destroy() -> void {
+        if (self.state != nullptr) {
+            internal.post_process_destroy(&*self.state);
+        }
+    }
+}
+
+impl Drop for PostProcess {
+    void function drop() {
+        if (self.state != nullptr) {
+            self.destroy();
+        }
+    }
 }

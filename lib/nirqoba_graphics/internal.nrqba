@@ -97,6 +97,8 @@ public struct GfxAdapterRecord {
     public int32 max_push_constant_size;
     public int32 max_image_dimension_2d;
     public int32 max_color_attachments;
+    public bool supports_timestamps;
+    public float timestamp_period_ns;
     public bool has_graphics;
     public bool has_compute;
     public bool has_transfer;
@@ -159,6 +161,8 @@ public struct GfxDeviceState {
     public bool supports_depth;
     public bool supports_swapchain;
     public bool supports_timeline_semaphores;
+    public bool supports_timestamps;
+    public float timestamp_period_ns;
     public vk_ext.GfxVkDeviceExt ext;
     public vk_ext.GfxVkPhysicalDeviceMemoryProperties memory_properties;
     public vt.VkCommandPool transfer_pool;
@@ -229,6 +233,8 @@ public struct GfxDeviceInfoOut {
     public bool supports_depth;
     public bool supports_swapchain;
     public bool supports_timeline_semaphores;
+    public bool supports_timestamps;
+    public float timestamp_period_ns;
 }
 
 // One GPU object waiting for verified completion before native destruction.
@@ -460,7 +466,13 @@ vk_ext.GfxVkDeviceExt function empty_device_ext() {
         pfn_cmd_bind_descriptor_sets: nullptr,
         pfn_cmd_draw_indexed: nullptr,
         pfn_create_compute_pipelines: nullptr,
-        pfn_cmd_dispatch: nullptr
+        pfn_cmd_dispatch: nullptr,
+        pfn_cmd_blit_image: nullptr,
+        pfn_create_query_pool: nullptr,
+        pfn_destroy_query_pool: nullptr,
+        pfn_cmd_reset_query_pool: nullptr,
+        pfn_cmd_write_timestamp: nullptr,
+        pfn_get_query_pool_results: nullptr
     };
 }
 
@@ -512,7 +524,13 @@ bool function device_ext_complete(borrow ptr vk_ext.GfxVkDeviceExt ext) {
         (*ext).pfn_cmd_bind_descriptor_sets != nullptr &&
         (*ext).pfn_cmd_draw_indexed != nullptr &&
         (*ext).pfn_create_compute_pipelines != nullptr &&
-        (*ext).pfn_cmd_dispatch != nullptr;
+        (*ext).pfn_cmd_dispatch != nullptr &&
+        (*ext).pfn_cmd_blit_image != nullptr &&
+        (*ext).pfn_create_query_pool != nullptr &&
+        (*ext).pfn_destroy_query_pool != nullptr &&
+        (*ext).pfn_cmd_reset_query_pool != nullptr &&
+        (*ext).pfn_cmd_write_timestamp != nullptr &&
+        (*ext).pfn_get_query_pool_results != nullptr;
 }
 
 string_owned function record_name(borrow ptr GfxAdapterRecord record) {
@@ -552,6 +570,8 @@ void function fill_adapter_record(
     (*state).adapters[index].max_push_constant_size = 0 as int32;
     (*state).adapters[index].max_image_dimension_2d = 0 as int32;
     (*state).adapters[index].max_color_attachments = 0 as int32;
+    (*state).adapters[index].supports_timestamps = false;
+    (*state).adapters[index].timestamp_period_ns = 0.0 as float;
     (*state).adapters[index].has_graphics = false;
     (*state).adapters[index].has_compute = false;
     (*state).adapters[index].has_transfer = false;
@@ -575,6 +595,9 @@ void function fill_adapter_record(
         (*state).adapters[index].max_push_constant_size = props[0].limits.maxPushConstantsSize as int32;
         (*state).adapters[index].max_image_dimension_2d = props[0].limits.maxImageDimension2D as int32;
         (*state).adapters[index].max_color_attachments = props[0].limits.maxColorAttachments as int32;
+        (*state).adapters[index].supports_timestamps =
+            props[0].limits.timestampComputeAndGraphics != (0 as uint32);
+        (*state).adapters[index].timestamp_period_ns = props[0].limits.timestampPeriod;
 
         var int name_len = 0;
         while (name_len < 256 && (props[0].deviceName[name_len] as int) != 0) {
@@ -1112,6 +1135,8 @@ void function clear_device_state(borrow mut ptr GfxDeviceState state) {
     (*state).supports_depth = false;
     (*state).supports_swapchain = false;
     (*state).supports_timeline_semaphores = false;
+    (*state).supports_timestamps = false;
+    (*state).timestamp_period_ns = 0.0 as float;
     (*state).ext = empty_device_ext();
     (*state).transfer_pool = nullptr;
     (*state).next_serial = 0 as uint64;
@@ -1520,6 +1545,8 @@ public void function device_init(
     (*state).supports_swapchain = supports_swapchain &&
         device_dispatch.pfn_create_swapchain != nullptr;
     (*state).supports_timeline_semaphores = timeline_supported;
+    (*state).supports_timestamps = record.supports_timestamps;
+    (*state).timestamp_period_ns = record.timestamp_period_ns;
     (*state).alive = true;
     (*state).error_kind = GFX_ERR_NONE;
     (*state).error_code = 0 as int32;
@@ -1609,7 +1636,9 @@ public GfxDeviceInfoOut function device_info(borrow ptr GfxDeviceState state) {
         supports_sampled_images: false,
         supports_depth: false,
         supports_swapchain: false,
-        supports_timeline_semaphores: false
+        supports_timeline_semaphores: false,
+        supports_timestamps: false,
+        timestamp_period_ns: 0.0 as float
     };
     if (!device_is_valid(state)) {
         return info;
@@ -1630,6 +1659,8 @@ public GfxDeviceInfoOut function device_info(borrow ptr GfxDeviceState state) {
     info.supports_depth = (*state).supports_depth;
     info.supports_swapchain = (*state).supports_swapchain;
     info.supports_timeline_semaphores = (*state).supports_timeline_semaphores;
+    info.supports_timestamps = (*state).supports_timestamps;
+    info.timestamp_period_ns = (*state).timestamp_period_ns;
     return info;
 }
 
@@ -2381,11 +2412,13 @@ void function raw_buffer_barrier(
     memory.deallocate(barrier);
 }
 
-void function raw_image_barrier(
+void function raw_image_level_barrier(
     borrow mut ptr GfxDeviceState dev,
     vt.VkCommandBuffer cmd,
     vt.VkImage image,
     uint32 aspect,
+    uint32 base_mip_level,
+    uint32 level_count,
     int32 old_layout,
     int32 new_layout,
     uint32 src_access,
@@ -2412,8 +2445,8 @@ void function raw_image_barrier(
         image: image,
         subresourceRange: vk_ext.GfxVkImageSubresourceRange {
             aspectMask: aspect,
-            baseMipLevel: 0 as uint32,
-            levelCount: vk_ext.GFX_VK_REMAINING_MIP_LEVELS,
+            baseMipLevel: base_mip_level,
+            levelCount: level_count,
             baseArrayLayer: 0 as uint32,
             layerCount: 1 as uint32
         }
@@ -2426,6 +2459,34 @@ void function raw_image_barrier(
         1 as uint32, barrier
     );
     memory.deallocate(barrier);
+}
+
+void function raw_image_barrier(
+    borrow mut ptr GfxDeviceState dev,
+    vt.VkCommandBuffer cmd,
+    vt.VkImage image,
+    uint32 aspect,
+    int32 old_layout,
+    int32 new_layout,
+    uint32 src_access,
+    uint32 dst_access,
+    uint32 src_stage,
+    uint32 dst_stage
+) {
+    raw_image_level_barrier(
+        dev,
+        cmd,
+        image,
+        aspect,
+        0 as uint32,
+        vk_ext.GFX_VK_REMAINING_MIP_LEVELS,
+        old_layout,
+        new_layout,
+        src_access,
+        dst_access,
+        src_stage,
+        dst_stage
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -3025,6 +3086,138 @@ public int32 function image_readback(
     if (wait_err != GFX_ERR_NONE) {
         return image_fail(state, wait_err, 0 as int32);
     }
+    image_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+// Generates the mip chain below level 0 by blitting each level from the
+// previous one. The base image must already hold valid texel data; the whole
+// image is left in SHADER_READ_ONLY_OPTIMAL on success.
+public int32 function image_generate_mipmaps(borrow mut ptr GfxImageState state) {
+    if (!image_is_valid(state)) {
+        return image_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*state).mip_levels <= (1 as int32)) {
+        return image_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    let bool format_ok =
+        (*state).format == GFX_IMAGE_FORMAT_RGBA8_UNORM ||
+        (*state).format == GFX_IMAGE_FORMAT_RGBA8_SRGB ||
+        (*state).format == GFX_IMAGE_FORMAT_BGRA8_UNORM ||
+        (*state).format == GFX_IMAGE_FORMAT_BGRA8_SRGB;
+    if (!format_ok) {
+        return image_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+    }
+    let ptr void state_owner = (*state).device_owner;
+    var ptr GfxDeviceState dev = state_owner as ptr GfxDeviceState;
+    if ((*dev).ext.pfn_cmd_blit_image == nullptr) {
+        return image_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+    }
+    @Nullable var vt.VkCommandBuffer cmd = nullptr;
+    let int32 cmd_err = raw_alloc_command(dev, &cmd);
+    if (cmd_err != GFX_ERR_NONE) {
+        return image_fail(state, cmd_err, 0 as int32);
+    }
+    var ptr vk_ext.GfxVkImageBlit blit =
+        memory.allocate<vk_ext.GfxVkImageBlit>(sizeof(vk_ext.GfxVkImageBlit));
+    if (blit == nullptr) {
+        raw_free_command(dev, cmd);
+        return image_fail(state, GFX_ERR_OUT_OF_MEMORY, 0 as int32);
+    }
+    let uint32 aspect = image_format_aspect((*state).format);
+    var uint32 src_access = 0 as uint32;
+    var uint32 src_stage = vk_ext.GFX_VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    if ((*state).layout != vk_ext.GFX_VK_IMAGE_LAYOUT_UNDEFINED) {
+        src_access = vk_ext.GFX_VK_ACCESS_MEMORY_WRITE_BIT;
+        src_stage = vk_ext.GFX_VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    }
+    raw_image_barrier(
+        dev, cmd, (*state).image, aspect,
+        (*state).layout, vk_ext.GFX_VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        src_access, vk_ext.GFX_VK_ACCESS_TRANSFER_READ_BIT,
+        src_stage, vk_ext.GFX_VK_PIPELINE_STAGE_TRANSFER_BIT
+    );
+    let vk_ext.GfxPfnCmdBlitImage fn_blit = (*dev).ext.pfn_cmd_blit_image;
+    var int src_width = (*state).width as int;
+    var int src_height = (*state).height as int;
+    var int level = 1;
+    while (level < ((*state).mip_levels as int)) {
+        var int dst_width = src_width / 2;
+        var int dst_height = src_height / 2;
+        if (dst_width < 1) {
+            dst_width = 1;
+        }
+        if (dst_height < 1) {
+            dst_height = 1;
+        }
+        raw_image_level_barrier(
+            dev, cmd, (*state).image, aspect,
+            level as uint32, 1 as uint32,
+            vk_ext.GFX_VK_IMAGE_LAYOUT_UNDEFINED,
+            vk_ext.GFX_VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            0 as uint32, vk_ext.GFX_VK_ACCESS_TRANSFER_WRITE_BIT,
+            vk_ext.GFX_VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            vk_ext.GFX_VK_PIPELINE_STAGE_TRANSFER_BIT
+        );
+        blit[0].srcSubresource.aspectMask = aspect;
+        blit[0].srcSubresource.mipLevel = (level - 1) as uint32;
+        blit[0].srcSubresource.baseArrayLayer = 0 as uint32;
+        blit[0].srcSubresource.layerCount = 1 as uint32;
+        blit[0].srcOffsets[0].x = 0 as int32;
+        blit[0].srcOffsets[0].y = 0 as int32;
+        blit[0].srcOffsets[0].z = 0 as int32;
+        blit[0].srcOffsets[1].x = src_width as int32;
+        blit[0].srcOffsets[1].y = src_height as int32;
+        blit[0].srcOffsets[1].z = 1 as int32;
+        blit[0].dstSubresource.aspectMask = aspect;
+        blit[0].dstSubresource.mipLevel = level as uint32;
+        blit[0].dstSubresource.baseArrayLayer = 0 as uint32;
+        blit[0].dstSubresource.layerCount = 1 as uint32;
+        blit[0].dstOffsets[0].x = 0 as int32;
+        blit[0].dstOffsets[0].y = 0 as int32;
+        blit[0].dstOffsets[0].z = 0 as int32;
+        blit[0].dstOffsets[1].x = dst_width as int32;
+        blit[0].dstOffsets[1].y = dst_height as int32;
+        blit[0].dstOffsets[1].z = 1 as int32;
+        fn_blit(
+            cmd,
+            (*state).image,
+            vk_ext.GFX_VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            (*state).image,
+            vk_ext.GFX_VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            1 as uint32,
+            blit,
+            vk_ext.GFX_VK_FILTER_LINEAR
+        );
+        raw_image_level_barrier(
+            dev, cmd, (*state).image, aspect,
+            level as uint32, 1 as uint32,
+            vk_ext.GFX_VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            vk_ext.GFX_VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            vk_ext.GFX_VK_ACCESS_TRANSFER_WRITE_BIT,
+            vk_ext.GFX_VK_ACCESS_TRANSFER_READ_BIT,
+            vk_ext.GFX_VK_PIPELINE_STAGE_TRANSFER_BIT,
+            vk_ext.GFX_VK_PIPELINE_STAGE_TRANSFER_BIT
+        );
+        src_width = dst_width;
+        src_height = dst_height;
+        level = level + 1;
+    }
+    memory.deallocate(blit);
+    raw_image_barrier(
+        dev, cmd, (*state).image, aspect,
+        vk_ext.GFX_VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        vk_ext.GFX_VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        vk_ext.GFX_VK_ACCESS_TRANSFER_READ_BIT,
+        vk_ext.GFX_VK_ACCESS_SHADER_READ_BIT,
+        vk_ext.GFX_VK_PIPELINE_STAGE_TRANSFER_BIT,
+        vk_ext.GFX_VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
+    );
+    let int32 wait_err = raw_submit_and_wait(dev, cmd);
+    if (wait_err != GFX_ERR_NONE) {
+        return image_fail(state, wait_err, 0 as int32);
+    }
+    (*state).layout = vk_ext.GFX_VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     image_clear_error(state);
     return GFX_ERR_NONE;
 }
@@ -3797,6 +3990,90 @@ uint32 function image_format_aspect(int32 format) {
         return vk_ext.GFX_VK_IMAGE_ASPECT_DEPTH_BIT;
     }
     return vk_ext.GFX_VK_IMAGE_ASPECT_COLOR_BIT;
+}
+
+// Converts tightly packed rows between 8-bit RGBA/BGRA formats and expands
+// 8-bit UNORM RGBA/BGRA pixels into Rgba32Float. SRGB source bytes are never
+// linearised; only the channel order changes. Returns a GFX_ERR_* kind.
+public int32 function texture_convert_pixels(
+    int32 src_format,
+    int32 dst_format,
+    borrow ptr uint8 src,
+    borrow mut ptr uint8 dst,
+    int32 width,
+    int32 height
+) {
+    if (src == nullptr || dst == nullptr ||
+        width <= (0 as int32) || height <= (0 as int32)) {
+        return GFX_ERR_INVALID_ARGUMENT;
+    }
+    let bool src_valid = src_format >= GFX_IMAGE_FORMAT_RGBA8_UNORM &&
+        src_format <= GFX_IMAGE_FORMAT_RGBA32_FLOAT;
+    let bool dst_valid = dst_format >= GFX_IMAGE_FORMAT_RGBA8_UNORM &&
+        dst_format <= GFX_IMAGE_FORMAT_RGBA32_FLOAT;
+    if (!src_valid || !dst_valid) {
+        return GFX_ERR_INVALID_ARGUMENT;
+    }
+    let int64 pixels = (width as int64) * (height as int64);
+    if (src_format == dst_format) {
+        let int64 bpp = image_format_bytes_per_pixel(src_format) as int64;
+        copy_bytes(dst, src, (pixels * bpp) as uint64);
+        return GFX_ERR_NONE;
+    }
+    if (src_format == GFX_IMAGE_FORMAT_RGBA32_FLOAT) {
+        return GFX_ERR_UNSUPPORTED;
+    }
+    if (dst_format == GFX_IMAGE_FORMAT_RGBA32_FLOAT) {
+        let bool src_srgb = src_format == GFX_IMAGE_FORMAT_RGBA8_SRGB ||
+            src_format == GFX_IMAGE_FORMAT_BGRA8_SRGB;
+        if (src_srgb) {
+            return GFX_ERR_UNSUPPORTED;
+        }
+        let bool src_bgra = src_format == GFX_IMAGE_FORMAT_BGRA8_UNORM;
+        var ptr float out_f = dst as ptr float;
+        var int64 p = 0 as int64;
+        while (p < pixels) {
+            let int base = (p * (4 as int64)) as int;
+            let uint8 c0 = src[base + 0];
+            let uint8 c1 = src[base + 1];
+            let uint8 c2 = src[base + 2];
+            let uint8 c3 = src[base + 3];
+            if (src_bgra) {
+                out_f[base + 0] = (c2 as float) / (255.0 as float);
+                out_f[base + 1] = (c1 as float) / (255.0 as float);
+                out_f[base + 2] = (c0 as float) / (255.0 as float);
+            } else {
+                out_f[base + 0] = (c0 as float) / (255.0 as float);
+                out_f[base + 1] = (c1 as float) / (255.0 as float);
+                out_f[base + 2] = (c2 as float) / (255.0 as float);
+            }
+            out_f[base + 3] = (c3 as float) / (255.0 as float);
+            p = p + (1 as int64);
+        }
+        return GFX_ERR_NONE;
+    }
+    let bool src_bgra_family = src_format == GFX_IMAGE_FORMAT_BGRA8_UNORM ||
+        src_format == GFX_IMAGE_FORMAT_BGRA8_SRGB;
+    let bool dst_bgra_family = dst_format == GFX_IMAGE_FORMAT_BGRA8_UNORM ||
+        dst_format == GFX_IMAGE_FORMAT_BGRA8_SRGB;
+    if (!src_bgra_family && !dst_bgra_family) {
+        copy_bytes(dst, src, (pixels * (4 as int64)) as uint64);
+        return GFX_ERR_NONE;
+    }
+    if (src_bgra_family && dst_bgra_family) {
+        copy_bytes(dst, src, (pixels * (4 as int64)) as uint64);
+        return GFX_ERR_NONE;
+    }
+    var int64 q = 0 as int64;
+    while (q < pixels) {
+        let int base = (q * (4 as int64)) as int;
+        dst[base + 0] = src[base + 2];
+        dst[base + 1] = src[base + 1];
+        dst[base + 2] = src[base + 0];
+        dst[base + 3] = src[base + 3];
+        q = q + (1 as int64);
+    }
+    return GFX_ERR_NONE;
 }
 
 uint32 function image_format_usage(int32 format) {
@@ -7595,6 +7872,17 @@ public struct GfxCommandEncoderState {
     public uint64[3] pipeline_set_serials;
     public uint32 pipeline_vertex_mask;
     public bool pipeline_is_compute;
+    public ptr void timer_owner;
+    public int64 stat_render_passes;
+    public int64 stat_draw_calls;
+    public int64 stat_indexed_draw_calls;
+    public int64 stat_dispatches;
+    public int64 stat_barriers;
+    public int64 stat_push_constant_calls;
+    public int64 stat_pipeline_bindings;
+    public int64 stat_descriptor_bindings;
+    public int64 stat_vertex_buffer_bindings;
+    public int64 stat_index_buffer_bindings;
     public int32 error_kind;
     public int32 error_code;
 }
@@ -7855,6 +8143,17 @@ void function command_encoder_reset(borrow mut ptr GfxCommandEncoderState state)
     (*state).pipeline_set_serials[2] = 0 as uint64;
     (*state).pipeline_vertex_mask = 0 as uint32;
     (*state).pipeline_is_compute = false;
+    (*state).timer_owner = nullptr;
+    (*state).stat_render_passes = 0 as int64;
+    (*state).stat_draw_calls = 0 as int64;
+    (*state).stat_indexed_draw_calls = 0 as int64;
+    (*state).stat_dispatches = 0 as int64;
+    (*state).stat_barriers = 0 as int64;
+    (*state).stat_push_constant_calls = 0 as int64;
+    (*state).stat_pipeline_bindings = 0 as int64;
+    (*state).stat_descriptor_bindings = 0 as int64;
+    (*state).stat_vertex_buffer_bindings = 0 as int64;
+    (*state).stat_index_buffer_bindings = 0 as int64;
     (*state).index_owner = nullptr;
     (*state).index_buffer = nullptr;
     (*state).index_offset = 0 as uint64;
@@ -8362,6 +8661,7 @@ public int32 function command_encoder_end_render_pass(
     (*state).active_uses_depth = false;
     (*state).active_width = 0 as int32;
     (*state).active_height = 0 as int32;
+    (*state).stat_render_passes = (*state).stat_render_passes + (1 as int64);
     encoder_reset_tracking(state);
     command_encoder_clear_error(state);
     return GFX_ERR_NONE;
@@ -8438,9 +8738,12 @@ public int32 function command_encoder_bind_pipeline(
                     0 as uint32,
                     nullptr
                 );
+                (*state).stat_descriptor_bindings =
+                    (*state).stat_descriptor_bindings + (1 as int64);
             }
             cri = cri + 1;
         }
+        (*state).stat_pipeline_bindings = (*state).stat_pipeline_bindings + (1 as int64);
         command_encoder_clear_error(state);
         return GFX_ERR_NONE;
     }
@@ -8497,8 +8800,10 @@ public int32 function command_encoder_bind_pipeline(
             0 as uint32,
             nullptr
         );
+        (*state).stat_descriptor_bindings = (*state).stat_descriptor_bindings + (1 as int64);
         ri = ri + 1;
     }
+    (*state).stat_pipeline_bindings = (*state).stat_pipeline_bindings + (1 as int64);
     command_encoder_clear_error(state);
     return GFX_ERR_NONE;
 }
@@ -8566,6 +8871,7 @@ public int32 function command_encoder_bind_group(
             0 as uint32,
             nullptr
         );
+        (*state).stat_descriptor_bindings = (*state).stat_descriptor_bindings + (1 as int64);
     }
     command_encoder_clear_error(state);
     return GFX_ERR_NONE;
@@ -8610,6 +8916,7 @@ public int32 function command_encoder_bind_vertex_buffer(
         size: (*buffer).size,
         bound: true
     };
+    (*state).stat_vertex_buffer_bindings = (*state).stat_vertex_buffer_bindings + (1 as int64);
     command_encoder_clear_error(state);
     return GFX_ERR_NONE;
 }
@@ -8653,6 +8960,7 @@ public int32 function command_encoder_bind_index_buffer(
     (*state).index_size = (*buffer).size - offset;
     (*state).index_type = index_type;
     (*state).index_bound = true;
+    (*state).stat_index_buffer_bindings = (*state).stat_index_buffer_bindings + (1 as int64);
     command_encoder_clear_error(state);
     return GFX_ERR_NONE;
 }
@@ -8767,6 +9075,7 @@ public int32 function command_encoder_push_constants(
         size,
         data_ptr
     );
+    (*state).stat_push_constant_calls = (*state).stat_push_constant_calls + (1 as int64);
     command_encoder_clear_error(state);
     return GFX_ERR_NONE;
 }
@@ -8845,6 +9154,7 @@ public int32 function command_encoder_draw(
         first_vertex,
         first_instance
     );
+    (*state).stat_draw_calls = (*state).stat_draw_calls + (1 as int64);
     command_encoder_clear_error(state);
     return GFX_ERR_NONE;
 }
@@ -8891,6 +9201,8 @@ public int32 function command_encoder_draw_indexed(
         vertex_offset,
         first_instance
     );
+    (*state).stat_draw_calls = (*state).stat_draw_calls + (1 as int64);
+    (*state).stat_indexed_draw_calls = (*state).stat_indexed_draw_calls + (1 as int64);
     command_encoder_clear_error(state);
     return GFX_ERR_NONE;
 }
@@ -8944,6 +9256,7 @@ public int32 function command_encoder_dispatch(
     }
     let vk_ext.GfxPfnCmdDispatch fn_dispatch = (*state).ext.pfn_cmd_dispatch;
     fn_dispatch((*state).cmd, group_count_x, group_count_y, group_count_z);
+    (*state).stat_dispatches = (*state).stat_dispatches + (1 as int64);
     command_encoder_clear_error(state);
     return GFX_ERR_NONE;
 }
@@ -8985,6 +9298,7 @@ int32 function command_encoder_memory_barrier(
         0 as uint32,
         nullptr
     );
+    (*state).stat_barriers = (*state).stat_barriers + (1 as int64);
     command_encoder_clear_error(state);
     return GFX_ERR_NONE;
 }
@@ -9097,6 +9411,7 @@ public int32 function command_encoder_wait(borrow mut ptr GfxCommandEncoderState
     (*state).frame_slot = (0 - 1) as int32;
     (*state).frame_image_index = (0 - 1) as int32;
     (*state).frame_generation = 0 as uint64;
+    (*state).timer_owner = nullptr;
     (*state).completed = true;
     (*state).ended = true;
     (*state).recording = false;
@@ -9168,6 +9483,7 @@ public void function command_encoder_destroy(borrow mut ptr GfxCommandEncoderSta
     (*state).frame_slot = (0 - 1) as int32;
     (*state).frame_image_index = (0 - 1) as int32;
     (*state).frame_generation = 0 as uint64;
+    (*state).timer_owner = nullptr;
     encoder_reset_tracking(state);
     command_encoder_clear_error(state);
 }
@@ -9190,6 +9506,645 @@ public int32 function command_encoder_error_kind(borrow ptr GfxCommandEncoderSta
 
 public int32 function command_encoder_error_code(borrow ptr GfxCommandEncoderState state) {
     return (*state).error_code;
+}
+
+// Snapshot of commands successfully recorded into one encoder. Counters grow
+// as each recording call succeeds and reset when the encoder is reset.
+public struct GfxRenderStatsOut {
+    public int64 render_passes;
+    public int64 draw_calls;
+    public int64 indexed_draw_calls;
+    public int64 dispatches;
+    public int64 barriers;
+    public int64 push_constant_calls;
+    public int64 pipeline_bindings;
+    public int64 descriptor_bindings;
+    public int64 vertex_buffer_bindings;
+    public int64 index_buffer_bindings;
+}
+
+public GfxRenderStatsOut function command_encoder_stats(borrow ptr GfxCommandEncoderState state) {
+    var GfxRenderStatsOut out = GfxRenderStatsOut {
+        render_passes: (*state).stat_render_passes,
+        draw_calls: (*state).stat_draw_calls,
+        indexed_draw_calls: (*state).stat_indexed_draw_calls,
+        dispatches: (*state).stat_dispatches,
+        barriers: (*state).stat_barriers,
+        push_constant_calls: (*state).stat_push_constant_calls,
+        pipeline_bindings: (*state).stat_pipeline_bindings,
+        descriptor_bindings: (*state).stat_descriptor_bindings,
+        vertex_buffer_bindings: (*state).stat_vertex_buffer_bindings,
+        index_buffer_bindings: (*state).stat_index_buffer_bindings
+    };
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// GPU timers
+// ---------------------------------------------------------------------------
+
+public struct GfxGpuTimingOut {
+    public bool available;
+    public uint64 start_ticks;
+    public uint64 end_ticks;
+    public float elapsed_ms;
+}
+
+public struct GfxGpuTimerState {
+    public ptr void device_owner;
+    public vt.VkDevice device;
+    public vk.VulkanDevice dispatch;
+    public vk_ext.GfxVkDeviceExt ext;
+    public vk_ext.GfxVkQueryPool query_pool;
+    public float timestamp_period_ns;
+    public bool alive;
+    public bool destroyed;
+    public bool pair_recorded;
+    public int32 error_kind;
+    public int32 error_code;
+}
+
+void function gpu_timer_reset(borrow mut ptr GfxGpuTimerState state) {
+    (*state).device_owner = nullptr;
+    (*state).device = nullptr;
+    (*state).dispatch = empty_device_dispatch();
+    (*state).ext = empty_device_ext();
+    (*state).query_pool = nullptr;
+    (*state).timestamp_period_ns = 0.0 as float;
+    (*state).alive = false;
+    (*state).destroyed = false;
+    (*state).pair_recorded = false;
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+void function gpu_timer_clear_error(borrow mut ptr GfxGpuTimerState state) {
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+int32 function gpu_timer_fail(borrow mut ptr GfxGpuTimerState state, int32 kind, int32 code) {
+    (*state).error_kind = kind;
+    (*state).error_code = code;
+    return kind;
+}
+
+public void function gpu_timer_init_invalid(borrow mut ptr GfxGpuTimerState state) {
+    gpu_timer_reset(state);
+    (*state).destroyed = true;
+    (*state).error_kind = GFX_ERR_INVALID_STATE;
+}
+
+public void function gpu_timer_init(
+    borrow mut ptr GfxGpuTimerState state,
+    borrow mut ptr GfxDeviceState device
+) {
+    gpu_timer_reset(state);
+    if (!device_is_valid(device)) {
+        gpu_timer_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        (*state).destroyed = true;
+        return;
+    }
+    if (!(*device).supports_timestamps ||
+        (*device).timestamp_period_ns <= (0.0 as float) ||
+        (*device).ext.pfn_create_query_pool == nullptr ||
+        (*device).ext.pfn_destroy_query_pool == nullptr ||
+        (*device).ext.pfn_cmd_reset_query_pool == nullptr ||
+        (*device).ext.pfn_cmd_write_timestamp == nullptr ||
+        (*device).ext.pfn_get_query_pool_results == nullptr) {
+        gpu_timer_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+        (*state).destroyed = true;
+        return;
+    }
+    var ptr vk_ext.GfxVkQueryPoolCreateInfo info =
+        memory.allocate<vk_ext.GfxVkQueryPoolCreateInfo>(
+            sizeof(vk_ext.GfxVkQueryPoolCreateInfo)
+        );
+    if (info == nullptr) {
+        gpu_timer_fail(state, GFX_ERR_OUT_OF_MEMORY, 0 as int32);
+        (*state).destroyed = true;
+        return;
+    }
+    info[0] = vk_ext.GfxVkQueryPoolCreateInfo {
+        sType: vk_ext.GFX_VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+        pNext: nullptr,
+        flags: 0 as uint32,
+        queryType: vk_ext.GFX_VK_QUERY_TYPE_TIMESTAMP,
+        queryCount: 2 as uint32,
+        pPipelineStatistics: nullptr
+    };
+    let vk_ext.GfxPfnCreateQueryPool fn_create = (*device).ext.pfn_create_query_pool;
+    @Nullable var vk_ext.GfxVkQueryPool pool = nullptr;
+    let int32 create_result = fn_create((*device).device, info, nullptr, &pool);
+    memory.deallocate(info);
+    if (create_result != vt.VK_SUCCESS || pool == nullptr) {
+        gpu_timer_fail(state, map_creation_error(create_result), 0 as int32);
+        (*state).destroyed = true;
+        return;
+    }
+    (*state).device_owner = (&*device) as ptr void;
+    (*state).device = (*device).device;
+    (*state).dispatch = (*device).dispatch;
+    (*state).ext = (*device).ext;
+    (*state).query_pool = pool;
+    (*state).timestamp_period_ns = (*device).timestamp_period_ns;
+    (*state).alive = true;
+    (*state).destroyed = false;
+    (*state).pair_recorded = false;
+    gpu_timer_clear_error(state);
+}
+
+public bool function gpu_timer_is_valid(borrow ptr GfxGpuTimerState state) {
+    return (*state).alive && !(*state).destroyed &&
+        (*state).query_pool != nullptr &&
+        handle_device_live((*state).device_owner, (*state).device);
+}
+
+public void function gpu_timer_destroy(borrow mut ptr GfxGpuTimerState state) {
+    if ((*state).destroyed) {
+        return;
+    }
+    (*state).destroyed = true;
+    (*state).alive = false;
+    (*state).pair_recorded = false;
+    if ((*state).query_pool != nullptr &&
+        handle_device_live((*state).device_owner, (*state).device)) {
+        let vk_ext.GfxPfnDestroyQueryPool fn_destroy = (*state).ext.pfn_destroy_query_pool;
+        if (fn_destroy != nullptr) {
+            fn_destroy((*state).device, (*state).query_pool, nullptr);
+        }
+    }
+    (*state).query_pool = nullptr;
+}
+
+public int32 function gpu_timer_error_kind(borrow ptr GfxGpuTimerState state) {
+    return (*state).error_kind;
+}
+
+public int32 function gpu_timer_error_code(borrow ptr GfxGpuTimerState state) {
+    return (*state).error_code;
+}
+
+// Reads the last completed timestamp pair without blocking. A timer that has
+// no completed pair reports available = false with no error.
+public GfxGpuTimingOut function gpu_timer_read(borrow mut ptr GfxGpuTimerState state) {
+    var GfxGpuTimingOut out = GfxGpuTimingOut {
+        available: false,
+        start_ticks: 0 as uint64,
+        end_ticks: 0 as uint64,
+        elapsed_ms: 0.0 as float
+    };
+    if (!gpu_timer_is_valid(state)) {
+        gpu_timer_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        return out;
+    }
+    if (!(*state).pair_recorded) {
+        gpu_timer_clear_error(state);
+        return out;
+    }
+    let vk_ext.GfxPfnGetQueryPoolResults fn_results =
+        (*state).ext.pfn_get_query_pool_results;
+    var ptr uint8 data = memory.allocate<uint8>((sizeof(uint64) * 2) as int);
+    if (data == nullptr) {
+        gpu_timer_fail(state, GFX_ERR_OUT_OF_MEMORY, 0 as int32);
+        return out;
+    }
+    let int32 result = fn_results(
+        (*state).device,
+        (*state).query_pool,
+        0 as uint32,
+        2 as uint32,
+        (sizeof(uint64) * 2) as uint64,
+        data as ptr void,
+        sizeof(uint64) as uint64,
+        vk_ext.GFX_VK_QUERY_RESULT_64_BIT
+    );
+    if (result == vt.VK_NOT_READY) {
+        memory.deallocate(data);
+        gpu_timer_clear_error(state);
+        return out;
+    }
+    if (result != vt.VK_SUCCESS) {
+        memory.deallocate(data);
+        gpu_timer_fail(state, map_creation_error(result), 0 as int32);
+        return out;
+    }
+    var ptr uint64 ticks = data as ptr uint64;
+    let uint64 start = ticks[0];
+    let uint64 end_ticks = ticks[1];
+    memory.deallocate(data);
+    out.available = true;
+    out.start_ticks = start;
+    out.end_ticks = end_ticks;
+    if (end_ticks >= start) {
+        let uint64 delta = end_ticks - start;
+        out.elapsed_ms = ((delta as float) * (*state).timestamp_period_ns) /
+            (1000000.0 as float);
+    }
+    gpu_timer_clear_error(state);
+    return out;
+}
+
+// Records the opening timestamp of a timed region at query index 0. The
+// encoder may hold one open timing region at a time.
+public int32 function command_encoder_start_timer(
+    borrow mut ptr GfxCommandEncoderState state,
+    borrow mut ptr GfxGpuTimerState timer
+) {
+    let int32 rec_err = command_encoder_check_recording(state);
+    if (rec_err != GFX_ERR_NONE) {
+        return rec_err;
+    }
+    if ((*state).in_render_pass) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*state).timer_owner != nullptr) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if (timer == nullptr || !gpu_timer_is_valid(timer)) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*timer).device != (*state).device ||
+        (*timer).device_owner != (*state).device_owner) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if ((*state).ext.pfn_cmd_reset_query_pool == nullptr ||
+        (*state).ext.pfn_cmd_write_timestamp == nullptr) {
+        return command_encoder_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+    }
+    let vk_ext.GfxPfnCmdResetQueryPool fn_reset = (*state).ext.pfn_cmd_reset_query_pool;
+    fn_reset((*state).cmd, (*timer).query_pool, 0 as uint32, 2 as uint32);
+    let vk_ext.GfxPfnCmdWriteTimestamp fn_write = (*state).ext.pfn_cmd_write_timestamp;
+    fn_write(
+        (*state).cmd,
+        vk_ext.GFX_VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        (*timer).query_pool,
+        0 as uint32
+    );
+    (*state).timer_owner = (&*timer) as ptr void;
+    (*timer).pair_recorded = false;
+    command_encoder_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+// Records the closing timestamp of the open timed region at query index 1.
+public int32 function command_encoder_end_timer(
+    borrow mut ptr GfxCommandEncoderState state,
+    borrow mut ptr GfxGpuTimerState timer
+) {
+    let int32 rec_err = command_encoder_check_recording(state);
+    if (rec_err != GFX_ERR_NONE) {
+        return rec_err;
+    }
+    if ((*state).in_render_pass) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if (timer == nullptr || (*state).timer_owner != ((&*timer) as ptr void)) {
+        return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*state).ext.pfn_cmd_write_timestamp == nullptr) {
+        return command_encoder_fail(state, GFX_ERR_UNSUPPORTED, 0 as int32);
+    }
+    let vk_ext.GfxPfnCmdWriteTimestamp fn_write = (*state).ext.pfn_cmd_write_timestamp;
+    fn_write(
+        (*state).cmd,
+        vk_ext.GFX_VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+        (*timer).query_pool,
+        1 as uint32
+    );
+    (*state).timer_owner = nullptr;
+    (*timer).pair_recorded = true;
+    command_encoder_clear_error(state);
+    return GFX_ERR_NONE;
+}
+
+// ---------------------------------------------------------------------------
+// Post-processing
+// ---------------------------------------------------------------------------
+
+// Full-screen triangle vertex shader (positions from gl_VertexIndex with a
+// vec2 uv output at location 0). Kept as SPIR-V words so post-process pipelines
+// need no vertex buffer or shader file.
+const uint32[168] FULLSCREEN_UV_SPIRV = [
+    0x07230203 as uint32, 0x00010500 as uint32, 0x00000000 as uint32, 0x00000020 as uint32,
+    0x00000000 as uint32, 0x00020011 as uint32, 0x00000001 as uint32, 0x0003000E as uint32,
+    0x00000000 as uint32, 0x00000001 as uint32, 0x0008000F as uint32, 0x00000000 as uint32,
+    0x00000012 as uint32, 0x6E69616D as uint32, 0x00000000 as uint32, 0x0000000F as uint32,
+    0x00000010 as uint32, 0x00000011 as uint32, 0x00040047 as uint32, 0x0000000F as uint32,
+    0x0000000B as uint32, 0x0000002A as uint32, 0x00040047 as uint32, 0x00000010 as uint32,
+    0x0000000B as uint32, 0x00000000 as uint32, 0x00040047 as uint32, 0x00000011 as uint32,
+    0x0000001E as uint32, 0x00000000 as uint32, 0x00020013 as uint32, 0x00000001 as uint32,
+    0x00040015 as uint32, 0x00000002 as uint32, 0x00000020 as uint32, 0x00000000 as uint32,
+    0x00030016 as uint32, 0x00000003 as uint32, 0x00000020 as uint32, 0x00040017 as uint32,
+    0x00000004 as uint32, 0x00000003 as uint32, 0x00000002 as uint32, 0x00040017 as uint32,
+    0x00000005 as uint32, 0x00000003 as uint32, 0x00000004 as uint32, 0x00040020 as uint32,
+    0x00000006 as uint32, 0x00000001 as uint32, 0x00000002 as uint32, 0x00040020 as uint32,
+    0x00000007 as uint32, 0x00000003 as uint32, 0x00000004 as uint32, 0x00040020 as uint32,
+    0x00000008 as uint32, 0x00000003 as uint32, 0x00000005 as uint32, 0x00030021 as uint32,
+    0x00000009 as uint32, 0x00000001 as uint32, 0x0004002B as uint32, 0x00000002 as uint32,
+    0x0000000A as uint32, 0x00000001 as uint32, 0x0004002B as uint32, 0x00000002 as uint32,
+    0x0000000B as uint32, 0x00000002 as uint32, 0x0004002B as uint32, 0x00000003 as uint32,
+    0x0000000C as uint32, 0x00000000 as uint32, 0x0004002B as uint32, 0x00000003 as uint32,
+    0x0000000D as uint32, 0x3F800000 as uint32, 0x0004002B as uint32, 0x00000003 as uint32,
+    0x0000000E as uint32, 0x40000000 as uint32, 0x0004003B as uint32, 0x00000006 as uint32,
+    0x0000000F as uint32, 0x00000001 as uint32, 0x0004003B as uint32, 0x00000008 as uint32,
+    0x00000010 as uint32, 0x00000003 as uint32, 0x0004003B as uint32, 0x00000007 as uint32,
+    0x00000011 as uint32, 0x00000003 as uint32, 0x00050036 as uint32, 0x00000001 as uint32,
+    0x00000012 as uint32, 0x00000000 as uint32, 0x00000009 as uint32, 0x000200F8 as uint32,
+    0x00000013 as uint32, 0x0004003D as uint32, 0x00000002 as uint32, 0x00000014 as uint32,
+    0x0000000F as uint32, 0x000500C4 as uint32, 0x00000002 as uint32, 0x00000015 as uint32,
+    0x00000014 as uint32, 0x0000000A as uint32, 0x000500C7 as uint32, 0x00000002 as uint32,
+    0x00000016 as uint32, 0x00000015 as uint32, 0x0000000B as uint32, 0x00040070 as uint32,
+    0x00000003 as uint32, 0x00000017 as uint32, 0x00000016 as uint32, 0x000500C7 as uint32,
+    0x00000002 as uint32, 0x00000018 as uint32, 0x00000014 as uint32, 0x0000000B as uint32,
+    0x00040070 as uint32, 0x00000003 as uint32, 0x00000019 as uint32, 0x00000018 as uint32,
+    0x00050050 as uint32, 0x00000004 as uint32, 0x0000001A as uint32, 0x00000017 as uint32,
+    0x00000019 as uint32, 0x0003003E as uint32, 0x00000011 as uint32, 0x0000001A as uint32,
+    0x00050085 as uint32, 0x00000003 as uint32, 0x0000001B as uint32, 0x00000017 as uint32,
+    0x0000000E as uint32, 0x00050085 as uint32, 0x00000003 as uint32, 0x0000001C as uint32,
+    0x00000019 as uint32, 0x0000000E as uint32, 0x00050083 as uint32, 0x00000003 as uint32,
+    0x0000001D as uint32, 0x0000001B as uint32, 0x0000000D as uint32, 0x00050083 as uint32,
+    0x00000003 as uint32, 0x0000001E as uint32, 0x0000001C as uint32, 0x0000000D as uint32,
+    0x00070050 as uint32, 0x00000005 as uint32, 0x0000001F as uint32, 0x0000001D as uint32,
+    0x0000001E as uint32, 0x0000000C as uint32, 0x0000000D as uint32, 0x0003003E as uint32,
+    0x00000010 as uint32, 0x0000001F as uint32, 0x000100FD as uint32, 0x00010038 as uint32
+];
+
+public struct GfxPostProcessState {
+    public ptr void device_owner;
+    public vt.VkDevice device;
+    public GfxPipelineState pipeline;
+    public int32 color_format;
+    public bool alive;
+    public bool destroyed;
+    public int32 error_kind;
+    public int32 error_code;
+}
+
+void function post_process_clear_error(borrow mut ptr GfxPostProcessState state) {
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+int32 function post_process_fail(borrow mut ptr GfxPostProcessState state, int32 kind, int32 code) {
+    (*state).error_kind = kind;
+    (*state).error_code = code;
+    return kind;
+}
+
+void function post_process_reset_fields(borrow mut ptr GfxPostProcessState state) {
+    (*state).device_owner = nullptr;
+    (*state).device = nullptr;
+    var ptr GfxPipelineState pipe = &(*state).pipeline;
+    pipeline_reset(&*pipe);
+    (*state).color_format = GFX_IMAGE_FORMAT_RGBA8_UNORM;
+    (*state).alive = false;
+    (*state).destroyed = false;
+    (*state).error_kind = GFX_ERR_NONE;
+    (*state).error_code = 0 as int32;
+}
+
+public void function post_process_init_invalid(borrow mut ptr GfxPostProcessState state) {
+    post_process_reset_fields(state);
+    (*state).destroyed = true;
+    (*state).error_kind = GFX_ERR_INVALID_STATE;
+}
+
+public void function post_process_init(
+    borrow mut ptr GfxPostProcessState state,
+    borrow mut ptr GfxDeviceState device,
+    borrow ptr GfxShaderState fragment_shader,
+    borrow ptr GfxPipelineLayoutState layout,
+    int32 color_format
+) {
+    post_process_reset_fields(state);
+    if (!device_is_valid(device)) {
+        post_process_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        (*state).destroyed = true;
+        return;
+    }
+    if (fragment_shader == nullptr || !shader_is_valid(fragment_shader)) {
+        post_process_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        (*state).destroyed = true;
+        return;
+    }
+    if ((*fragment_shader).stage != GFX_SHADER_STAGE_FRAGMENT) {
+        post_process_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        (*state).destroyed = true;
+        return;
+    }
+    if ((*fragment_shader).device != (*device).device ||
+        (*fragment_shader).device_owner != (&*device) as ptr void) {
+        post_process_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        (*state).destroyed = true;
+        return;
+    }
+    if (layout == nullptr || !pipeline_layout_is_valid(layout)) {
+        post_process_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+        (*state).destroyed = true;
+        return;
+    }
+    if ((*layout).device != (*device).device ||
+        (*layout).device_owner != ((&*device) as ptr void)) {
+        post_process_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        (*state).destroyed = true;
+        return;
+    }
+    if ((*layout).set_count != (1 as int32)) {
+        post_process_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        (*state).destroyed = true;
+        return;
+    }
+    if (color_format != GFX_IMAGE_FORMAT_RGBA8_UNORM &&
+        color_format != GFX_IMAGE_FORMAT_RGBA8_SRGB &&
+        color_format != GFX_IMAGE_FORMAT_BGRA8_UNORM &&
+        color_format != GFX_IMAGE_FORMAT_BGRA8_SRGB) {
+        post_process_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+        (*state).destroyed = true;
+        return;
+    }
+    // Build the full-screen vertex shader from the embedded SPIR-V words.
+    var ptr GfxShaderState vertex_shader =
+        memory.allocate<GfxShaderState>(sizeof(GfxShaderState));
+    if (vertex_shader == nullptr) {
+        post_process_fail(state, GFX_ERR_OUT_OF_MEMORY, 0 as int32);
+        (*state).destroyed = true;
+        return;
+    }
+    var uint32[168] spv_words = FULLSCREEN_UV_SPIRV;
+    var ptr uint32 spv_ptr = &spv_words[0];
+    var ptr uint8 spv_bytes = spv_ptr as ptr uint8;
+    shader_init_from_bytes(
+        &*vertex_shader,
+        device,
+        GFX_SHADER_STAGE_VERTEX,
+        spv_bytes,
+        (168 * 4) as uint64
+    );
+    if (!shader_is_valid(vertex_shader)) {
+        let int32 vs_kind = shader_error_kind(vertex_shader);
+        let int32 vs_code = shader_error_code(vertex_shader);
+        shader_destroy(&*vertex_shader);
+        memory.deallocate(vertex_shader);
+        post_process_fail(state, vs_kind, vs_code);
+        (*state).destroyed = true;
+        return;
+    }
+    var ptr GfxPipelineState pipeline_local = &(*state).pipeline;
+    var GfxPipelineDescIn desc = empty_pipeline_desc_in();
+    desc.color_format = color_format;
+    desc.depth_test = false;
+    desc.depth_write = false;
+    desc.cull_mode = GFX_CULL_MODE_NONE;
+    pipeline_init(
+        &*pipeline_local,
+        device,
+        layout,
+        &*vertex_shader,
+        fragment_shader,
+        &desc
+    );
+    shader_destroy(&*vertex_shader);
+    memory.deallocate(vertex_shader);
+    if (!pipeline_is_valid(pipeline_local)) {
+        let int32 p_kind = pipeline_error_kind(pipeline_local);
+        let int32 p_code = pipeline_error_code(pipeline_local);
+        pipeline_destroy(&*pipeline_local);
+        post_process_fail(state, p_kind, p_code);
+        (*state).destroyed = true;
+        return;
+    }
+    (*state).device_owner = (&*device) as ptr void;
+    (*state).device = (*device).device;
+    (*state).color_format = color_format;
+    (*state).alive = true;
+    (*state).destroyed = false;
+    post_process_clear_error(state);
+}
+
+public bool function post_process_is_valid(borrow ptr GfxPostProcessState state) {
+    if (!(*state).alive || (*state).destroyed) {
+        return false;
+    }
+    var ptr GfxPipelineState pipe = &(*state).pipeline;
+    if (!pipeline_is_valid(pipe)) {
+        return false;
+    }
+    return handle_device_live((*state).device_owner, (*state).device);
+}
+
+public void function post_process_destroy(borrow mut ptr GfxPostProcessState state) {
+    if ((*state).destroyed) {
+        return;
+    }
+    var ptr GfxPipelineState pipe = &(*state).pipeline;
+    pipeline_destroy(&*pipe);
+    (*state).alive = false;
+    (*state).destroyed = true;
+}
+
+public int32 function post_process_error_kind(borrow ptr GfxPostProcessState state) {
+    return (*state).error_kind;
+}
+
+public int32 function post_process_error_code(borrow ptr GfxPostProcessState state) {
+    return (*state).error_code;
+}
+
+public int32 function post_process_color_format(borrow ptr GfxPostProcessState state) {
+    return (*state).color_format;
+}
+
+// Renders one full-screen triangle into the target using the post-process
+// pipeline and descriptor set 0. The target is not cleared, must not have a
+// depth attachment, and its color format must match the pipeline's.
+public int32 function post_process_apply(
+    borrow mut ptr GfxPostProcessState state,
+    borrow mut ptr GfxCommandEncoderState encoder,
+    borrow mut ptr GfxRenderTargetState target,
+    borrow mut ptr GfxBindGroupState group
+) {
+    if (!post_process_is_valid(state)) {
+        return post_process_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    let int32 rec_err = command_encoder_check_recording(encoder);
+    if (rec_err != GFX_ERR_NONE) {
+        return post_process_fail(state, rec_err, 0 as int32);
+    }
+    if ((*encoder).in_render_pass) {
+        return post_process_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*encoder).device != (*state).device ||
+        (*encoder).device_owner != (*state).device_owner) {
+        return post_process_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if (!render_target_is_valid(target)) {
+        return post_process_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*target).device_owner != (*state).device_owner ||
+        (*target).device != (*state).device) {
+        return post_process_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if ((*target).has_depth) {
+        return post_process_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if ((*target).color_format != (*state).color_format) {
+        return post_process_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if (group == nullptr || !bind_group_is_valid(group) ||
+        !bind_group_is_complete(group)) {
+        return post_process_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
+    }
+    if ((*group).device != (*state).device ||
+        (*group).device_owner != (*state).device_owner) {
+        return post_process_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if ((*group).set_index != (0 as uint32)) {
+        return post_process_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    if ((*group).serial != (*state).pipeline.set_serials[0]) {
+        return post_process_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+    }
+    var GfxRenderPassIn desc = empty_render_pass_in();
+    desc.clear_color = false;
+    desc.clear_depth_enabled = false;
+    desc.use_depth = false;
+    command_encoder_begin_render_target_pass(encoder, target, &desc);
+    let int32 begin_err = command_encoder_error_kind(encoder);
+    if (begin_err != GFX_ERR_NONE) {
+        return post_process_fail(
+            state, begin_err, command_encoder_error_code(encoder)
+        );
+    }
+    var ptr GfxPipelineState pipeline_local = &(*state).pipeline;
+    let int32 group_err = command_encoder_bind_group(encoder, 0 as uint32, group);
+    if (group_err != GFX_ERR_NONE) {
+        let int32 group_code = command_encoder_error_code(encoder);
+        command_encoder_end_render_pass(encoder);
+        return post_process_fail(state, group_err, group_code);
+    }
+    let int32 pipe_err = command_encoder_bind_pipeline(encoder, pipeline_local);
+    if (pipe_err != GFX_ERR_NONE) {
+        let int32 pipe_code = command_encoder_error_code(encoder);
+        command_encoder_end_render_pass(encoder);
+        return post_process_fail(state, pipe_err, pipe_code);
+    }
+    let int32 draw_err = command_encoder_draw(
+        encoder, 3 as uint32, 1 as uint32, 0 as uint32, 0 as uint32
+    );
+    if (draw_err != GFX_ERR_NONE) {
+        let int32 draw_code = command_encoder_error_code(encoder);
+        command_encoder_end_render_pass(encoder);
+        return post_process_fail(state, draw_err, draw_code);
+    }
+    let int32 end_err = command_encoder_end_render_pass(encoder);
+    if (end_err != GFX_ERR_NONE) {
+        return post_process_fail(
+            state, end_err, command_encoder_error_code(encoder)
+        );
+    }
+    post_process_clear_error(state);
+    return GFX_ERR_NONE;
 }
 
 // ---------------------------------------------------------------------------

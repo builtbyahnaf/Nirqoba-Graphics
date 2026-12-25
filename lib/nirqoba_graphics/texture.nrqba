@@ -16,6 +16,7 @@ public type SamplerDesc = gfx.SamplerDesc;
 public type Sampler = gfx.Sampler;
 public type Texture = gfx.Texture;
 public type ResourceStats = gfx.ResourceStats;
+public type GpuTiming = gfx.GpuTiming;
 
 public gfx.ImageDesc function image_desc(
     int32 width,
@@ -34,6 +35,21 @@ public gfx.ImageDesc function depth_image_desc(int32 width, int32 height) {
     return gfx.depth_image_desc(width, height);
 }
 
+// CPU-side pixel conversion between 8-bit RGBA/BGRA formats or expansion of
+// UNORM 8-bit pixels into Rgba32Float. SRGB bytes are never linearised.
+public gfx.GraphicsError function convert_pixels(
+    gfx.ImageFormat src_format,
+    gfx.ImageFormat dst_format,
+    borrow ptr uint8 src,
+    borrow mut ptr uint8 dst,
+    int32 width,
+    int32 height
+) {
+    return gfx.texture_convert_pixels(
+        src_format, dst_format, src, dst, width, height
+    );
+}
+
 public int32 function texture_module_version() {
-    return 3 as int32;
+    return 4 as int32;
 }

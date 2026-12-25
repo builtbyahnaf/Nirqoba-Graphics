@@ -325,6 +325,80 @@ Boundary contracts:
 - No `Vk*` type appears in any of these public signatures. Vulkan-specific
   concepts remain confined to `nirqoba_graphics.vulkan`.
 
+## Texture utilities, post-processing, statistics, and timing handles
+
+- CPU conversion: `texture_convert_pixels(src_format, dst_format, src, dst,
+  width, height) -> GraphicsError` on the root module and
+  `convert_pixels(...)` in `nirqoba_graphics.texture`. Buffers are borrowed
+  `uint8` pointers, dimensions are in pixels, and the function performs no
+  device calls and allocates no memory.
+- Mipmaps: `Image.generate_mipmaps() -> GraphicsError` on the root `Image`
+  handle. `Image.mip_levels()` reports the chain length; `Image.readback`
+  remains base-mip only.
+- Render statistics: `RenderStats { render_passes, draw_calls,
+  indexed_draw_calls, dispatches, barriers, push_constant_calls,
+  pipeline_bindings, descriptor_bindings, vertex_buffer_bindings,
+  index_buffer_bindings }`, `empty_render_stats()`, and
+  `CommandEncoder.stats() -> RenderStats`. These are counts of commands the
+  encoder recorded without error, not GPU performance counters.
+- GPU timing: `GpuTiming { available, start_ticks, end_ticks, elapsed_ms }`,
+  `empty_gpu_timing()`, `DeviceCapabilities.supports_timestamps` and
+  `timestamp_period_ns`, `Device.create_gpu_timer() -> GpuTimer`, and
+  `GpuTimer` (`is_valid`, `last_error`, `read() -> GpuTiming`, `destroy`,
+  scope `Drop`). `CommandEncoder.start_timer(timer)` and
+  `CommandEncoder.end_timer(timer)` record one pair outside render passes.
+- Post-processing: `Device.create_post_process(fragment_shader,
+  pipeline_layout, color_format) -> PostProcess` and `PostProcess`
+  (`is_valid`, `last_error`, `color_format`, `apply(encoder, target,
+  bind_group)`, `destroy`, scope `Drop`).
+- `nirqoba_graphics.texture` (module version 4) re-exports `GpuTiming` and
+  wraps `convert_pixels`. `nirqoba_graphics.render` (module version 6)
+  re-exports `RenderStats`, `GpuTiming`, `GpuTimer`, and `PostProcess` and
+  wraps `empty_render_stats()` and `empty_gpu_timing()`.
+
+Boundary contracts:
+
+- `texture_convert_pixels` rejects null pointers, non-positive dimensions,
+  and formats outside RGBA8/BGRA8 UNORM/sRGB and `Rgba32Float` with
+  `InvalidArgument`. Same-format conversions copy texels; `Rgba32Float`
+  sources targeting another format, and sRGB sources targeting
+  `Rgba32Float`, are `Unsupported`. 8-bit conversions only copy bytes or swap
+  red and blue and never decode sRGB. `src` and `dst` must not overlap.
+- `Image.generate_mipmaps` requires a live image with `mip_levels > 1`
+  (`InvalidArgument`) in an 8-bit RGBA8/BGRA8 UNORM or sRGB format
+  (`Unsupported` otherwise) and a device with `vkCmdBlitImage`; it blocks until
+  the transfer completes and leaves the image shader-readable. Other methods
+  keep their existing base-mip behavior, and `Image.readback` does not read
+  generated upper levels.
+- `RenderStats` counters are per encoder, start at zero, advance only for
+  commands recorded without error, and never change on a failed command.
+  `stats()` remains readable after `end`, submission, and `destroy()`, and
+  returns zeroes for a handle without encoder state (for example a failed
+  creation).
+- `GpuTimer.read()` never blocks: it returns `available == false` with no
+  error until a recorded pair has been submitted and its results are ready,
+  and `available == true` with raw ticks and non-negative `elapsed_ms`
+  afterwards. Calling it on a destroyed timer returns unavailable with
+  `InvalidState`. Timers are single-use per recorded pair until started again;
+  a timer cannot be shared across devices, a second timer cannot start while
+  one is open on the encoder, and `end_timer` must name the timer that was
+  started. Pairs cannot be recorded inside a render pass or on a non-recording
+  encoder. Timestamp support must be reported by the device.
+- `PostProcess` requires a live fragment-stage shader on the same device, a
+  live pipeline layout with exactly one set layout, and an RGBA8/BGRA8
+  UNORM/sRGB color format. `apply` requires a recording encoder outside a
+  render pass, a live color-only target of the same format, and a live,
+  complete set 0 bind group whose layout serial matches the post-process
+  pipeline. `apply` records a complete target pass the caller does not end;
+  the caller ends and submits the encoder. Only a full-screen triangle with
+  the caller's fragment shader is provided; there is no blending, vertex
+  input, depth, or pixel readback implied by `apply`.
+- `nirqoba_graphics.texture` (module version 4) and
+  `nirqoba_graphics.render` (module version 6) only alias types and add
+  wrappers; `create_gpu_timer` and `create_post_process` stay on `Device`. No
+  `VkQueryPool`, `VkPipeline`, or other `Vk*` type appears in these public
+  signatures.
+
 ## Compatibility rules
 
 - Within the `0.1.x` line, existing public names and signatures are preserved

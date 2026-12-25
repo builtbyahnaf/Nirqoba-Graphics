@@ -49,6 +49,7 @@ OP_MEMBER_DECORATE = 72
 OP_COMPOSITE_CONSTRUCT = 80
 OP_COMPOSITE_EXTRACT = 81
 OP_IMAGE_SAMPLE_IMPLICIT_LOD = 87
+OP_IMAGE_SAMPLE_EXPLICIT_LOD = 88
 OP_CONVERT_U_TO_F = 112
 OP_FADD = 129
 OP_FSUB = 131
@@ -97,6 +98,9 @@ BI_VERTEX_INDEX = 42
 
 # GLSL.std.450 extended instruction numbers.
 GLSL_FMAX = 40
+
+# Image operand masks.
+IMAGE_OPERAND_LOD = 0x2
 
 
 def inst(op, *operands):
@@ -471,6 +475,75 @@ def build_texture_fragment():
     emit_load(w, sampled_t, combined, tex)
     color = b.new_id()
     w += inst(OP_IMAGE_SAMPLE_IMPLICIT_LOD, vec4_t, color, combined, uv)
+    w += inst(OP_STORE, out_color, color)
+    w += inst(OP_RETURN)
+    w += inst(OP_FUNCTION_END)
+    return b.finish(w)
+
+
+def build_explicit_lod_fragment():
+    """Fragment shader sampling a combined image sampler at a chosen LOD.
+
+    Set 0 binding 0 is a combined image sampler. Input location 0 is uv. A
+    single push-constant float at byte offset 0 supplies the LOD used by
+    `OpImageSampleExplicitLod`, so the same pipeline can probe any mip level.
+    """
+    b = Builder()
+    void_t = b.add_type(OP_TYPE_VOID)
+    uint_t = b.add_type(OP_TYPE_INT, 32, 0)
+    float_t = b.add_type(OP_TYPE_FLOAT, 32)
+    vec2_t = b.add_type(OP_TYPE_VECTOR, float_t, 2)
+    vec4_t = b.add_type(OP_TYPE_VECTOR, float_t, 4)
+    image_t = b.add_type(OP_TYPE_IMAGE, float_t, 1, 0, 0, 0, 1, 1)
+    sampled_t = b.add_type(OP_TYPE_SAMPLED_IMAGE, image_t)
+    ptr_uc_sampled = b.add_type(OP_TYPE_POINTER, SC_UNIFORM_CONSTANT, sampled_t)
+    push_t = b.add_type(OP_TYPE_STRUCT, float_t)
+    ptr_pc_push = b.add_type(OP_TYPE_POINTER, SC_PUSH_CONSTANT, push_t)
+    ptr_pc_float = b.add_type(OP_TYPE_POINTER, SC_PUSH_CONSTANT, float_t)
+    ptr_in_vec2 = b.add_type(OP_TYPE_POINTER, SC_INPUT, vec2_t)
+    ptr_out_vec4 = b.add_type(OP_TYPE_POINTER, SC_OUTPUT, vec4_t)
+    fn_t = b.add_type(OP_TYPE_FUNCTION, void_t)
+
+    c_zero_u = b.add_const(uint_t, 0)
+
+    tex = b.add_variable(ptr_uc_sampled, SC_UNIFORM_CONSTANT)
+    b.decorate(tex, DEC_DESCRIPTOR_SET, 0)
+    b.decorate(tex, DEC_BINDING, 0)
+    lod_block = b.add_variable(ptr_pc_push, SC_PUSH_CONSTANT)
+    b.decorate(push_t, DEC_BLOCK)
+    b.member_decorate(push_t, 0, DEC_OFFSET, 0)
+    in_uv = b.add_variable(ptr_in_vec2, SC_INPUT)
+    b.decorate(in_uv, DEC_LOCATION, 0)
+    out_color = b.add_variable(ptr_out_vec4, SC_OUTPUT)
+    b.decorate(out_color, DEC_LOCATION, 0)
+
+    fn_id = b.new_id()
+    b.entry_point(
+        EM_FRAGMENT, fn_id, "main", [tex, lod_block, in_uv, out_color]
+    )
+    b.execution_mode(fn_id, EXEC_ORIGIN_UPPER_LEFT)
+
+    w = []
+    w += inst(OP_FUNCTION, void_t, fn_id, 0, fn_t)
+    w += inst(OP_LABEL, b.new_id())
+    uv = b.new_id()
+    emit_load(w, vec2_t, uv, in_uv)
+    combined = b.new_id()
+    emit_load(w, sampled_t, combined, tex)
+    lod_ptr = b.new_id()
+    w += inst(OP_ACCESS_CHAIN, ptr_pc_float, lod_ptr, lod_block, c_zero_u)
+    lod = b.new_id()
+    emit_load(w, float_t, lod, lod_ptr)
+    color = b.new_id()
+    w += inst(
+        OP_IMAGE_SAMPLE_EXPLICIT_LOD,
+        vec4_t,
+        color,
+        combined,
+        uv,
+        IMAGE_OPERAND_LOD,
+        lod,
+    )
     w += inst(OP_STORE, out_color, color)
     w += inst(OP_RETURN)
     w += inst(OP_FUNCTION_END)
@@ -1179,6 +1252,7 @@ def main():
         "compute_fill.spv": build_compute_fill(),
         "compute_double.spv": build_compute_double(),
         "storage.frag.spv": build_storage_fragment(),
+        "explicit_lod.frag.spv": build_explicit_lod_fragment(),
         "unsupported_stage.spv": build_fullscreen_vertex(False, 3),
     }
     for name, words in modules.items():

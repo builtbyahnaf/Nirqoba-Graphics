@@ -44,17 +44,23 @@ passes in the compiled order on real Vulkan hardware, shares one mesh across
 a material pipeline and a sprite pipeline, and composites one target into
 another.
 
-Phase 7 validation (in progress) adds compute pipeline creation, descriptor
-setup, dispatch, synchronization, and readback on real Vulkan hardware:
-compute-stage shader loading, storage-buffer bind groups and pipeline layouts
-with compute push-constant ranges, storage buffer allocation helpers, plain
-and cached compute pipelines, the compute submodule wrappers, cross-stage and
-stale-handle rejection, compute recording outside render passes, dispatch and
-barrier validation errors, compute-to-compute and compute-to-graphics barrier
-ordering, storage-buffer readback of dispatch results, and fragment-shader
-reads of compute output. Barrier ordering is validated by observed results on
-this adapter; no Vulkan validation layers are installed, so the barrier
-access/stage masks are not layer-verified.
+Phase 7 validation adds compute pipeline creation, descriptor setup, dispatch,
+synchronization, and readback on real Vulkan hardware: compute-stage shader
+loading, storage-buffer bind groups and pipeline layouts with compute
+push-constant ranges, storage buffer allocation helpers, plain and cached
+compute pipelines, the compute submodule wrappers, cross-stage and stale-handle
+rejection, compute recording outside render passes, dispatch and barrier
+validation errors, compute-to-compute and compute-to-graphics barrier ordering,
+storage-buffer readback of dispatch results, and fragment-shader reads of
+compute output. Barrier ordering is validated by observed results on this
+adapter; no Vulkan validation layers are installed, so the barrier access/stage
+masks are not layer-verified.
+
+Phase 7 validation also covers the texture and post-processing foundations:
+CPU pixel conversion tables and error paths, GPU mipmap generation verified
+with explicit-LOD fragment probes, full-screen post-process composite,
+per-encoder render statistics, GPU timestamp timers, destroyed-handle behavior,
+and resource statistics.
 
 Shader test assets are committed SPIR-V binaries under `tests/shaders/`
 assembled by the committed Python helper `tools/make_spirv.py`; no `glslc` or
@@ -332,6 +338,47 @@ Phase 7 (`compute_pipeline.nrqba`, `compute_dispatch.nrqba`):
   baseline with monotonic cumulative counters, and late-encoder compute calls
   reporting `InvalidState` after device teardown are also asserted.
 
+Phase 7 (`texture_utilities.nrqba`):
+
+- `texture_utilities` (229 checks): module versions for `texture` (4) and
+  `render` (6); `DeviceCapabilities` timestamp fields (`supports_timestamps`,
+  positive `timestamp_period_ns`) and their agreement with `Device.info()`;
+  zeroed `empty_render_stats`/`empty_gpu_timing` and submodule snapshots; CPU
+  conversions for RGBA8 UNORM↔BGRA8 UNORM (including the submodule wrapper),
+  same-format copy, Rgba8Srgb↔Bgra8Srgb swap, same-family sRGB↔UNORM byte
+  copies, RGBA8/BGRA8 UNORM to `Rgba32Float` expansion (`byte / 255`),
+  same-format `Rgba32Float` copy, and `Unsupported`/`InvalidArgument` paths
+  (sRGB to float, float source, depth formats, unknown enums, null pointers,
+  zero and negative dimensions). On hardware a 4x4 mip-3 half-red/half-blue
+  image rejects `generate_mipmaps` on a single-level image (`InvalidArgument`)
+  and on `Rgba32Float` (`Unsupported`), generates its chain, keeps the base
+  level unchanged on readback, and is sampled by an explicit-LOD fragment
+  shader (`explicit_lod.frag.spv`): LOD 1 renders left red / right blue into an
+  8x8 target and LOD 2 renders uniform purple (r and b in 120..135, g ≤ 8,
+  a ≥ 250). `create_post_process` rejects a vertex shader as the fragment
+  stage, a layout without a set, `Rgba32Float` and `Depth32Float` color
+  formats (`InvalidArgument`), and a destroyed shader (`InvalidState`);
+  `apply` rejects a depth target, a mismatched color format, a foreign bind
+  group (`InvalidArgument`), an incomplete bind group, an active render pass,
+  and a non-recording encoder (`InvalidState`); the successful composite
+  records one render pass, one draw, one pipeline binding, and one descriptor
+  binding (exact stats tuple) and the target readback matches the half pattern.
+  Render statistics are asserted as exact ten-field tuples after each
+  successful call for a two-pass graphics encoder (bind-before-pipeline group
+  not counted until a pipeline is bound, bindings re-counted on
+  `bind_pipeline`, rebinding, indexed and plain draws, index buffer binding,
+  failed commands leaving counters unchanged, stability after submission), a
+  fresh encoder, and a compute encoder (pipeline, descriptor, push, two
+  dispatches, both barriers). GPU timer checks cover unavailable reads with no
+  pair, rejection of start/end inside a render pass, end without start, a
+  second open timer, a different timer on end (`InvalidState`), an unavailable
+  read before submission, rejection on a completed encoder, available
+  `end_ticks >= start_ticks` and non-negative `elapsed_ms` after
+  `submit_and_wait` for two independent timers, and `InvalidState` after
+  destroy. Teardown restores live/allocated/deferred counters with cumulative
+  counters monotonic. Mipmap levels 1 and 2 are only observable through the
+  explicit-LOD probe because `Image.readback` reads the base level only.
+
 Hardware note (validated Intel Iris Xe, UMA): all buffer kinds selected memory
 type index `1`, which is both `DEVICE_LOCAL` and `HOST_VISIBLE` (and coherent).
 Mapping and host access therefore use the direct path on this adapter, and the
@@ -351,8 +398,12 @@ other GPU, operating system, or Vulkan driver has been tested.
 
 - Sampler anisotropic filtering returns `Unsupported`; device feature
   enablement is not implemented yet.
-- Image upload/readback cover the base mip level only; mipmapped sampling is
-  not supported yet.
+- Image upload/readback cover the base mip level only. `Image.generate_mipmaps`
+  fills upper levels for 8-bit RGBA8/BGRA8 UNORM/sRGB images with linear blits
+  and requires `vkCmdBlitImage`; other formats report `Unsupported`, and no API
+  reads back a non-base level (tests probe them with an explicit-LOD shader).
+  CPU `texture_convert_pixels` does not decode or encode sRGB, does not read
+  `Rgba32Float` sources, and does not convert sRGB to `Rgba32Float`.
 - Pipeline and bind group limits are fixed for this release: at most 4 vertex
   bindings and 8 vertex attributes per pipeline, 8 descriptor bindings per
   bind group layout, 3 descriptor sets per pipeline layout, and 8 render
@@ -376,8 +427,15 @@ other GPU, operating system, or Vulkan driver has been tested.
   is no batching or instanced material path.
 - 2D drawing consists of the shared quad mesh and clip-space transform/tint
   push constants; there is no sprite batch, atlas, or text renderer, and no
-  alpha blending. Device feature selection, mipmaps, and post-processing are
-  not implemented yet.
+  alpha blending. Device feature selection is not implemented yet. Post-process
+  support is a single full-screen triangle pass into a color-only target with
+  the caller's fragment shader and one descriptor set; there is no built-in
+  effect chain, ping-pong helper, or blending. Render statistics describe
+  recorded commands, not GPU execution counters. GPU timers are non-blocking
+  query reads that report results only after the recorded submission has
+  completed (for example through `submit_and_wait` or `Device.wait_idle`).
+  There is no blocking read, and each recorded pair resets the pool and yields
+  one sample.
 - Buffer and image memory is one allocation per resource (no sub-allocation).
 - Deferred tracking holds at most 64 parked resources and 16 pending
   transfers; when the deferred table is full the device flushes before parking.

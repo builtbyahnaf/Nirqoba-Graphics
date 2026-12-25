@@ -83,8 +83,8 @@ public struct GfxVkPhysicalDeviceMemoryProperties {
     public GfxVkMemoryHeap[16] memoryHeaps;
 }
 
-// Prefix of `VkPhysicalDeviceLimits` through `maxColorAttachments`
-// (396 bytes). The trailing limit fields are not needed by the current
+// Prefix of `VkPhysicalDeviceLimits` through `timestampPeriod`
+// (428 bytes). The trailing limit fields are not needed by the current
 // capability snapshot.
 @repr(C)
 public struct GfxVkPhysicalDeviceLimitsPrefix {
@@ -173,9 +173,17 @@ public struct GfxVkPhysicalDeviceLimitsPrefix {
     public uint32 framebufferStencilSampleCounts;
     public uint32 framebufferNoAttachmentsSampleCounts;
     public uint32 maxColorAttachments;
+    public uint32 sampledImageColorSampleCounts;
+    public uint32 sampledImageIntegerSampleCounts;
+    public uint32 sampledImageDepthSampleCounts;
+    public uint32 sampledImageStencilSampleCounts;
+    public uint32 storageImageSampleCounts;
+    public uint32 maxSampleMaskWords;
+    public uint32 timestampComputeAndGraphics;
+    public float timestampPeriod;
 }
 
-// Prefix of `VkPhysicalDeviceProperties` through the limits prefix (692 bytes).
+// Prefix of `VkPhysicalDeviceProperties` through the limits prefix (724 bytes).
 @repr(C)
 public struct GfxVkPhysicalDevicePropertiesPrefix {
     public uint32 apiVersion;
@@ -281,6 +289,10 @@ public const int32 GFX_VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER = 44;
 public const int32 GFX_VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER = 45;
 public const int32 GFX_VK_STRUCTURE_TYPE_FENCE_CREATE_INFO = 8;
 public const int32 GFX_VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO = 31;
+public const int32 GFX_VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO = 11;
+public const int32 GFX_VK_QUERY_TYPE_TIMESTAMP = 2;
+public const uint32 GFX_VK_QUERY_RESULT_64_BIT = 0x00000001;
+public const uint32 GFX_VK_QUERY_RESULT_WAIT_BIT = 0x00000002;
 
 public const int32 GFX_VK_FORMAT_R8G8B8A8_UNORM = 37;
 public const int32 GFX_VK_FORMAT_R8G8B8A8_SRGB = 43;
@@ -361,6 +373,7 @@ public const uint32 GFX_VK_REMAINING_MIP_LEVELS = 0xFFFFFFFF;
 public const uint32 GFX_VK_QUEUE_FAMILY_IGNORED = 0xFFFFFFFF;
 
 public type GfxVkSampler = ptr void;
+public type GfxVkQueryPool = ptr void;
 
 @repr(C)
 public struct GfxVkBufferCreateInfo {
@@ -479,6 +492,24 @@ public struct GfxVkImageSubresourceLayers {
     public uint32 mipLevel;
     public uint32 baseArrayLayer;
     public uint32 layerCount;
+}
+
+@repr(C)
+public struct GfxVkImageBlit {
+    public GfxVkImageSubresourceLayers srcSubresource;
+    public GfxVkOffset3D[2] srcOffsets;
+    public GfxVkImageSubresourceLayers dstSubresource;
+    public GfxVkOffset3D[2] dstOffsets;
+}
+
+@repr(C)
+public struct GfxVkQueryPoolCreateInfo {
+    public int32 sType;
+    public ptr void pNext;
+    public uint32 flags;
+    public int32 queryType;
+    public uint32 queryCount;
+    public ptr void pPipelineStatistics;
 }
 
 @repr(C)
@@ -772,6 +803,37 @@ public type GfxPfnCmdDispatch = ptr fn(
     vt.VkCommandBuffer, uint32, uint32, uint32
 ) -> void;
 
+public type GfxPfnCmdBlitImage = ptr fn(
+    vt.VkCommandBuffer,
+    vt.VkImage,
+    int32,
+    vt.VkImage,
+    int32,
+    uint32,
+    ptr GfxVkImageBlit,
+    int32
+) -> void;
+
+public type GfxPfnCreateQueryPool = ptr fn(
+    vt.VkDevice, ptr GfxVkQueryPoolCreateInfo, ptr void, ptr GfxVkQueryPool
+) -> int32;
+
+public type GfxPfnDestroyQueryPool = ptr fn(
+    vt.VkDevice, GfxVkQueryPool, ptr void
+) -> void;
+
+public type GfxPfnCmdResetQueryPool = ptr fn(
+    vt.VkCommandBuffer, GfxVkQueryPool, uint32, uint32
+) -> void;
+
+public type GfxPfnCmdWriteTimestamp = ptr fn(
+    vt.VkCommandBuffer, uint32, GfxVkQueryPool, uint32
+) -> void;
+
+public type GfxPfnGetQueryPoolResults = ptr fn(
+    vt.VkDevice, GfxVkQueryPool, uint32, uint32, uint64, ptr void, uint64, uint32
+) -> int32;
+
 // Exact 40-byte `VkPipelineCacheCreateInfo` layout on x64:
 // sType(4) + pad(4) + pNext(8) + flags(4) + pad(4) +
 // initialDataSize(8) + pInitialData(8).
@@ -837,6 +899,12 @@ public class GfxVkDeviceExt {
     public GfxPfnCmdDrawIndexed pfn_cmd_draw_indexed;
     public GfxPfnCreateComputePipelines pfn_create_compute_pipelines;
     public GfxPfnCmdDispatch pfn_cmd_dispatch;
+    public GfxPfnCmdBlitImage pfn_cmd_blit_image;
+    public GfxPfnCreateQueryPool pfn_create_query_pool;
+    public GfxPfnDestroyQueryPool pfn_destroy_query_pool;
+    public GfxPfnCmdResetQueryPool pfn_cmd_reset_query_pool;
+    public GfxPfnCmdWriteTimestamp pfn_cmd_write_timestamp;
+    public GfxPfnGetQueryPoolResults pfn_get_query_pool_results;
 
     public static function load(vt.VkDevice dev) -> GfxVkDeviceExt {
         return GfxVkDeviceExt {
@@ -954,7 +1022,22 @@ public class GfxVkDeviceExt {
                 vk.vkGetDeviceProcAddr(dev, "vkCreateComputePipelines")
                     as GfxPfnCreateComputePipelines,
             pfn_cmd_dispatch:
-                vk.vkGetDeviceProcAddr(dev, "vkCmdDispatch") as GfxPfnCmdDispatch
+                vk.vkGetDeviceProcAddr(dev, "vkCmdDispatch") as GfxPfnCmdDispatch,
+            pfn_cmd_blit_image:
+                vk.vkGetDeviceProcAddr(dev, "vkCmdBlitImage") as GfxPfnCmdBlitImage,
+            pfn_create_query_pool:
+                vk.vkGetDeviceProcAddr(dev, "vkCreateQueryPool") as GfxPfnCreateQueryPool,
+            pfn_destroy_query_pool:
+                vk.vkGetDeviceProcAddr(dev, "vkDestroyQueryPool") as GfxPfnDestroyQueryPool,
+            pfn_cmd_reset_query_pool:
+                vk.vkGetDeviceProcAddr(dev, "vkCmdResetQueryPool")
+                    as GfxPfnCmdResetQueryPool,
+            pfn_cmd_write_timestamp:
+                vk.vkGetDeviceProcAddr(dev, "vkCmdWriteTimestamp")
+                    as GfxPfnCmdWriteTimestamp,
+            pfn_get_query_pool_results:
+                vk.vkGetDeviceProcAddr(dev, "vkGetQueryPoolResults")
+                    as GfxPfnGetQueryPoolResults
         };
     }
 }

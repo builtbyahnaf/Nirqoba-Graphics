@@ -328,6 +328,60 @@ uses its own release version, independent of the Nirqoba compiler version.
   same storage buffer into a 4x4 color target, exact storage-buffer readback,
   fragment output pixel checks, compute submodule v3 wrappers including their
   error paths, resource statistics, and teardown.
+- Phase 7 per-encoder render statistics: `RenderStats` (render passes, draw
+  calls, indexed draw calls, dispatches, barriers, push-constant calls,
+  pipeline bindings, descriptor bindings, vertex-buffer bindings, index-buffer
+  bindings), `empty_render_stats()`, and `CommandEncoder.stats()`. Counters
+  reset with the encoder and advance only for successfully recorded commands;
+  `bind_pipeline` counts one descriptor binding per set re-bound with the
+  pipeline and `bind_group` counts only when a pipeline is already bound.
+- Phase 7 CPU pixel conversion: `texture_convert_pixels(src_format, dst_format,
+  src, dst, width, height)` on the root module and `convert_pixels` in
+  `nirqoba_graphics.texture`. Supports same-format byte copies (including
+  `Rgba32Float`), RGBA8/BGRA8 channel swaps for UNORM and sRGB without sRGB
+  decoding, and UNORM RGBA8/BGRA8 to `Rgba32Float` expansion (`byte / 255`).
+  sRGB to `Rgba32Float`, `Rgba32Float` sources, depth formats, unknown formats,
+  null pointers, and non-positive dimensions are rejected with `Unsupported` or
+  `InvalidArgument`.
+- Phase 7 GPU mipmap generation: `Image.generate_mipmaps()` fills levels 1 to
+  N-1 with linear blits from the previous level and leaves the image
+  shader-readable. Implemented for 8-bit RGBA8/BGRA8 UNORM/sRGB images with
+  more than one mip level; single-level images report `InvalidArgument`, other
+  formats `Unsupported`, and destroyed images `InvalidState`. `Image.readback`
+  remains base-mip only.
+- Phase 7 GPU timing: `DeviceCapabilities.supports_timestamps` and
+  `timestamp_period_ns`; `Device.create_gpu_timer()`, `GpuTimer` (`is_valid`,
+  `last_error`, `read`, `destroy`), `GpuTiming`, `empty_gpu_timing()`, and
+  `CommandEncoder.start_timer(timer)`/`end_timer(timer)`. A timer pair is
+  recorded outside render passes on one recording encoder with a query-pool
+  reset and top-of-pipe/bottom-of-pipe timestamp writes. `read()` is
+  non-blocking: it reports `available == false` until a completed submission has
+  produced both timestamps, then returns raw ticks and elapsed milliseconds
+  derived from the timestamp period.
+- Phase 7 post-processing: `Device.create_post_process(fragment_shader,
+  pipeline_layout, color_format)` creates a `PostProcess` handle that owns an
+  embedded full-screen clip-space vertex shader (triangle with UV output) and a
+  graphics pipeline for a one-set layout and an RGBA8/BGRA8 UNORM/sRGB color
+  format. `PostProcess.apply(encoder, target, bind_group)` records a complete
+  color-only target pass that binds set 0, draws the full-screen triangle, and
+  ends the pass. Targets with depth, other color formats, destroyed handles,
+  missing or mismatched bind groups, an active pass, and non-recording encoders
+  are rejected with structured errors. The fragment shader controls output; no
+  blending or multi-pass chain is implied.
+- `tests/shaders/explicit_lod.frag.spv` added to `tools/make_spirv.py`: a
+  combined-image-sampler fragment shader that samples at a push-constant LOD
+  with `OpImageSampleExplicitLod`, used to verify non-base mip levels.
+- `nirqoba_graphics.texture` is now module version 4 (adds `GpuTiming` and
+  `convert_pixels`) and `nirqoba_graphics.render` is now module version 6 (adds
+  `RenderStats`, `GpuTiming`, `GpuTimer`, `PostProcess`, `empty_render_stats`,
+  and `empty_gpu_timing`).
+- Phase 7 texture utilities validation: `tests/texture_utilities.nrqba` runs
+  229 checks covering capability timing fields, default snapshots, CPU pixel
+  conversions and error paths, GPU mipmap generation with explicit-LOD probes
+  of levels 1 and 2 (base-level readback unchanged), post-process creation and
+  apply error paths plus a full-screen composite, exact render-stat tuples for
+  graphics and compute encoders, GPU timer lifecycle and reads, destroyed-handle
+  behavior, and teardown resource statistics.
 
 ### Fixed
 

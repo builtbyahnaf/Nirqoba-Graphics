@@ -24,6 +24,10 @@ public type GraphImageLayout = gfx.GraphImageLayout;
 public type GraphResourceDesc = gfx.GraphResourceDesc;
 public type GraphPassDesc = gfx.GraphPassDesc;
 public type GraphTransition = gfx.GraphTransition;
+public type RenderStats = gfx.RenderStats;
+public type GpuTiming = gfx.GpuTiming;
+public type GpuTimer = gfx.GpuTimer;
+public type PostProcess = gfx.PostProcess;
 
 public RenderPassDesc function default_render_pass_desc() {
     return gfx.default_render_pass_desc();
@@ -85,6 +89,16 @@ public void function graph_pass_desc_add_read(
     gfx.graph_pass_desc_add_read(desc, resource);
 }
 
+// Zeroed render statistics snapshot.
+public RenderStats function empty_render_stats() {
+    return gfx.empty_render_stats();
+}
+
+// Unavailable GPU timing snapshot.
+public GpuTiming function empty_gpu_timing() {
+    return gfx.empty_gpu_timing();
+}
+
 public int32 function render_module_version() {
-    return 5 as int32;
+    return 6 as int32;
 }
