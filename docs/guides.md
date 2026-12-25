@@ -234,6 +234,11 @@ let gfx.GraphicsError up = buffer.upload(bytes, 1024 as uint64);
 - `create_storage_buffer(&device, size)` (root or `compute` submodule) creates a
   host-visible `Storage` buffer with a size that must be a nonzero multiple of
   4. Use `Buffer.download` or `compute.readback_storage_buffer` to read results.
+- `readback_buffer_desc(size)` / `create_readback_buffer(&device, size)` create
+  an explicit `Readback` buffer: a transfer destination in coherent
+  host-visible memory intended for GPU readback copies. `kind()` reports
+  `BufferKind.Readback`, mapping and `download` work as for other host-visible
+  buffers, and the size must be non-zero.
 - Internal staging allocations are not reported in `ResourceStats`.
 
 Memory pool policy and statistics:

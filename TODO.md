@@ -18,7 +18,7 @@ missing (see `docs/limitations.md` for user-facing gaps).
   `11fdb28`
 - [x] Tests for pooling, policy, statistics, fragmentation, budget, mapping,
   and the test backend — `d88cc41`
-- [ ] Explicit readback buffer kind
+- [x] Explicit readback buffer kind
 - [ ] More image formats, format-feature discovery, and usage validation
 - [ ] Depth/stencil formats and views
 - [ ] Storage images with descriptor integration

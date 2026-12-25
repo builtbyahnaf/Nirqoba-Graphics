@@ -188,6 +188,12 @@ Phase 3 (`resources_*.nrqba`):
   host-visible buffers map/write/read byte-exact while sharing one block; the
   test backend reports defaults, zeroed stats, and `Unsupported` for policy
   changes.
+- `resources_readback.nrqba`: `readback_buffer_desc` / `create_readback_buffer`
+  create a host-visible `Readback` buffer with the expected kind, size, and
+  `ResourceStats` counts; mapped write/read and upload/download round-trip
+  byte-exact; destroyed handles report `InvalidState`; zero size is rejected
+  with `InvalidArgument` without changing live counts; the test backend
+  supports the kind with ordinary host memory.
 - `resources_buffer.nrqba`: every buffer kind allocates on the real device;
   size, alignment, memory type, and host-visible/device-local flags report
   the driver's actual memory properties; mapping, writing, reading, upload and

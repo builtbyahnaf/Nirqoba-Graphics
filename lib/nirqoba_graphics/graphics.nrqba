@@ -545,7 +545,8 @@ public enum BufferKind {
     Index,
     Uniform,
     Storage,
-    Staging
+    Staging,
+    Readback
 }
 
 public enum ImageFormat {
@@ -729,6 +730,13 @@ public BufferDesc function buffer_desc(uint64 size, BufferKind kind, bool host_v
 // readback. The size must be a non-zero multiple of four bytes.
 public BufferDesc function storage_buffer_desc(uint64 size) {
     return buffer_desc(size, BufferKind.Storage, true);
+}
+
+// Host-visible buffer intended as the destination of GPU readback copies
+// (transfer destination usage, coherent host-visible memory). The size must
+// be non-zero.
+public BufferDesc function readback_buffer_desc(uint64 size) {
+    return buffer_desc(size, BufferKind.Readback, true);
 }
 
 public ImageDesc function image_desc(
@@ -1217,6 +1225,9 @@ BufferKind function buffer_kind_from_internal(int32 value) {
     }
     if (value == internal.GFX_BUFFER_KIND_STAGING) {
         return BufferKind.Staging;
+    }
+    if (value == internal.GFX_BUFFER_KIND_READBACK) {
+        return BufferKind.Readback;
     }
     return BufferKind.Vertex;
 }
@@ -5216,6 +5227,11 @@ impl Drop for Material {
 // Creates a host-visible storage buffer of `size` bytes through the device.
 public Buffer function create_storage_buffer(borrow ptr Device device, uint64 size) {
     return (*device).create_buffer(storage_buffer_desc(size));
+}
+
+// Creates a host-visible readback buffer of `size` bytes through the device.
+public Buffer function create_readback_buffer(borrow ptr Device device, uint64 size) {
+    return (*device).create_buffer(readback_buffer_desc(size));
 }
 
 // Creates a unit quad mesh with vertex layout position_uv (stride 20 bytes:

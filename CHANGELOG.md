@@ -23,6 +23,11 @@ uses its own release version, independent of the Nirqoba compiler version.
   `Device.memory_policy()`, `set_memory_policy()`, `memory_stats()`, and
   `trim_memory()`. Policy updates are validated and apply to future blocks;
   trimming releases every empty pooled block and returns the released bytes.
+- Explicit `BufferKind.Readback` buffer kind with `readback_buffer_desc(size)`
+  and `create_readback_buffer(device, size)` helpers (and a
+  `buffer` submodule `readback_buffer_desc` re-export, buffer module version 3).
+  Readback buffers always request coherent host-visible transfer-destination
+  memory.
 
 ### Fixed
 

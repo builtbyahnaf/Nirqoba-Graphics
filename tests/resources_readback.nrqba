@@ -1,0 +1,137 @@
+import nirqoba_graphics as gfx;
+
+// Explicit readback buffer kind: descriptor helper, creation, host access,
+// accounting, validation, and test backend behavior.
+
+bool function failed_with(gfx.GraphicsError error, gfx.ErrorKind kind) {
+    return gfx.graphics_failed(error) && error.kind == kind;
+}
+
+int function check(bool condition, int failures) {
+    print(condition);
+    if (!condition) { return failures + 1; }
+    return failures;
+}
+
+int function main() {
+    var int failures = 0;
+
+    var gfx.Instance instance = gfx.Instance.create();
+    var gfx.Adapter adapter = instance.request_adapter();
+    var gfx.Device device = adapter.request_device();
+    if (!device.is_valid()) {
+        print("device-invalid");
+        return 1;
+    }
+    let gfx.ResourceStats base = device.resource_stats();
+
+    let gfx.BufferDesc rb_desc = gfx.readback_buffer_desc(1024 as uint64);
+    failures = check(rb_desc.size == (1024 as uint64), failures);
+    failures = check(rb_desc.kind == gfx.BufferKind.Readback, failures);
+    failures = check(rb_desc.host_visible, failures);
+
+    var gfx.Buffer rb = device.create_buffer(rb_desc);
+    failures = check(rb.is_valid(), failures);
+    failures = check(rb.kind() == gfx.BufferKind.Readback, failures);
+    failures = check(rb.size() == (1024 as uint64), failures);
+    failures = check(rb.is_host_visible(), failures);
+    failures = check(rb.memory_alignment() > (0 as uint64), failures);
+    failures = check(!rb.is_mapped(), failures);
+    let gfx.ResourceStats after = device.resource_stats();
+    failures = check(after.live_buffers == base.live_buffers + (1 as int64), failures);
+    failures = check(after.allocation_count == base.allocation_count + (1 as int64), failures);
+    failures = check(after.allocated_bytes >= base.allocated_bytes + (1024 as uint64), failures);
+
+    var ptr uint8 src = memory.allocate<uint8>(1024);
+    var ptr uint8 dst = memory.allocate<uint8>(1024);
+    var int i = 0;
+    while (i < 1024) {
+        src[i] = ((i * 13 + 7) % 251) as uint8;
+        dst[i] = 0 as uint8;
+        i = i + 1;
+    }
+    failures = check(gfx.graphics_failed(rb.map()) == false, failures);
+    failures = check(!gfx.graphics_failed(rb.write(0 as uint64, src, 1024 as uint64)), failures);
+    failures = check(!gfx.graphics_failed(rb.read(0 as uint64, dst, 1024 as uint64)), failures);
+    var bool same = true;
+    i = 0;
+    while (i < 1024) {
+        if (dst[i] != src[i]) { same = false; }
+        i = i + 1;
+    }
+    failures = check(same, failures);
+    rb.unmap();
+
+    i = 0;
+    while (i < 1024) { dst[i] = 0 as uint8; i = i + 1; }
+    failures = check(!gfx.graphics_failed(rb.upload(src, 1024 as uint64)), failures);
+    failures = check(!gfx.graphics_failed(rb.download(dst, 1024 as uint64)), failures);
+    same = true;
+    i = 0;
+    while (i < 1024) {
+        if (dst[i] != src[i]) { same = false; }
+        i = i + 1;
+    }
+    failures = check(same, failures);
+
+    rb.destroy();
+    failures = check(!rb.is_valid(), failures);
+    failures = check(
+        failed_with(rb.map(), gfx.ErrorKind.InvalidState),
+        failures
+    );
+    let gfx.ResourceStats freed = device.resource_stats();
+    failures = check(freed.live_buffers == base.live_buffers, failures);
+    failures = check(
+        freed.allocation_count == base.allocation_count + (1 as int64),
+        failures
+    );
+
+    var gfx.Buffer via_helper = gfx.create_readback_buffer(&device, 256 as uint64);
+    failures = check(via_helper.is_valid(), failures);
+    failures = check(via_helper.kind() == gfx.BufferKind.Readback, failures);
+    failures = check(via_helper.size() == (256 as uint64), failures);
+    failures = check(via_helper.is_host_visible(), failures);
+    via_helper.destroy();
+
+    var gfx.Buffer zero = device.create_buffer(gfx.readback_buffer_desc(0 as uint64));
+    failures = check(!zero.is_valid(), failures);
+    failures = check(
+        failed_with(zero.last_error(), gfx.ErrorKind.InvalidArgument),
+        failures
+    );
+    failures = check(zero.kind() == gfx.BufferKind.Readback, failures);
+    let gfx.ResourceStats final_stats = device.resource_stats();
+    failures = check(final_stats.live_buffers == base.live_buffers, failures);
+
+    // Test backend: no GPU memory, host-visible ordinary storage.
+    var gfx.Instance test_inst = gfx.Instance.create_with(gfx.BackendKind.Test);
+    var gfx.Adapter test_adapter = test_inst.request_adapter();
+    var gfx.Device test_dev = test_adapter.request_device();
+    var gfx.Buffer trb = test_dev.create_buffer(gfx.readback_buffer_desc(128 as uint64));
+    failures = check(trb.is_valid(), failures);
+    failures = check(trb.kind() == gfx.BufferKind.Readback, failures);
+    failures = check(trb.is_host_visible(), failures);
+    failures = check(!gfx.graphics_failed(trb.map()), failures);
+    failures = check(!gfx.graphics_failed(trb.write(0 as uint64, src, 128 as uint64)), failures);
+    failures = check(!gfx.graphics_failed(trb.read(0 as uint64, dst, 128 as uint64)), failures);
+    same = true;
+    i = 0;
+    while (i < 128) {
+        if (dst[i] != src[i]) { same = false; }
+        i = i + 1;
+    }
+    failures = check(same, failures);
+    trb.unmap();
+    trb.destroy();
+    var gfx.Buffer tzero = test_dev.create_buffer(gfx.readback_buffer_desc(0 as uint64));
+    failures = check(!tzero.is_valid(), failures);
+    failures = check(
+        failed_with(tzero.last_error(), gfx.ErrorKind.InvalidArgument),
+        failures
+    );
+
+    print("resources_readback-complete");
+    print(failures == 0);
+    return failures;
+}

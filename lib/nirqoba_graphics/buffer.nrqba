@@ -1,7 +1,7 @@
 module buffer;
 
 // nirqoba_graphics.buffer - GPU buffer allocation, mapping, and transfers.
-// Buffer kinds: vertex, index, uniform, storage, and staging.
+// Buffer kinds: vertex, index, uniform, storage, staging, and readback.
 
 import nirqoba_graphics as gfx;
 
@@ -16,6 +16,10 @@ public gfx.BufferDesc function buffer_desc(uint64 size, gfx.BufferKind kind, boo
     return gfx.buffer_desc(size, kind, host_visible);
 }
 
+public gfx.BufferDesc function readback_buffer_desc(uint64 size) {
+    return gfx.readback_buffer_desc(size);
+}
+
 public int32 function buffer_module_version() {
-    return 2 as int32;
+    return 3 as int32;
 }

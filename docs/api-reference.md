@@ -157,7 +157,7 @@ public struct Camera {
 ### Buffers, images, and samplers
 
 ```nirqoba
-public enum BufferKind { Vertex, Index, Uniform, Storage, Staging }
+public enum BufferKind { Vertex, Index, Uniform, Storage, Staging, Readback }
 public struct BufferDesc { public uint64 size; public BufferKind kind; public bool host_visible; }
 
 public enum ImageFormat {
@@ -196,6 +196,10 @@ Defaults and validation:
 - `buffer_desc(size, kind, host_visible)`: size is in bytes. `Storage` buffers
   used for compute require a nonzero size that is a multiple of 4.
   `storage_buffer_desc(size)` is `Storage`, host-visible.
+  `readback_buffer_desc(size)` is `Readback`, host-visible: a transfer
+  destination in coherent host-visible memory intended to receive GPU readback
+  copies. `Readback` buffers always request host-visible memory regardless of
+  the `host_visible` field.
 - `image_desc(width, height, mip_levels, format)`: width/height must be
   positive; mip levels 1..N where N is the full chain for the dimensions.
   `depth_image_desc(width, height)` is a single-mip `Depth32Float` image.
@@ -492,7 +496,7 @@ All root helpers are called through the root import, for example
 | Errors | `graphics_ok()`, `graphics_error(kind, code)`, `graphics_failed(error)`, `error_kind_name(kind)` |
 | Backends | `backend_info(kind)`, `resolve_backend(requested)`, `empty_capabilities()` |
 | Math | `quat_identity()`, `quat_from_axis_angle(axis, radians)`, `quat_conjugate(q)`, `quat_normalize(q)`, `quat_mul(a, b)`, `quat_rotate_vec3(q, v)`, `quat_to_mat4(q)`, `transform_identity()`, `transform_from_position(position)`, `transform_from_rotation(rotation)`, `transform_from_trs(position, rotation, scale)`, `transform_to_matrix(t)`, `transform_point(t, point)`, `transform_direction(t, direction)`, `transform_mul(parent, child)`, `mat4_ortho_vk(left, right, bottom, top, near_z, far_z)`, `camera_perspective(fov_y_radians, aspect, near_z, far_z)`, `camera_perspective_look_at(eye, target, up, fov_y_radians, aspect, near_z, far_z)`, `camera_orthographic_look_at(eye, target, up, view_height, aspect, near_z, far_z)`, `camera_view(c)`, `camera_projection(c)`, `camera_view_projection(c)`, `camera_is_valid(c)` |
-| Buffers | `buffer_desc(size, kind, host_visible)`, `storage_buffer_desc(size)`, `create_storage_buffer(device, size)` |
+| Buffers | `buffer_desc(size, kind, host_visible)`, `storage_buffer_desc(size)`, `readback_buffer_desc(size)`, `create_storage_buffer(device, size)`, `create_readback_buffer(device, size)` |
 | Images and samplers | `image_desc(width, height, mip_levels, format)`, `depth_image_desc(width, height)`, `sampler_desc(min_filter, mag_filter, address_u, address_v, address_w, anisotropy_enable, max_anisotropy)`, `default_sampler_desc()` |
 | Render targets | `default_render_target_desc()`, `render_target_desc(width, height, color_format, with_depth)` |
 | Bind group layouts | `empty_bind_group_layout_desc()`, `bind_group_layout_add_binding(desc, binding, kind, stage)` |
@@ -1230,7 +1234,7 @@ itself; everything else is reached through the root import.
 
 | Module | Aliases | Functions |
 | --- | --- | --- |
-| `buffer` | `GraphicsError`, `ErrorKind`, `BufferKind`, `BufferDesc`, `Buffer`, `ResourceStats` | `buffer_desc(size, kind, host_visible)`, `buffer_module_version()` |
+| `buffer` | `GraphicsError`, `ErrorKind`, `BufferKind`, `BufferDesc`, `Buffer`, `ResourceStats` | `buffer_desc(size, kind, host_visible)`, `readback_buffer_desc(size)`, `buffer_module_version()` |
 | `compute` | `GraphicsError`, `ErrorKind`, `BufferKind`, `BufferDesc`, `Buffer`, `ResourceStats`, `Shader`, `ShaderStage`, `DescriptorKind`, `DescriptorBindingDesc`, `BindGroupLayoutDesc`, `BindGroupLayout`, `PipelineLayout`, `BindGroup`, `PipelineCache`, `Pipeline`, `CommandEncoder` | `storage_buffer_desc(size)`, `create_storage_buffer(device, size)`, `empty_bind_group_layout_desc()`, `bind_group_layout_add_binding(desc, binding, kind, stage)`, `create_compute_pipeline(device, shader, layout)`, `create_compute_pipeline_cached(device, shader, layout, cache)`, `dispatch(encoder, x, y, z)`, `compute_barrier(encoder)`, `compute_to_graphics_barrier(encoder)`, `readback_storage_buffer(buffer, out_data, size)`, `compute_module_version()` |
 | `core` | `GraphicsError`, `ErrorKind`, `BackendKind`, `BackendInfo`, `AdapterInfo`, `DeviceCapabilities`, `DeviceInfo`, `QueueKind`, `Instance`, `Adapter`, `Device`, `Queue`, `Surface` | `create_instance()`, `create_instance_with(backend)`, `make_error(kind, code)`, `failed(error)`, `core_module_version()` |
 | `material` | `GraphicsError`, `ErrorKind`, `Material`, `MaterialParams` | `default_material_params()`, `create_material(device, params)`, `create_textured_material(device, params, pixels, byte_count, width, height, sampler)`, `material_module_version()` |

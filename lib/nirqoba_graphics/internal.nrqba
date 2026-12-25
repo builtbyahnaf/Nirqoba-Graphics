@@ -63,6 +63,7 @@ public const int32 GFX_BUFFER_KIND_INDEX = 1;
 public const int32 GFX_BUFFER_KIND_UNIFORM = 2;
 public const int32 GFX_BUFFER_KIND_STORAGE = 3;
 public const int32 GFX_BUFFER_KIND_STAGING = 4;
+public const int32 GFX_BUFFER_KIND_READBACK = 5;
 
 public const int32 GFX_IMAGE_FORMAT_RGBA8_UNORM = 0;
 public const int32 GFX_IMAGE_FORMAT_RGBA8_SRGB = 1;
@@ -4772,7 +4773,7 @@ public void function buffer_init(
         buffer_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
         return;
     }
-    if (kind < GFX_BUFFER_KIND_VERTEX || kind > GFX_BUFFER_KIND_STAGING) {
+    if (kind < GFX_BUFFER_KIND_VERTEX || kind > GFX_BUFFER_KIND_READBACK) {
         buffer_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
         return;
     }
@@ -4819,7 +4820,10 @@ public void function buffer_init(
         return;
     }
 
-    let bool want_host = host_visible || kind == GFX_BUFFER_KIND_STAGING;
+    let bool want_host =
+        host_visible ||
+        kind == GFX_BUFFER_KIND_STAGING ||
+        kind == GFX_BUFFER_KIND_READBACK;
     (*state).requested_host_visible = want_host;
     let bool want_local = !want_host;
     let uint32 usage = buffer_usage_for_kind(kind);
