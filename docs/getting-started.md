@@ -159,11 +159,14 @@ from the core checkout (adjust the compiler path to your toolchain):
 & "D:\Actual Project Files\Project Nirqoba\build\msvc-dev\bin\nirqoba.exe" test --no-warnings
 ```
 
-The committed suite contains 31 tests. Twenty-nine exercise the real Vulkan
-backend on hardware (including the test-backend, stress, fixture, and
-benchmark workloads); `imports_core_only.nrqba` and `imports_transitive.nrqba`
-check selective loading and need no GPU work. `tools/make_spirv.py` regenerates
-the committed shader fixtures; it is a test-asset generator, not a supported
+The committed suite contains 31 tests: 24 exercise the real Vulkan backend on
+hardware (lifecycle, resources, pipelines, command recording, swapchain, render
+targets, scene rendering, compute, texture utilities, reuse, benchmarks,
+fixtures, and stress), and 7 are CPU-only: the four package-import tests, the
+camera math and render-graph tests, and the deterministic `BackendKind.Test`
+suite (`test_backend.nrqba`), which validates arguments, state, and accounting
+on the CPU and never executes GPU work. `tools/make_spirv.py` regenerates the
+committed shader fixtures; it is a test-asset generator, not a supported
 shader compiler, and Python is not needed to build or run the tests.
 
 Build and run an example from its own directory. Shader paths inside the

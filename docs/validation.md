@@ -108,8 +108,9 @@ Validated toolchain and machine:
   vendor ID `0x8086`, device ID `0x46A8`, driver version `1661872`,
   1 memory heap totalling 8,445,489,152 bytes).
 - Validation layers: not installed on this machine, so validation-layer runs
-  are not claimed. The library currently creates instances with no layers
-  enabled; layer support and validation-layer runs are tracked for Phase 8.
+  are not claimed. The library creates instances with no layers enabled;
+  validation-layer runs remain a known limitation for `0.1.0` (see
+  `docs/limitations.md`).
 
 ## Commands
 
@@ -637,3 +638,17 @@ checks rather than by validation layers.
 - Shaders must be precompiled SPIR-V; there is no GLSL/HLSL compiler in the
   library or test pipeline. `tools/make_spirv.py` is a test-asset helper, not a
   supported shader compiler.
+
+## Release status (`0.1.0`)
+
+`0.1.0` is prepared as a local release candidate on Windows x64. The full
+committed suite (31 tests) passes on the validated Intel Iris Xe adapter: 24
+Vulkan-backed suites exercise real hardware, and 7 are CPU-only (4
+package-import tests, camera math, the render-graph planner, and the
+deterministic `BackendKind.Test` suite, which is CPU-side validation and
+accounting only and is never GPU evidence). Both examples build and present
+frames, the benchmark baselines above were recorded with the committed
+workload, and `docs/limitations.md` lists what is unsupported or unverified.
+Nothing has been pushed or published; the repository remains on local `main`.
+A release rerun of `nirqoba test --no-warnings` over the release sources
+reported all 31 tests `ok` with exit status 0.

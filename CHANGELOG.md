@@ -3,7 +3,13 @@
 All notable changes to Nirqoba Graphics are documented in this file. The library
 uses its own release version, independent of the Nirqoba compiler version.
 
-## [Unreleased]
+## [0.1.0] - 2026-12-25
+
+First release candidate of Nirqoba Graphics. It is validated on Windows x64
+against real Vulkan hardware (one Intel Iris Xe adapter); Linux and other
+platforms are not implemented, and no Vulkan validation-layer run has been
+performed. `docs/limitations.md` lists every unsupported or unverified area and
+`docs/validation.md` records the tests, hardware, and benchmark baselines.
 
 ### Added
 
