@@ -77,6 +77,15 @@ submission, compute dispatch, and transfers and checks its rendered and
 computed results; baseline numbers and their interpretation are recorded
 under Performance notes below.
 
+Phase 8 begins with the platform backend boundary: the Win32 surface binding
+was moved behind the private `internal/platform.nrqba` module, extension-name
+and surface-creation calls go through its helpers, and the surface lifecycle
+test (`tests/lifecycle_surface.nrqba`) plus the rest of the suite were rerun
+on real Windows x64 hardware through that boundary. Offscreen rendering and
+compute do not touch the platform module. The platform code audit and the
+requirements for an unvalidated Linux (X11/XCB/Wayland) implementation are in
+`docs/platform-support.md`; no Linux code is built or claimed.
+
 Shader test assets are committed SPIR-V binaries under `tests/shaders/`
 assembled by the committed Python helper `tools/make_spirv.py`; no `glslc` or
 `spirv-val` is required or available on the validation machine.

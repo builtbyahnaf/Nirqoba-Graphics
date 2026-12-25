@@ -4,7 +4,7 @@ import "internal/vk_ext" as vk_ext;
 import vulkan as vk;
 import swapchain;
 import vulkan_types as vt;
-import win32_vulkan as wvk;
+import "internal/platform" as platform;
 import text_codec;
 import fs;
 import list;
@@ -116,7 +116,7 @@ public struct GfxInstanceOwner {
     public vk_ext.GfxVkInstanceExt ext;
     public uint32 instance_api_version;
     public bool has_surface_extension;
-    public bool has_win32_surface_extension;
+    public bool has_native_surface_extension;
     public bool null_backend;
 }
 
@@ -716,7 +716,7 @@ void function instance_init(borrow mut ptr GfxInstanceState state, int32 request
     (*state).owner.ext = empty_instance_ext();
     (*state).owner.instance_api_version = 0 as uint32;
     (*state).owner.has_surface_extension = false;
-    (*state).owner.has_win32_surface_extension = false;
+    (*state).owner.has_native_surface_extension = false;
     (*state).owner.null_backend = false;
 
     var int32 backend = requested_backend;
@@ -744,7 +744,7 @@ void function instance_init(borrow mut ptr GfxInstanceState state, int32 request
     // Optional instance extensions. Missing surface support is not an instance
     // failure: creating a Surface later reports ExtensionUnavailable.
     var bool has_surface = false;
-    var bool has_win32_surface = false;
+    var bool has_native_surface = false;
     let vk_ext.GfxPfnEnumerateInstanceExtensionProperties fn_enum_ext =
         vk_ext.load_enumerate_instance_extensions();
     if (fn_enum_ext != nullptr) {
@@ -767,8 +767,8 @@ void function instance_init(borrow mut ptr GfxInstanceState state, int32 request
                         if (vk_ext.extension_name_equals(&ext_props[i as int], vk_ext.GFX_VK_EXT_SURFACE)) {
                             has_surface = true;
                         }
-                        if (vk_ext.extension_name_equals(&ext_props[i as int], vk_ext.GFX_VK_EXT_WIN32_SURFACE)) {
-                            has_win32_surface = true;
+                        if (vk_ext.extension_name_equals(&ext_props[i as int], platform.native_surface_extension_name())) {
+                            has_native_surface = true;
                         }
                         i = i + (1 as uint32);
                     }
@@ -778,17 +778,17 @@ void function instance_init(borrow mut ptr GfxInstanceState state, int32 request
         }
     }
     if (!has_surface) {
-        has_win32_surface = false;
+        has_native_surface = false;
     }
 
     var vt.CStr[2] enabled_exts = [
         vk_ext.GFX_VK_EXT_SURFACE as vt.CStr,
-        vk_ext.GFX_VK_EXT_WIN32_SURFACE as vt.CStr
+        platform.native_surface_extension_name() as vt.CStr
     ];
     var uint32 enabled_count = 0 as uint32;
     if (has_surface) {
         enabled_count = 1 as uint32;
-        if (has_win32_surface) {
+        if (has_native_surface) {
             enabled_count = 2 as uint32;
         }
     }
@@ -917,7 +917,7 @@ void function instance_init(borrow mut ptr GfxInstanceState state, int32 request
     (*state).owner.ext = ext;
     (*state).owner.instance_api_version = selected_version;
     (*state).owner.has_surface_extension = has_surface;
-    (*state).owner.has_win32_surface_extension = has_win32_surface;
+    (*state).owner.has_native_surface_extension = has_native_surface;
     (*state).owner.null_backend = false;
     (*state).adapter_count = filled_devices as int32;
     (*state).alive = true;
@@ -1822,18 +1822,22 @@ public void function surface_init(
         (*state).error_kind = GFX_ERR_UNSUPPORTED;
         return;
     }
+    if (!platform.platform_has_native_surfaces()) {
+        (*state).error_kind = GFX_ERR_UNSUPPORTED;
+        return;
+    }
     if (native_handle == nullptr) {
         (*state).error_kind = GFX_ERR_INVALID_ARGUMENT;
         return;
     }
     if (!(*instance).owner.has_surface_extension ||
-        !(*instance).owner.has_win32_surface_extension) {
+        !(*instance).owner.has_native_surface_extension) {
         (*state).error_kind = GFX_ERR_EXTENSION_UNAVAILABLE;
         (*state).error_code = vk_ext.GFX_VK_ERROR_EXTENSION_NOT_PRESENT;
         return;
     }
     @Nullable var vt.VkSurfaceKHR surface = nullptr;
-    let vt.VkResult result = wvk.create_win32_surface_hwnd(
+    let vt.VkResult result = platform.create_native_surface(
         (*instance).owner.instance,
         native_handle,
         &surface

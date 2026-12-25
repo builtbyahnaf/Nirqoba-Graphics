@@ -20,6 +20,7 @@ consumer module
                  v
         nirqoba_graphics.internal       private backend-neutral state + native objects
                  |
+                 +--> internal/platform  private platform boundary (window-system surface)
                  v
      lib/vulkan, lib/win32, lib/std/*   existing SDK foundations
 ```
@@ -60,8 +61,18 @@ window, or allocate GPU memory.
 memory-properties layouts, extension enumeration, feature-query structures, and
 the additional `vkGetInstanceProcAddr` entry points that the shared loader does
 not expose. Instance, device, queue, and surface dispatch still come from
-`vulkan.VulkanInstance` and `vulkan.VulkanDevice`; Win32 surface creation comes
-from `win32.vulkan`.
+`vulkan.VulkanInstance` and `vulkan.VulkanDevice`.
+
+`internal/platform.nrqba` is the platform boundary. It is the only library file
+that imports a native window-system binding (`win32_vulkan` on Windows) and the
+only place that converts an opaque `ptr void` native handle into a surface. The
+rest of the internal layer asks it for the required instance extension name,
+whether native surfaces exist on this platform, and surface creation itself;
+instance creation enables the surface extension when the instance reports it.
+Public modules never name a native window-system type. Adding a platform is a
+compile-time selection in this one module; `docs/platform-support.md` records
+the audit of platform-specific code, the Linux X11/XCB/Wayland requirements,
+and the steps for adding a platform.
 
 ## Ownership and lifetimes
 
@@ -558,11 +569,12 @@ from `win32.vulkan`.
 `BackendKind.Auto` resolves at instance creation time to the highest-priority
 compiled-in backend that can initialize. `BackendKind.Vulkan` forces Vulkan and
 fails with `BackendUnavailable` when its loader, a required instance entry
-point, or an adapter is missing. Surface extensions (`VK_KHR_surface`,
-`VK_KHR_win32_surface`) are optional at instance creation: when absent, the
-instance is still usable for offscreen work and `create_surface` reports
-`ExtensionUnavailable`. `BackendKind.Null` is a deterministic, driver-free test
-backend: its instance is valid, has zero adapters, adapter requests fail with
+point, or an adapter is missing. Surface extensions (`VK_KHR_surface` and the
+platform's native surface extension, `VK_KHR_win32_surface` on Windows) are
+optional at instance creation: when absent, the instance is still usable for
+offscreen work and `create_surface` reports `ExtensionUnavailable`.
+`BackendKind.Null` is a deterministic, driver-free test backend: its instance
+is valid, has zero adapters, adapter requests fail with
 `AdapterUnavailable`, and surface creation reports `Unsupported`.
 
 Capability queries are snapshots. A `DeviceCapabilities` value reports API

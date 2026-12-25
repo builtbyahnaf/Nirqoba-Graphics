@@ -1,0 +1,45 @@
+module platform;
+
+import vulkan_types as vt;
+import win32_vulkan as wvk;
+import "vk_ext" as vk_ext;
+
+// Private platform boundary layer for Nirqoba Graphics.
+//
+// Only this file names a native window system. The rest of the library talks
+// to the operating system through these helpers, so adding a platform means
+// adding a sibling implementation and selecting it here at compile time. No
+// public module, shared internal code, or public type names HWND, X11,
+// Wayland, or any other native window-system type.
+//
+// Validated target: Windows x64 with VK_KHR_win32_surface. Linux/X11/Wayland
+// requirements are documented in docs/platform-support.md. No Linux
+// implementation is compiled in until its window-system libraries, Vulkan
+// loader, and surface extensions are available and testable on that platform.
+
+// Whether this build can create native window surfaces at all. Offscreen
+// rendering is available on every platform.
+public bool function platform_has_native_surfaces() {
+    return true;
+}
+
+// Human-readable platform name for diagnostics and internal reporting.
+public string function platform_name() {
+    return "windows";
+}
+
+// Extension a native window surface needs in addition to VK_KHR_surface.
+public string function native_surface_extension_name() {
+    return vk_ext.GFX_VK_EXT_WIN32_SURFACE;
+}
+
+// Creates a native surface from an opaque handle. On Windows the handle is
+// the window's HWND. The caller has already checked that the instance exists,
+// that the surface extensions are enabled, and that the handle is non-null.
+public vt.VkResult function create_native_surface(
+    vt.VkInstance instance,
+    ptr void native_handle,
+    borrow mut ptr vt.VkSurfaceKHR out_surface
+) {
+    return wvk.create_win32_surface_hwnd(instance, native_handle, out_surface);
+}

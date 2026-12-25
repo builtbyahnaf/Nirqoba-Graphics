@@ -32,6 +32,16 @@ uses its own release version, independent of the Nirqoba compiler version.
   creation failures, with rollback of partially created native objects.
 - Win32 surface creation integrated through the existing `win32.vulkan`
   binding while window creation stays in `win32`.
+- Private platform boundary module (`internal/platform.nrqba`): native
+  window-system surface creation, the native surface extension name, and
+  platform capability queries are isolated behind one private module, so no
+  public module or shared internal module names a native window-system type.
+  `Instance.create_surface` keeps its opaque `ptr void` native handle and
+  reports `Unsupported` when the platform has no native-surface support.
+  New `docs/platform-support.md` documents the validated platform (Windows
+  x64), the audit of platform-specific code, the Linux X11/XCB/Wayland
+  integration requirements (not implemented or validated), and how to add a
+  platform.
 - Lifecycle tests covering enumeration, selection, device/queue creation,
   surface creation from a hidden window, invalid handles, repeated
   initialization, and idempotent teardown.

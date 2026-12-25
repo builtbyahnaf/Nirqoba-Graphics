@@ -37,7 +37,11 @@ Vulkan constants live here or in `vulkan.nrqba` only.
   designed for diagnostics.
 - Platform window handles as a required part of device creation. Window creation
   stays in `win32`; `Instance.create_surface` accepts only an opaque `ptr void`
-  native handle, and `Surface` has no window or swapchain responsibilities.
+  native handle (an `HWND` on Windows), and `Surface` has no window or swapchain
+  responsibilities. Only the private `internal/platform.nrqba` boundary
+  interprets that handle; public and other internal modules stay
+  platform-neutral. Platform support and the requirements for adding another
+  window system are documented in `docs/platform-support.md`.
 
 ## Lifecycle handles
 
