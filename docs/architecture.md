@@ -106,9 +106,16 @@ and the steps for adding a platform.
   struct through `owned ptr`, ties its lifetime to a copy of the device state
   pointer, implements `Drop` (which calls idempotent `destroy()`), and then
   releases the state allocation through CDMM.
-- Each resource owns one dedicated `VkDeviceMemory` allocation sized from the
-  driver's `VkMemoryRequirements`; there is no sub-allocation. Alignment and
-  memory-type requirements are read from the driver rather than assumed.
+- Buffer and image memory comes from an internal suballocating pool allocator
+  (`internal/allocator.nrqba`). Pools are grouped by `(memory_type_index,
+  allocation class)` where the class separates buffers from images. Each pool
+  owns large `VkDeviceMemory` blocks (8 MiB default, 64 MiB maximum, persistent
+  host mapping for host-visible memory types); resources are placed inside a
+  block with best-fit search over coalesced free ranges, honoring the driver's
+  `VkMemoryRequirements` size and alignment. Allocations at or above the
+  dedicated threshold (16 MiB) get their own block. Dedicated blocks are freed
+  immediately; pooled blocks stay resident and are reused or trimmed. Alignment
+  and memory-type requirements are read from the driver rather than assumed.
   Memory-type selection scores usable types by the requested properties:
   device-local requests require `DEVICE_LOCAL`, host-visible requests require
   `HOST_VISIBLE` and `HOST_COHERENT`. On integrated/UMA adapters a

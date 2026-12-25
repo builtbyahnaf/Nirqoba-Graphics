@@ -1,0 +1,1367 @@
+module allocator;
+
+import vulkan_types as vt;
+import "internal/vk_ext" as vk_ext;
+
+// Private suballocating GPU memory manager for Nirqoba Graphics.
+//
+// The allocator owns a set of VkDeviceMemory blocks grouped by memory type
+// index and allocation class (linear buffers versus optimal images, which are
+// kept apart so bufferImageGranularity can never be violated). Resources are
+// placed inside blocks with proper alignment; free ranges are coalesced and
+// reused, and resources larger than the dedicated threshold (or too large for a
+// pooled block) receive a dedicated block that is released as soon as it is
+// freed. The allocator also tracks live, peak, committed, and fragmentation
+// statistics and enforces an optional soft budget.
+//
+// Nothing in this module is public API of nirqoba_graphics.
+
+extern "C" __cdecl ptr void function malloc(uint64 size);
+extern "C" __cdecl void function free(ptr void p);
+
+void function alloc_copy_bytes(borrow mut ptr uint8 dst, borrow ptr uint8 src, uint64 count) {
+    var uint64 i = 0 as uint64;
+    while (i < count) {
+        dst[i as int] = src[i as int];
+        i = i + (1 as uint64);
+    }
+}
+
+public const int32 GFX_ALLOC_CLASS_BUFFER = 0;
+public const int32 GFX_ALLOC_CLASS_IMAGE = 1;
+
+public const int32 GFX_ALLOC_TAG_BUFFER = 1;
+public const int32 GFX_ALLOC_TAG_IMAGE = 2;
+public const int32 GFX_ALLOC_TAG_STAGING = 3;
+
+public const uint32 GFX_ALLOC_POLICY_ALLOW_GROWTH = 0x00000001;
+public const uint32 GFX_ALLOC_POLICY_KEEP_EMPTY_BLOCKS = 0x00000002;
+public const uint32 GFX_ALLOC_POLICY_USE_HEAP_BUDGET = 0x00000004;
+
+public const uint64 GFX_ALLOC_DEFAULT_BLOCK_BYTES = 8 as uint64 * 1024 as uint64 * 1024 as uint64;
+public const uint64 GFX_ALLOC_DEFAULT_MAX_BLOCK_BYTES = 64 as uint64 * 1024 as uint64 * 1024 as uint64;
+public const uint64 GFX_ALLOC_DEFAULT_DEDICATED_THRESHOLD = 16 as uint64 * 1024 as uint64 * 1024 as uint64;
+public const uint64 GFX_ALLOC_MIN_ALIGNMENT = 16 as uint64;
+public const uint64 GFX_ALLOC_PAGE_BYTES = 4096 as uint64;
+
+public struct GfxAllocPolicy {
+    public uint64 block_bytes;
+    public uint64 max_block_bytes;
+    public uint64 dedicated_threshold;
+    public uint32 flags;
+    public uint64 budget_bytes;
+    public int32 max_empty_blocks;
+}
+
+public struct GfxPoolBlock {
+    public vt.VkDeviceMemory memory;
+    public uint64 size;
+    public int32 memory_type_index;
+    public uint32 flags;
+    public int32 alloc_class;
+    public int32 dedicated;
+    public int32 alive;
+    public ptr void mapped;
+    public uint64 live_reserved;
+    public int64 live_allocations;
+    public int64 total_allocations;
+}
+
+public struct GfxFreeRange {
+    public int32 block;
+    public uint64 offset;
+    public uint64 size;
+    public int32 alive;
+}
+
+public struct GfxAllocSlot {
+    public int32 block;
+    public uint64 offset;
+    public uint64 reserved;
+    public uint64 requested;
+    public int32 alive;
+    public int32 next_free;
+    public int32 tag;
+    public ptr void mapped_ptr;
+}
+
+// Result of one allocation request. `handle` is the allocator token used to
+// free the suballocation; it is negative when the request failed.
+public struct GfxAllocResult {
+    public int64 handle;
+    public int32 block;
+    public uint64 offset;
+    public uint64 reserved;
+    public uint64 requested;
+    public ptr void mapped;
+    public vt.VkDeviceMemory memory;
+    public int32 error_kind;
+    public int32 error_code;
+}
+
+public struct GfxAllocatorStatsOut {
+    public uint64 committed_bytes;
+    public uint64 live_bytes;
+    public uint64 live_reserved_bytes;
+    public uint64 peak_live_bytes;
+    public uint64 peak_reserved_bytes;
+    public uint64 peak_committed_bytes;
+    public uint64 cumulative_block_bytes;
+    public uint64 free_bytes;
+    public uint64 largest_free_block;
+    public uint32 fragmentation_permille;
+    public int32 block_count;
+    public int32 dedicated_block_count;
+    public int64 live_allocations;
+    public int64 pooled_allocations_live;
+    public int64 dedicated_allocations_live;
+    public int64 total_allocations;
+    public int64 total_frees;
+    public int64 total_blocks_created;
+    public int64 total_blocks_destroyed;
+    public int64 total_pooled_allocations;
+    public int64 total_dedicated_allocations;
+    public int64 reuse_hits;
+    public int64 failed_allocations;
+    public int64 budget_rejections;
+    public uint64 budget_bytes;
+    public uint64 heap_bytes;
+}
+
+public struct GfxAllocator {
+    public vt.VkDevice device;
+    public vk_ext.GfxPfnAllocateMemory fn_alloc;
+    public vk_ext.GfxPfnFreeMemory fn_free;
+    public vk_ext.GfxPfnMapMemory fn_map;
+    public vk_ext.GfxPfnUnmapMemory fn_unmap;
+    public ptr void memory_properties;
+    public GfxAllocPolicy policy;
+    public ptr void blocks;
+    public int32 block_count;
+    public int32 block_capacity;
+    public ptr void ranges;
+    public int32 range_count;
+    public int32 range_capacity;
+    public ptr void slots;
+    public int32 slot_count;
+    public int32 slot_capacity;
+    public int32 free_slot_head;
+    public bool initialized;
+    public uint64 live_requested_bytes;
+    public uint64 live_reserved_bytes;
+    public uint64 committed_bytes;
+    public uint64 peak_live_requested_bytes;
+    public uint64 peak_live_reserved_bytes;
+    public uint64 peak_committed_bytes;
+    public uint64 cumulative_block_bytes;
+    public int64 live_allocations;
+    public int64 pooled_allocations_live;
+    public int64 dedicated_allocations_live;
+    public int64 total_allocations;
+    public int64 total_frees;
+    public int64 total_blocks_created;
+    public int64 total_blocks_destroyed;
+    public int64 total_pooled_allocations;
+    public int64 total_dedicated_allocations;
+    public int64 reuse_hits;
+    public int64 failed_allocations;
+    public int64 budget_rejections;
+    public int32 last_error_kind;
+    public int32 last_error_code;
+}
+
+public GfxAllocPolicy function allocator_default_policy() {
+    return GfxAllocPolicy {
+        block_bytes: GFX_ALLOC_DEFAULT_BLOCK_BYTES,
+        max_block_bytes: GFX_ALLOC_DEFAULT_MAX_BLOCK_BYTES,
+        dedicated_threshold: GFX_ALLOC_DEFAULT_DEDICATED_THRESHOLD,
+        flags: GFX_ALLOC_POLICY_ALLOW_GROWTH |
+            GFX_ALLOC_POLICY_KEEP_EMPTY_BLOCKS |
+            GFX_ALLOC_POLICY_USE_HEAP_BUDGET,
+        budget_bytes: 0 as uint64,
+        max_empty_blocks: 1 as int32
+    };
+}
+
+GfxAllocPolicy function allocator_sanitize_policy(GfxAllocPolicy raw) {
+    var GfxAllocPolicy p = raw;
+    if (p.block_bytes == (0 as uint64)) {
+        p.block_bytes = GFX_ALLOC_DEFAULT_BLOCK_BYTES;
+    }
+    if (p.block_bytes < GFX_ALLOC_PAGE_BYTES) {
+        p.block_bytes = GFX_ALLOC_PAGE_BYTES;
+    }
+    if (p.max_block_bytes == (0 as uint64)) {
+        p.max_block_bytes = GFX_ALLOC_DEFAULT_MAX_BLOCK_BYTES;
+    }
+    if (p.max_block_bytes < p.block_bytes) {
+        p.max_block_bytes = p.block_bytes;
+    }
+    if (p.dedicated_threshold == (0 as uint64)) {
+        p.dedicated_threshold = GFX_ALLOC_DEFAULT_DEDICATED_THRESHOLD;
+    }
+    if (p.max_empty_blocks < (0 as int32)) {
+        p.max_empty_blocks = 0 as int32;
+    }
+    return p;
+}
+
+public GfxAllocator function empty_allocator() {
+    return GfxAllocator {
+        device: nullptr,
+        fn_alloc: nullptr,
+        fn_free: nullptr,
+        fn_map: nullptr,
+        fn_unmap: nullptr,
+        memory_properties: nullptr,
+        policy: allocator_default_policy(),
+        blocks: nullptr,
+        block_count: 0 as int32,
+        block_capacity: 0 as int32,
+        ranges: nullptr,
+        range_count: 0 as int32,
+        range_capacity: 0 as int32,
+        slots: nullptr,
+        slot_count: 0 as int32,
+        slot_capacity: 0 as int32,
+        free_slot_head: (0 - 1) as int32,
+        initialized: false,
+        live_requested_bytes: 0 as uint64,
+        live_reserved_bytes: 0 as uint64,
+        committed_bytes: 0 as uint64,
+        peak_live_requested_bytes: 0 as uint64,
+        peak_live_reserved_bytes: 0 as uint64,
+        peak_committed_bytes: 0 as uint64,
+        cumulative_block_bytes: 0 as uint64,
+        live_allocations: 0 as int64,
+        pooled_allocations_live: 0 as int64,
+        dedicated_allocations_live: 0 as int64,
+        total_allocations: 0 as int64,
+        total_frees: 0 as int64,
+        total_blocks_created: 0 as int64,
+        total_blocks_destroyed: 0 as int64,
+        total_pooled_allocations: 0 as int64,
+        total_dedicated_allocations: 0 as int64,
+        reuse_hits: 0 as int64,
+        failed_allocations: 0 as int64,
+        budget_rejections: 0 as int64,
+        last_error_kind: 0 as int32,
+        last_error_code: 0 as int32
+    };
+}
+
+public void function allocator_init(
+    borrow mut ptr GfxAllocator a,
+    vt.VkDevice device,
+    borrow ptr vk_ext.GfxVkDeviceExt ext,
+    ptr void memory_properties,
+    GfxAllocPolicy policy
+) {
+    (*a).device = device;
+    (*a).fn_alloc = (*ext).pfn_allocate_memory;
+    (*a).fn_free = (*ext).pfn_free_memory;
+    (*a).fn_map = (*ext).pfn_map_memory;
+    (*a).fn_unmap = (*ext).pfn_unmap_memory;
+    (*a).memory_properties = memory_properties;
+    (*a).policy = allocator_sanitize_policy(policy);
+    (*a).blocks = nullptr;
+    (*a).block_count = 0 as int32;
+    (*a).block_capacity = 0 as int32;
+    (*a).ranges = nullptr;
+    (*a).range_count = 0 as int32;
+    (*a).range_capacity = 0 as int32;
+    (*a).slots = nullptr;
+    (*a).slot_count = 0 as int32;
+    (*a).slot_capacity = 0 as int32;
+    (*a).free_slot_head = (0 - 1) as int32;
+    (*a).initialized = true;
+    (*a).live_requested_bytes = 0 as uint64;
+    (*a).live_reserved_bytes = 0 as uint64;
+    (*a).committed_bytes = 0 as uint64;
+    (*a).peak_live_requested_bytes = 0 as uint64;
+    (*a).peak_live_reserved_bytes = 0 as uint64;
+    (*a).peak_committed_bytes = 0 as uint64;
+    (*a).cumulative_block_bytes = 0 as uint64;
+    (*a).live_allocations = 0 as int64;
+    (*a).pooled_allocations_live = 0 as int64;
+    (*a).dedicated_allocations_live = 0 as int64;
+    (*a).total_allocations = 0 as int64;
+    (*a).total_frees = 0 as int64;
+    (*a).total_blocks_created = 0 as int64;
+    (*a).total_blocks_destroyed = 0 as int64;
+    (*a).total_pooled_allocations = 0 as int64;
+    (*a).total_dedicated_allocations = 0 as int64;
+    (*a).reuse_hits = 0 as int64;
+    (*a).failed_allocations = 0 as int64;
+    (*a).budget_rejections = 0 as int64;
+    (*a).last_error_kind = 0 as int32;
+    (*a).last_error_code = 0 as int32;
+}
+
+uint64 function alloc_align_up(uint64 value, uint64 alignment) {
+    var uint64 align = alignment;
+    if (align < GFX_ALLOC_MIN_ALIGNMENT) {
+        align = GFX_ALLOC_MIN_ALIGNMENT;
+    }
+    let uint64 rem = value % align;
+    if (rem == (0 as uint64)) {
+        return value;
+    }
+    return value + (align - rem);
+}
+
+bool function ensure_block_capacity(borrow mut ptr GfxAllocator a) {
+    if ((*a).block_count < (*a).block_capacity) {
+        return true;
+    }
+    var int32 new_cap = (*a).block_capacity * (2 as int32);
+    if (new_cap < (8 as int32)) {
+        new_cap = 8 as int32;
+    }
+    var uint64 bytes = (new_cap as uint64) * (sizeof(GfxPoolBlock) as uint64);
+    var ptr void raw = malloc(bytes);
+    if (raw == nullptr) {
+        return false;
+    }
+    var ptr GfxPoolBlock fresh = raw as ptr GfxPoolBlock;
+    if ((*a).blocks != nullptr && (*a).block_count > (0 as int32)) {
+        var ptr uint8 dst = fresh as ptr uint8;
+        var ptr GfxPoolBlock old_ptr = (*a).blocks as ptr GfxPoolBlock;
+        var ptr uint8 src = old_ptr as ptr uint8;
+        alloc_copy_bytes(dst, src, ((*a).block_count as uint64) * (sizeof(GfxPoolBlock) as uint64));
+        free(old_ptr as ptr void);
+    }
+    var int i = (*a).block_count as int;
+    while (i < (new_cap as int)) {
+        fresh[i].memory = nullptr;
+        fresh[i].size = 0 as uint64;
+        fresh[i].memory_type_index = (0 - 1) as int32;
+        fresh[i].flags = 0 as uint32;
+        fresh[i].alloc_class = 0 as int32;
+        fresh[i].dedicated = 0 as int32;
+        fresh[i].alive = 0 as int32;
+        fresh[i].mapped = nullptr;
+        fresh[i].live_reserved = 0 as uint64;
+        fresh[i].live_allocations = 0 as int64;
+        fresh[i].total_allocations = 0 as int64;
+        i = i + 1;
+    }
+    (*a).blocks = fresh as ptr void;
+    (*a).block_capacity = new_cap;
+    return true;
+}
+
+bool function ensure_range_capacity(borrow mut ptr GfxAllocator a) {
+    if ((*a).range_count < (*a).range_capacity) {
+        return true;
+    }
+    var int32 new_cap = (*a).range_capacity * (2 as int32);
+    if (new_cap < (16 as int32)) {
+        new_cap = 16 as int32;
+    }
+    var uint64 bytes = (new_cap as uint64) * (sizeof(GfxFreeRange) as uint64);
+    var ptr void raw = malloc(bytes);
+    if (raw == nullptr) {
+        return false;
+    }
+    var ptr GfxFreeRange fresh = raw as ptr GfxFreeRange;
+    if ((*a).ranges != nullptr && (*a).range_count > (0 as int32)) {
+        var ptr uint8 dst = fresh as ptr uint8;
+        var ptr GfxFreeRange old_ptr = (*a).ranges as ptr GfxFreeRange;
+        var ptr uint8 src = old_ptr as ptr uint8;
+        alloc_copy_bytes(dst, src, ((*a).range_count as uint64) * (sizeof(GfxFreeRange) as uint64));
+        free(old_ptr as ptr void);
+    }
+    (*a).ranges = fresh as ptr void;
+    (*a).range_capacity = new_cap;
+    return true;
+}
+
+bool function ensure_slot_capacity(borrow mut ptr GfxAllocator a) {
+    if ((*a).slot_count < (*a).slot_capacity) {
+        return true;
+    }
+    var int32 new_cap = (*a).slot_capacity * (2 as int32);
+    if (new_cap < (32 as int32)) {
+        new_cap = 32 as int32;
+    }
+    var uint64 bytes = (new_cap as uint64) * (sizeof(GfxAllocSlot) as uint64);
+    var ptr void raw = malloc(bytes);
+    if (raw == nullptr) {
+        return false;
+    }
+    var ptr GfxAllocSlot fresh = raw as ptr GfxAllocSlot;
+    if ((*a).slots != nullptr && (*a).slot_count > (0 as int32)) {
+        var ptr uint8 dst = fresh as ptr uint8;
+        var ptr GfxAllocSlot old_ptr = (*a).slots as ptr GfxAllocSlot;
+        var ptr uint8 src = old_ptr as ptr uint8;
+        alloc_copy_bytes(dst, src, ((*a).slot_count as uint64) * (sizeof(GfxAllocSlot) as uint64));
+        free(old_ptr as ptr void);
+    }
+    var int i = (*a).slot_count as int;
+    while (i < (new_cap as int)) {
+        fresh[i].block = (0 - 1) as int32;
+        fresh[i].offset = 0 as uint64;
+        fresh[i].reserved = 0 as uint64;
+        fresh[i].requested = 0 as uint64;
+        fresh[i].alive = 0 as int32;
+        fresh[i].next_free = (0 - 1) as int32;
+        fresh[i].tag = 0 as int32;
+        fresh[i].mapped_ptr = nullptr;
+        i = i + 1;
+    }
+    (*a).slots = fresh as ptr void;
+    (*a).slot_capacity = new_cap;
+    return true;
+}
+
+void function range_add(
+    borrow mut ptr GfxAllocator a,
+    int32 block,
+    uint64 offset,
+    uint64 size
+) {
+    if (size == (0 as uint64)) {
+        return;
+    }
+    if (!ensure_range_capacity(a)) {
+        return;
+    }
+    var ptr GfxFreeRange ranges = (*a).ranges as ptr GfxFreeRange;
+    var int idx = (*a).range_count as int;
+    ranges[idx].block = block;
+    ranges[idx].offset = offset;
+    ranges[idx].size = size;
+    ranges[idx].alive = 1 as int32;
+    (*a).range_count = (*a).range_count + (1 as int32);
+}
+
+void function range_remove_at(borrow mut ptr GfxAllocator a, int index) {
+    var ptr GfxFreeRange ranges = (*a).ranges as ptr GfxFreeRange;
+    let int32 last = (*a).range_count - (1 as int32);
+    if (index < (last as int)) {
+        var int li = last as int;
+        ranges[index].block = ranges[li].block;
+        ranges[index].offset = ranges[li].offset;
+        ranges[index].size = ranges[li].size;
+        ranges[index].alive = ranges[li].alive;
+    }
+    (*a).range_count = last;
+}
+
+void function range_remove_block(borrow mut ptr GfxAllocator a, int32 block) {
+    var ptr GfxFreeRange ranges = (*a).ranges as ptr GfxFreeRange;
+    var int i = 0;
+    while (i < ((*a).range_count as int)) {
+        if (ranges[i].block == block) {
+            range_remove_at(a, i);
+        } else {
+            i = i + 1;
+        }
+    }
+}
+
+// Inserts a free range and coalesces it with any adjacent free ranges in the
+// same block. The ranges array is unordered; coalescing scans the block's
+// ranges until no merge is possible.
+void function range_add_coalesced(
+    borrow mut ptr GfxAllocator a,
+    int32 block,
+    uint64 offset,
+    uint64 size
+) {
+    var uint64 lo = offset;
+    var uint64 hi = offset + size;
+    var ptr GfxFreeRange ranges = (*a).ranges as ptr GfxFreeRange;
+    var int i = 0;
+    while (i < ((*a).range_count as int)) {
+        if (ranges[i].block == block && ranges[i].alive != (0 as int32)) {
+            let uint64 rlo = ranges[i].offset;
+            let uint64 rhi = rlo + ranges[i].size;
+            if (rhi == lo || rlo == hi) {
+                if (rlo < lo) {
+                    lo = rlo;
+                }
+                if (rhi > hi) {
+                    hi = rhi;
+                }
+                range_remove_at(a, i);
+                i = 0;
+            } else {
+                i = i + 1;
+            }
+        } else {
+            i = i + 1;
+        }
+    }
+    range_add(a, block, lo, hi - lo);
+}
+
+uint64 function heap_size_for_type(borrow ptr GfxAllocator a, int32 memory_type_index) {
+    if ((*a).memory_properties == nullptr || memory_type_index < (0 as int32)) {
+        return 0 as uint64;
+    }
+    var ptr vk_ext.GfxVkPhysicalDeviceMemoryProperties props =
+        (*a).memory_properties as ptr vk_ext.GfxVkPhysicalDeviceMemoryProperties;
+    let uint32 count = (*props).memoryTypeCount;
+    if (memory_type_index >= (count as int32)) {
+        return 0 as uint64;
+    }
+    let uint32 heap = (*props).memoryTypes[memory_type_index as int].heapIndex;
+    if (heap >= (*props).memoryHeapCount || heap >= (16 as uint32)) {
+        return 0 as uint64;
+    }
+    return (*props).memoryHeaps[heap as int].size;
+}
+
+uint64 function allocator_effective_budget(borrow ptr GfxAllocator a, int32 memory_type_index) {
+    let uint64 heap = heap_size_for_type(a, memory_type_index);
+    var uint64 limit = heap;
+    if ((*a).policy.budget_bytes > (0 as uint64)) {
+        if (limit == (0 as uint64) || (*a).policy.budget_bytes < limit) {
+            limit = (*a).policy.budget_bytes;
+        }
+    }
+    let uint32 pflags = (*a).policy.flags;
+    if ((pflags & GFX_ALLOC_POLICY_USE_HEAP_BUDGET) == (0 as uint32)) {
+        if ((*a).policy.budget_bytes > (0 as uint64)) {
+            limit = (*a).policy.budget_bytes;
+        } else {
+            limit = 0 as uint64;
+        }
+    }
+    return limit;
+}
+
+int32 function find_fitting_block(
+    borrow ptr GfxAllocator a,
+    int32 memory_type_index,
+    int32 alloc_class,
+    uint64 alignment,
+    uint64 reserved,
+    borrow mut ptr uint64 out_offset
+) {
+    var int32 best_block = (0 - 1) as int32;
+    var uint64 best_offset = 0 as uint64;
+    var uint64 best_slack = 0 as uint64;
+    var bool found = false;
+    var ptr GfxFreeRange ranges = (*a).ranges as ptr GfxFreeRange;
+    var ptr GfxPoolBlock blocks = (*a).blocks as ptr GfxPoolBlock;
+    var int i = 0;
+    while (i < ((*a).range_count as int)) {
+        let int32 rb = ranges[i].block;
+        if (rb >= (0 as int32) && rb < (*a).block_count &&
+            ranges[i].alive != (0 as int32)) {
+            let int bi = rb as int;
+            let bool same_pool =
+                blocks[bi].alive != (0 as int32) &&
+                blocks[bi].dedicated == (0 as int32) &&
+                blocks[bi].memory_type_index == memory_type_index &&
+                blocks[bi].alloc_class == alloc_class;
+            if (same_pool) {
+                let uint64 rlo = ranges[i].offset;
+                let uint64 rhi = rlo + ranges[i].size;
+                let uint64 aligned = alloc_align_up(rlo, alignment);
+                if (aligned >= rlo && aligned + reserved >= aligned &&
+                    aligned + reserved <= rhi) {
+                    let uint64 floor_size = (aligned - rlo) + reserved;
+                    let uint64 slack = ranges[i].size - floor_size;
+                    if (!found || slack < best_slack) {
+                        found = true;
+                        best_slack = slack;
+                        best_block = rb;
+                        best_offset = aligned;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if (found) {
+        out_offset[0] = best_offset;
+    }
+    return best_block;
+}
+
+int32 function block_create(
+    borrow mut ptr GfxAllocator a,
+    int32 memory_type_index,
+    int32 alloc_class,
+    uint64 block_size,
+    int32 dedicated
+) {
+    if (a.fn_alloc == nullptr) {
+        (*a).last_error_kind = 1 as int32;
+        return (0 - 1) as int32;
+    }
+    var ptr vk_ext.GfxVkPhysicalDeviceMemoryProperties bprops =
+        (*a).memory_properties as ptr vk_ext.GfxVkPhysicalDeviceMemoryProperties;
+    var uint32 type_count = 0 as uint32;
+    if (bprops != nullptr) {
+        type_count = (*bprops).memoryTypeCount;
+    }
+    if (memory_type_index < (0 as int32) || memory_type_index >= (type_count as int32)) {
+        (*a).last_error_kind = 6 as int32;
+        return (0 - 1) as int32;
+    }
+    var ptr vk_ext.GfxVkMemoryAllocateInfo minfo =
+        memory.allocate<vk_ext.GfxVkMemoryAllocateInfo>(sizeof(vk_ext.GfxVkMemoryAllocateInfo));
+    if (minfo == nullptr) {
+        (*a).last_error_kind = 5 as int32;
+        return (0 - 1) as int32;
+    }
+    minfo[0] = vk_ext.GfxVkMemoryAllocateInfo {
+        sType: vk_ext.GFX_VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        pNext: nullptr,
+        allocationSize: block_size,
+        memoryTypeIndex: memory_type_index as uint32
+    };
+    @Nullable var vt.VkDeviceMemory memory_handle = nullptr;
+    let int32 alloc_result = a.fn_alloc((*a).device, minfo, nullptr, &memory_handle);
+    memory.deallocate(minfo);
+    if (alloc_result != vt.VK_SUCCESS || memory_handle == nullptr) {
+        if (alloc_result == vk_ext.GFX_VK_ERROR_DEVICE_LOST) {
+            (*a).last_error_kind = 10 as int32;
+        } else if (alloc_result == vk_ext.GFX_VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+            alloc_result == vk_ext.GFX_VK_ERROR_OUT_OF_HOST_MEMORY) {
+            (*a).last_error_kind = 5 as int32;
+        } else {
+            (*a).last_error_kind = 5 as int32;
+        }
+        (*a).last_error_code = alloc_result;
+        return (0 - 1) as int32;
+    }
+    let uint32 flags = (*bprops).memoryTypes[memory_type_index as int].propertyFlags;
+    @Nullable var ptr void mapped = nullptr;
+    let bool host_visible = (flags & vk_ext.GFX_VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != (0 as uint32);
+    if (host_visible && a.fn_map != nullptr) {
+        let int32 map_result = a.fn_map(
+            (*a).device, memory_handle, 0 as uint64, block_size, 0 as uint32, (&mapped) as ptr void
+        );
+        if (map_result != vt.VK_SUCCESS || mapped == nullptr) {
+            a.fn_free((*a).device, memory_handle, nullptr);
+            (*a).last_error_kind = 5 as int32;
+            (*a).last_error_code = map_result;
+            return (0 - 1) as int32;
+        }
+    }
+    if (!ensure_block_capacity(a)) {
+        if (mapped != nullptr && a.fn_unmap != nullptr) {
+            a.fn_unmap((*a).device, memory_handle);
+        }
+        a.fn_free((*a).device, memory_handle, nullptr);
+        (*a).last_error_kind = 5 as int32;
+        return (0 - 1) as int32;
+    }
+    let int32 bi = (*a).block_count;
+    var ptr GfxPoolBlock blocks = (*a).blocks as ptr GfxPoolBlock;
+    blocks[bi as int].memory = memory_handle;
+    blocks[bi as int].size = block_size;
+    blocks[bi as int].memory_type_index = memory_type_index;
+    blocks[bi as int].flags = flags;
+    blocks[bi as int].alloc_class = alloc_class;
+    blocks[bi as int].dedicated = dedicated;
+    blocks[bi as int].alive = 1 as int32;
+    blocks[bi as int].mapped = mapped;
+    blocks[bi as int].live_reserved = 0 as uint64;
+    blocks[bi as int].live_allocations = 0 as int64;
+    blocks[bi as int].total_allocations = 0 as int64;
+    (*a).block_count = (*a).block_count + (1 as int32);
+    (*a).committed_bytes = (*a).committed_bytes + block_size;
+    (*a).cumulative_block_bytes = (*a).cumulative_block_bytes + block_size;
+    (*a).total_blocks_created = (*a).total_blocks_created + (1 as int64);
+    if ((*a).committed_bytes > (*a).peak_committed_bytes) {
+        (*a).peak_committed_bytes = (*a).committed_bytes;
+    }
+    (*a).last_error_kind = 0 as int32;
+    (*a).last_error_code = 0 as int32;
+    return bi;
+}
+
+int32 function count_blocks_for_pool(
+    borrow ptr GfxAllocator a,
+    int32 memory_type_index,
+    int32 alloc_class
+) {
+    var int32 count = 0 as int32;
+    var ptr GfxPoolBlock blocks = (*a).blocks as ptr GfxPoolBlock;
+    var int i = 0;
+    while (i < ((*a).block_count as int)) {
+        if (blocks[i].alive != (0 as int32) &&
+            blocks[i].memory_type_index == memory_type_index &&
+            blocks[i].alloc_class == alloc_class) {
+            count = count + (1 as int32);
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+uint64 function compute_pool_block_size(
+    borrow ptr GfxAllocator a,
+    int32 memory_type_index,
+    int32 alloc_class,
+    uint64 needed
+) {
+    var uint64 size = (*a).policy.block_bytes;
+    let uint32 growth_flags = (*a).policy.flags;
+    if ((growth_flags & GFX_ALLOC_POLICY_ALLOW_GROWTH) != (0 as uint32)) {
+        var int32 existing = count_blocks_for_pool(a, memory_type_index, alloc_class);
+        if (existing > (8 as int32)) {
+            existing = 8 as int32;
+        }
+        var int step = 0;
+        while (step < (existing as int)) {
+            if (size > (*a).policy.max_block_bytes / (2 as uint64)) {
+                size = (*a).policy.max_block_bytes;
+            } else {
+                size = size * (2 as uint64);
+            }
+            step = step + 1;
+        }
+    }
+    if (size > (*a).policy.max_block_bytes) {
+        size = (*a).policy.max_block_bytes;
+    }
+    if (size < needed) {
+        size = alloc_align_up(needed, GFX_ALLOC_PAGE_BYTES);
+    }
+    if (size > (*a).policy.max_block_bytes && needed > (*a).policy.max_block_bytes) {
+        size = alloc_align_up(needed, GFX_ALLOC_PAGE_BYTES);
+    }
+    if (size == (0 as uint64)) {
+        size = GFX_ALLOC_PAGE_BYTES;
+    }
+    return size;
+}
+
+// Releases one block back to the driver and removes it from the block table.
+// The block must have no live allocations. Swapping in the last block fixes up
+// any free ranges and live slot references that point at the moved block.
+void function block_release(borrow mut ptr GfxAllocator a, int32 block) {
+    if (block < (0 as int32) || block >= (*a).block_count) {
+        return;
+    }
+    var ptr GfxPoolBlock blocks = (*a).blocks as ptr GfxPoolBlock;
+    let int bi = block as int;
+    let vt.VkDeviceMemory mem = blocks[bi].memory;
+    let uint64 size = blocks[bi].size;
+    let ptr void mapped = blocks[bi].mapped;
+    range_remove_block(a, block);
+    if (mapped != nullptr && a.fn_unmap != nullptr) {
+        a.fn_unmap((*a).device, mem);
+    }
+    if (mem != nullptr && a.fn_free != nullptr) {
+        a.fn_free((*a).device, mem, nullptr);
+    }
+    blocks[bi].memory = nullptr;
+    blocks[bi].alive = 0 as int32;
+    blocks[bi].mapped = nullptr;
+    let int32 last = (*a).block_count - (1 as int32);
+    if (block < last) {
+        let int li = last as int;
+        blocks[bi].memory = blocks[li].memory;
+        blocks[bi].size = blocks[li].size;
+        blocks[bi].memory_type_index = blocks[li].memory_type_index;
+        blocks[bi].flags = blocks[li].flags;
+        blocks[bi].alloc_class = blocks[li].alloc_class;
+        blocks[bi].dedicated = blocks[li].dedicated;
+        blocks[bi].alive = blocks[li].alive;
+        blocks[bi].mapped = blocks[li].mapped;
+        blocks[bi].live_reserved = blocks[li].live_reserved;
+        blocks[bi].live_allocations = blocks[li].live_allocations;
+        blocks[bi].total_allocations = blocks[li].total_allocations;
+        blocks[li].memory = nullptr;
+        blocks[li].alive = 0 as int32;
+        var ptr GfxFreeRange ranges = (*a).ranges as ptr GfxFreeRange;
+        var int ri = 0;
+        while (ri < ((*a).range_count as int)) {
+            if (ranges[ri].block == last) {
+                ranges[ri].block = block;
+            }
+            ri = ri + 1;
+        }
+        var ptr GfxAllocSlot slots = (*a).slots as ptr GfxAllocSlot;
+        var int si = 0;
+        while (si < ((*a).slot_count as int)) {
+            if (slots[si].alive != (0 as int32) && slots[si].block == last) {
+                slots[si].block = block;
+            }
+            si = si + 1;
+        }
+    }
+    (*a).block_count = last;
+    if ((*a).committed_bytes >= size) {
+        (*a).committed_bytes = (*a).committed_bytes - size;
+    } else {
+        (*a).committed_bytes = 0 as uint64;
+    }
+    (*a).total_blocks_destroyed = (*a).total_blocks_destroyed + (1 as int64);
+}
+
+int32 function count_empty_blocks_for_pool(
+    borrow ptr GfxAllocator a,
+    int32 memory_type_index,
+    int32 alloc_class,
+    int32 skip_block
+) {
+    var int32 count = 0 as int32;
+    var ptr GfxPoolBlock blocks = (*a).blocks as ptr GfxPoolBlock;
+    var int i = 0;
+    while (i < ((*a).block_count as int)) {
+        if (i != (skip_block as int) &&
+            blocks[i].alive != (0 as int32) &&
+            blocks[i].dedicated == (0 as int32) &&
+            blocks[i].memory_type_index == memory_type_index &&
+            blocks[i].alloc_class == alloc_class &&
+            blocks[i].live_allocations == (0 as int64)) {
+            count = count + (1 as int32);
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+// Releases pooled blocks that hold no allocations while keeping at most
+// `policy.max_empty_blocks` per pool for immediate reuse.
+public void function allocator_trim(borrow mut ptr GfxAllocator a) {
+    if (!(*a).initialized) {
+        return;
+    }
+    var ptr GfxPoolBlock blocks = (*a).blocks as ptr GfxPoolBlock;
+    var int i = ((*a).block_count as int) - 1;
+    if (i < 0) {
+        return;
+    }
+    while (true) {
+        var bool released = false;
+        if (i >= 0 && i < ((*a).block_count as int)) {
+            let int bi = i;
+            if (blocks[bi].alive != (0 as int32) &&
+                blocks[bi].live_allocations == (0 as int64)) {
+                let uint32 trim_flags = (*a).policy.flags;
+                let bool keep =
+                    blocks[bi].dedicated == (0 as int32) &&
+                    ((trim_flags & GFX_ALLOC_POLICY_KEEP_EMPTY_BLOCKS) != (0 as uint32));
+                var bool release = !keep;
+                if (keep) {
+                    let int32 empties = count_empty_blocks_for_pool(
+                        a,
+                        blocks[bi].memory_type_index,
+                        blocks[bi].alloc_class,
+                        i as int32
+                    );
+                    if (empties >= (*a).policy.max_empty_blocks) {
+                        release = true;
+                    }
+                }
+                if (release) {
+                    let int32 target = i as int32;
+                    block_release(a, target);
+                    released = true;
+                    if (target < (*a).block_count) {
+                        i = target as int;
+                    } else {
+                        i = ((*a).block_count as int) - 1;
+                    }
+                }
+            }
+        }
+        if (!released) {
+            if (i <= 0) {
+                break;
+            }
+            i = i - 1;
+        }
+        if (i < 0) {
+            break;
+        }
+        if (i >= ((*a).block_count as int) && (*a).block_count == (0 as int32)) {
+            break;
+        }
+    }
+}
+
+public void function allocator_destroy(borrow mut ptr GfxAllocator a) {
+    if (!(*a).initialized) {
+        return;
+    }
+    var int i = ((*a).block_count as int) - 1;
+    while (i >= 0) {
+        block_release(a, i as int32);
+        i = i - 1;
+    }
+    if ((*a).blocks != nullptr) {
+        free((*a).blocks);
+        (*a).blocks = nullptr;
+    }
+    if ((*a).ranges != nullptr) {
+        free((*a).ranges);
+        (*a).ranges = nullptr;
+    }
+    if ((*a).slots != nullptr) {
+        free((*a).slots);
+        (*a).slots = nullptr;
+    }
+    (*a).block_capacity = 0 as int32;
+    (*a).range_capacity = 0 as int32;
+    (*a).slot_capacity = 0 as int32;
+    (*a).range_count = 0 as int32;
+    (*a).slot_count = 0 as int32;
+    (*a).free_slot_head = (0 - 1) as int32;
+    (*a).initialized = false;
+}
+
+public GfxAllocResult function allocator_allocate(
+    borrow mut ptr GfxAllocator a,
+    int32 memory_type_index,
+    int32 alloc_class,
+    uint64 size,
+    uint64 alignment,
+    int32 tag
+) {
+    var GfxAllocResult out = GfxAllocResult {
+        handle: (0 - 1) as int64,
+        block: (0 - 1) as int32,
+        offset: 0 as uint64,
+        reserved: 0 as uint64,
+        requested: size,
+        mapped: nullptr,
+        memory: nullptr,
+        error_kind: 0 as int32,
+        error_code: 0 as int32
+    };
+    if (!(*a).initialized || size == (0 as uint64)) {
+        out.error_kind = 6 as int32;
+        (*a).last_error_kind = 6 as int32;
+        return out;
+    }
+    var uint64 align = alignment;
+    if (align < GFX_ALLOC_MIN_ALIGNMENT) {
+        align = GFX_ALLOC_MIN_ALIGNMENT;
+    }
+    var uint64 reserved = alloc_align_up(size, align);
+    if (reserved < size) {
+        out.error_kind = 6 as int32;
+        (*a).failed_allocations = (*a).failed_allocations + (1 as int64);
+        return out;
+    }
+    let bool dedicated = size >= (*a).policy.dedicated_threshold ||
+        (reserved + align) > (*a).policy.max_block_bytes;
+    var int32 bi = (0 - 1) as int32;
+    var uint64 offset = 0 as uint64;
+    var bool reused = false;
+    if (!dedicated) {
+        bi = find_fitting_block(a, memory_type_index, alloc_class, align, reserved, &offset);
+        if (bi >= (0 as int32)) {
+            reused = true;
+        }
+    }
+    if (bi < (0 as int32)) {
+        // Check the soft budget before allocating a new block.
+        var uint64 needed = reserved + align;
+        var uint64 block_size = needed;
+        if (!dedicated) {
+            block_size = compute_pool_block_size(a, memory_type_index, alloc_class, needed);
+        } else {
+            block_size = alloc_align_up(needed, GFX_ALLOC_PAGE_BYTES);
+        }
+        let uint64 budget = allocator_effective_budget(a, memory_type_index);
+        if (budget > (0 as uint64) && (*a).committed_bytes + block_size > budget) {
+            (*a).budget_rejections = (*a).budget_rejections + (1 as int64);
+            (*a).failed_allocations = (*a).failed_allocations + (1 as int64);
+            (*a).last_error_kind = 5 as int32;
+            (*a).last_error_code = 0 as int32;
+            out.error_kind = 5 as int32;
+            return out;
+        }
+        // Budget is also checked against the heap even when the policy did not
+        // request it, so a large request fails cleanly instead of at the driver.
+        let uint64 heap = heap_size_for_type(a, memory_type_index);
+        if (heap > (0 as uint64) && (*a).committed_bytes + block_size > heap) {
+            (*a).budget_rejections = (*a).budget_rejections + (1 as int64);
+            (*a).failed_allocations = (*a).failed_allocations + (1 as int64);
+            (*a).last_error_kind = 5 as int32;
+            (*a).last_error_code = 0 as int32;
+            out.error_kind = 5 as int32;
+            return out;
+        }
+        bi = block_create(a, memory_type_index, alloc_class, block_size, dedicated ? (1 as int32) : (0 as int32));
+        if (bi < (0 as int32)) {
+            (*a).failed_allocations = (*a).failed_allocations + (1 as int64);
+            out.error_kind = (*a).last_error_kind;
+            out.error_code = (*a).last_error_code;
+            return out;
+        }
+        offset = 0 as uint64;
+        if (!dedicated) {
+            // The brand new block has no free range yet; register its full
+            // extent and then let the placement code below split it.
+            range_add(a, bi, 0 as uint64, block_size);
+        }
+    }
+    // Carve the allocation out of the chosen free range.
+    var ptr GfxFreeRange ranges = (*a).ranges as ptr GfxFreeRange;
+    var int32 range_index = (0 - 1) as int32;
+    var int i = 0;
+    while (i < ((*a).range_count as int)) {
+        if (ranges[i].alive != (0 as int32) &&
+            ranges[i].block == bi &&
+            offset >= ranges[i].offset &&
+            offset + reserved <= ranges[i].offset + ranges[i].size) {
+            range_index = i as int32;
+            i = (*a).range_count as int;
+        } else {
+            i = i + 1;
+        }
+    }
+    if (range_index < (0 as int32)) {
+        // Should not happen; roll back the created block if this was a fresh
+        // dedicated allocation.
+        if (dedicated) {
+            block_release(a, bi);
+        }
+        (*a).failed_allocations = (*a).failed_allocations + (1 as int64);
+        (*a).last_error_kind = 5 as int32;
+        out.error_kind = 5 as int32;
+        return out;
+    }
+    let int ri = range_index as int;
+    let uint64 rlo = ranges[ri].offset;
+    let uint64 rhi = rlo + ranges[ri].size;
+    range_remove_at(a, ri);
+    if (offset > rlo) {
+        range_add(a, bi, rlo, offset - rlo);
+    }
+    if (offset + reserved < rhi) {
+        range_add(a, bi, offset + reserved, rhi - (offset + reserved));
+    }
+    // Claim or create an allocation slot.
+    var int32 slot_index = (0 - 1) as int32;
+    if ((*a).free_slot_head >= (0 as int32)) {
+        var ptr GfxAllocSlot fslots = (*a).slots as ptr GfxAllocSlot;
+        slot_index = (*a).free_slot_head;
+        (*a).free_slot_head = fslots[slot_index as int].next_free;
+    } else {
+        if (!ensure_slot_capacity(a)) {
+            if (dedicated) {
+                block_release(a, bi);
+            } else {
+                range_add_coalesced(a, bi, offset, reserved);
+            }
+            (*a).failed_allocations = (*a).failed_allocations + (1 as int64);
+            (*a).last_error_kind = 5 as int32;
+            out.error_kind = 5 as int32;
+            return out;
+        }
+        slot_index = (*a).slot_count;
+        (*a).slot_count = (*a).slot_count + (1 as int32);
+    }
+    let int si = slot_index as int;
+    let int blk = bi as int;
+    var ptr GfxAllocSlot slots = (*a).slots as ptr GfxAllocSlot;
+    slots[si].block = bi;
+    slots[si].offset = offset;
+    slots[si].reserved = reserved;
+    slots[si].requested = size;
+    slots[si].alive = 1 as int32;
+    slots[si].next_free = (0 - 1) as int32;
+    slots[si].tag = tag;
+
+    var ptr GfxPoolBlock ab = (*a).blocks as ptr GfxPoolBlock;
+    ab[blk].live_reserved = ab[blk].live_reserved + reserved;
+    ab[blk].live_allocations = ab[blk].live_allocations + (1 as int64);
+    ab[blk].total_allocations = ab[blk].total_allocations + (1 as int64);
+
+    (*a).live_requested_bytes = (*a).live_requested_bytes + size;
+    (*a).live_reserved_bytes = (*a).live_reserved_bytes + reserved;
+    (*a).live_allocations = (*a).live_allocations + (1 as int64);
+    (*a).total_allocations = (*a).total_allocations + (1 as int64);
+    if (reused) {
+        (*a).reuse_hits = (*a).reuse_hits + (1 as int64);
+    }
+    if (dedicated) {
+        (*a).dedicated_allocations_live = (*a).dedicated_allocations_live + (1 as int64);
+        (*a).total_dedicated_allocations = (*a).total_dedicated_allocations + (1 as int64);
+    } else {
+        (*a).pooled_allocations_live = (*a).pooled_allocations_live + (1 as int64);
+        (*a).total_pooled_allocations = (*a).total_pooled_allocations + (1 as int64);
+    }
+    if ((*a).live_requested_bytes > (*a).peak_live_requested_bytes) {
+        (*a).peak_live_requested_bytes = (*a).live_requested_bytes;
+    }
+    if ((*a).live_reserved_bytes > (*a).peak_live_reserved_bytes) {
+        (*a).peak_live_reserved_bytes = (*a).live_reserved_bytes;
+    }
+    @Nullable var ptr void mapped_ptr = nullptr;
+    let ptr void block_mapped = ab[blk].mapped;
+    if (block_mapped != nullptr) {
+        var ptr uint8 base = block_mapped as ptr uint8;
+        var ptr uint8 at = &base[offset as int];
+        mapped_ptr = at as ptr void;
+    }
+    slots[si].mapped_ptr = mapped_ptr;
+    out.handle = slot_index as int64;
+    out.block = bi;
+    out.offset = offset;
+    out.reserved = reserved;
+    out.requested = size;
+    out.mapped = mapped_ptr;
+    out.memory = ab[blk].memory;
+    out.error_kind = 0 as int32;
+    out.error_code = 0 as int32;
+    (*a).last_error_kind = 0 as int32;
+    (*a).last_error_code = 0 as int32;
+    return out;
+}
+
+public bool function allocator_is_live(borrow ptr GfxAllocator a, int64 handle) {
+    if (!(*a).initialized || handle < (0 as int64)) {
+        return false;
+    }
+    if (handle >= ((*a).slot_count as int64)) {
+        return false;
+    }
+    let int si = handle as int;
+    var ptr GfxAllocSlot slots = (*a).slots as ptr GfxAllocSlot;
+    return slots[si].alive != (0 as int32);
+}
+
+public ptr void function allocator_mapped_ptr(borrow ptr GfxAllocator a, int64 handle) {
+    if (!allocator_is_live(a, handle)) {
+        return nullptr;
+    }
+    let int si = handle as int;
+    var ptr GfxAllocSlot slots = (*a).slots as ptr GfxAllocSlot;
+    return slots[si].mapped_ptr;
+}
+
+public vt.VkDeviceMemory function allocator_memory(borrow ptr GfxAllocator a, int64 handle) {
+    if (!allocator_is_live(a, handle)) {
+        return nullptr;
+    }
+    let int si = handle as int;
+    var ptr GfxAllocSlot slots = (*a).slots as ptr GfxAllocSlot;
+    let int32 bi = slots[si].block;
+    if (bi < (0 as int32) || bi >= (*a).block_count) {
+        return nullptr;
+    }
+    var ptr GfxPoolBlock blocks = (*a).blocks as ptr GfxPoolBlock;
+    return blocks[bi as int].memory;
+}
+
+public uint64 function allocator_offset(borrow ptr GfxAllocator a, int64 handle) {
+    if (!allocator_is_live(a, handle)) {
+        return 0 as uint64;
+    }
+    let int si = handle as int;
+    var ptr GfxAllocSlot slots = (*a).slots as ptr GfxAllocSlot;
+    return slots[si].offset;
+}
+
+public void function allocator_free(borrow mut ptr GfxAllocator a, int64 handle) {
+    if (!(*a).initialized || handle < (0 as int64)) {
+        return;
+    }
+    if (handle >= ((*a).slot_count as int64)) {
+        return;
+    }
+    let int si = handle as int;
+    var ptr GfxAllocSlot slots = (*a).slots as ptr GfxAllocSlot;
+    if (slots[si].alive == (0 as int32)) {
+        return;
+    }
+    let int32 bi = slots[si].block;
+    let uint64 off = slots[si].offset;
+    let uint64 reserved = slots[si].reserved;
+    let uint64 requested = slots[si].requested;
+    slots[si].alive = 0 as int32;
+    slots[si].next_free = (*a).free_slot_head;
+    (*a).free_slot_head = si as int32;
+    slots[si].block = (0 - 1) as int32;
+    (*a).total_frees = (*a).total_frees + (1 as int64);
+    if ((*a).live_allocations > (0 as int64)) {
+        (*a).live_allocations = (*a).live_allocations - (1 as int64);
+    }
+    if ((*a).live_requested_bytes >= requested) {
+        (*a).live_requested_bytes = (*a).live_requested_bytes - requested;
+    } else {
+        (*a).live_requested_bytes = 0 as uint64;
+    }
+    if ((*a).live_reserved_bytes >= reserved) {
+        (*a).live_reserved_bytes = (*a).live_reserved_bytes - reserved;
+    } else {
+        (*a).live_reserved_bytes = 0 as uint64;
+    }
+    if (bi < (0 as int32) || bi >= (*a).block_count) {
+        return;
+    }
+    let int blk = bi as int;
+    var ptr GfxPoolBlock blocks = (*a).blocks as ptr GfxPoolBlock;
+    let bool was_dedicated = blocks[blk].dedicated != (0 as int32);
+    if (was_dedicated) {
+        if ((*a).dedicated_allocations_live > (0 as int64)) {
+            (*a).dedicated_allocations_live = (*a).dedicated_allocations_live - (1 as int64);
+        }
+    } else {
+        if ((*a).pooled_allocations_live > (0 as int64)) {
+            (*a).pooled_allocations_live = (*a).pooled_allocations_live - (1 as int64);
+        }
+    }
+    if (blocks[blk].live_allocations > (0 as int64)) {
+        blocks[blk].live_allocations = blocks[blk].live_allocations - (1 as int64);
+    }
+    if (blocks[blk].live_reserved >= reserved) {
+        blocks[blk].live_reserved = blocks[blk].live_reserved - reserved;
+    } else {
+        blocks[blk].live_reserved = 0 as uint64;
+    }
+    if (was_dedicated) {
+        // A dedicated block holds exactly one allocation, so it is released
+        // immediately and returned to the driver.
+        if (blocks[blk].live_allocations == (0 as int64)) {
+            block_release(a, bi);
+        }
+        return;
+    }
+    range_add_coalesced(a, bi, off, reserved);
+    blocks = (*a).blocks as ptr GfxPoolBlock;
+    if (blocks[blk].live_allocations == (0 as int64)) {
+        let uint32 free_flags = (*a).policy.flags;
+        let bool keep =
+            ((free_flags & GFX_ALLOC_POLICY_KEEP_EMPTY_BLOCKS) != (0 as uint32));
+        var bool release = !keep;
+        if (keep) {
+            let int32 empties = count_empty_blocks_for_pool(
+                a,
+                blocks[blk].memory_type_index,
+                blocks[blk].alloc_class,
+                bi
+            );
+            if (empties >= (*a).policy.max_empty_blocks) {
+                release = true;
+            }
+        }
+        if (release) {
+            block_release(a, bi);
+        }
+    }
+}
+
+public void function allocator_set_policy(
+    borrow mut ptr GfxAllocator a,
+    GfxAllocPolicy policy
+) {
+    if (!(*a).initialized) {
+        return;
+    }
+    (*a).policy = allocator_sanitize_policy(policy);
+}
+
+public GfxAllocPolicy function allocator_get_policy(borrow ptr GfxAllocator a) {
+    if (!(*a).initialized) {
+        return allocator_default_policy();
+    }
+    return (*a).policy;
+}
+
+public GfxAllocatorStatsOut function allocator_stats(borrow ptr GfxAllocator a) {
+    var GfxAllocatorStatsOut out = GfxAllocatorStatsOut {
+        committed_bytes: 0 as uint64,
+        live_bytes: 0 as uint64,
+        live_reserved_bytes: 0 as uint64,
+        peak_live_bytes: 0 as uint64,
+        peak_reserved_bytes: 0 as uint64,
+        peak_committed_bytes: 0 as uint64,
+        cumulative_block_bytes: 0 as uint64,
+        free_bytes: 0 as uint64,
+        largest_free_block: 0 as uint64,
+        fragmentation_permille: 0 as uint32,
+        block_count: 0 as int32,
+        dedicated_block_count: 0 as int32,
+        live_allocations: 0 as int64,
+        pooled_allocations_live: 0 as int64,
+        dedicated_allocations_live: 0 as int64,
+        total_allocations: 0 as int64,
+        total_frees: 0 as int64,
+        total_blocks_created: 0 as int64,
+        total_blocks_destroyed: 0 as int64,
+        total_pooled_allocations: 0 as int64,
+        total_dedicated_allocations: 0 as int64,
+        reuse_hits: 0 as int64,
+        failed_allocations: 0 as int64,
+        budget_rejections: 0 as int64,
+        budget_bytes: 0 as uint64,
+        heap_bytes: 0 as uint64
+    };
+    if (!(*a).initialized) {
+        return out;
+    }
+    out.committed_bytes = (*a).committed_bytes;
+    out.live_bytes = (*a).live_requested_bytes;
+    out.live_reserved_bytes = (*a).live_reserved_bytes;
+    out.peak_live_bytes = (*a).peak_live_requested_bytes;
+    out.peak_reserved_bytes = (*a).peak_live_reserved_bytes;
+    out.peak_committed_bytes = (*a).peak_committed_bytes;
+    out.cumulative_block_bytes = (*a).cumulative_block_bytes;
+    out.block_count = (*a).block_count;
+    out.live_allocations = (*a).live_allocations;
+    out.pooled_allocations_live = (*a).pooled_allocations_live;
+    out.dedicated_allocations_live = (*a).dedicated_allocations_live;
+    out.total_allocations = (*a).total_allocations;
+    out.total_frees = (*a).total_frees;
+    out.total_blocks_created = (*a).total_blocks_created;
+    out.total_blocks_destroyed = (*a).total_blocks_destroyed;
+    out.total_pooled_allocations = (*a).total_pooled_allocations;
+    out.total_dedicated_allocations = (*a).total_dedicated_allocations;
+    out.reuse_hits = (*a).reuse_hits;
+    out.failed_allocations = (*a).failed_allocations;
+    out.budget_rejections = (*a).budget_rejections;
+    if ((*a).policy.budget_bytes > (0 as uint64)) {
+        out.budget_bytes = (*a).policy.budget_bytes;
+    } else if (((*a).policy.flags & GFX_ALLOC_POLICY_USE_HEAP_BUDGET) != (0 as uint32)) {
+        // Report the largest heap as the effective hard landscape.
+        if ((*a).memory_properties != nullptr) {
+            var ptr vk_ext.GfxVkPhysicalDeviceMemoryProperties props =
+                (*a).memory_properties as ptr vk_ext.GfxVkPhysicalDeviceMemoryProperties;
+            var uint32 hi = 0 as uint32;
+            while (hi < (*props).memoryHeapCount && hi < (16 as uint32)) {
+                let uint64 hs = (*props).memoryHeaps[hi as int].size;
+                if (hs > out.heap_bytes) {
+                    out.heap_bytes = hs;
+                }
+                hi = hi + (1 as uint32);
+            }
+            out.budget_bytes = out.heap_bytes;
+        }
+    }
+    var uint64 free_total = 0 as uint64;
+    var uint64 largest = 0 as uint64;
+    var ptr GfxPoolBlock blocks = (*a).blocks as ptr GfxPoolBlock;
+    var int bi = 0;
+    while (bi < ((*a).block_count as int)) {
+        if (blocks[bi].alive != (0 as int32) &&
+            blocks[bi].dedicated != (0 as int32)) {
+            out.dedicated_block_count = out.dedicated_block_count + (1 as int32);
+        }
+        bi = bi + 1;
+    }
+    var ptr GfxFreeRange ranges = (*a).ranges as ptr GfxFreeRange;
+    var int ri = 0;
+    while (ri < ((*a).range_count as int)) {
+        if (ranges[ri].alive != (0 as int32)) {
+            free_total = free_total + ranges[ri].size;
+            if (ranges[ri].size > largest) {
+                largest = ranges[ri].size;
+            }
+        }
+        ri = ri + 1;
+    }
+    out.free_bytes = free_total;
+    out.largest_free_block = largest;
+    if (free_total > (0 as uint64) && free_total >= largest) {
+        out.fragmentation_permille =
+            (((free_total - largest) * (1000 as uint64)) / free_total) as uint32;
+    }
+    return out;
+}

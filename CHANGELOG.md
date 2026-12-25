@@ -3,6 +3,16 @@
 All notable changes to Nirqoba Graphics are documented in this file. The library
 uses its own release version, independent of the Nirqoba compiler version.
 
+## [Unreleased]
+
+### Added
+
+- Internal GPU memory pool allocator: buffers and images are suballocated from
+  per-memory-type blocks with driver-driven alignment, best-fit placement,
+  coalesced free ranges, persistent mapping for host-visible blocks, dedicated
+  allocations for large resources, and block reuse/trimming. `ResourceStats`
+  semantics are unchanged.
+
 ## [0.1.0] - 2026-12-25
 
 First release candidate of Nirqoba Graphics. It is validated on Windows x64

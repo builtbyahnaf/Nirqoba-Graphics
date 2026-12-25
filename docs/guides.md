@@ -210,7 +210,9 @@ let gfx.GraphicsError up = buffer.upload(bytes, 1024 as uint64);
 - `BufferDesc.size` is always bytes. `kind` selects usage (`Vertex`, `Index`,
   `Uniform`, `Storage`, `Staging`); `host_visible` requests host-accessible
   coherent memory. Staging buffers are always host visible.
-- Every resource owns one driver memory allocation. The adapter's actual choice
+- Resources are suballocated from per-memory-type pools (large resources use a
+  dedicated allocation); the allocator's internals are not observable through
+  the buffer API. The adapter's actual choice
   is reported by `memory_type_index()`, `memory_alignment()`,
   `is_host_visible()`, and `is_device_local()`. On the validated UMA adapter,
   even device-local requests received host-visible coherent device-local memory

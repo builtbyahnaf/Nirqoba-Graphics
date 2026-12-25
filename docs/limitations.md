@@ -68,9 +68,11 @@ MVP scope is deliberately narrow. For positive coverage, see
   The validated device's timestamp and timeline support is reported through
   `DeviceCapabilities`, but callers cannot request additional features or
   extensions beyond what the library enables for its own operation.
-- Every buffer and image owns one dedicated allocation; there is no
-  sub-allocation, pool, or memory-budget manager, and no memory-pressure or
-  eviction API.
+- Buffers and images are suballocated from per-memory-type pools using a fixed
+  default policy (8 MiB blocks, 64 MiB maximum, 16 MiB dedicated threshold).
+  The pool policy and allocator statistics are not yet exposed through the
+  public API in this revision, and there is no eviction or memory-pressure
+  callback mechanism.
 - On the validated Intel UMA adapter, every buffer kind selected memory type
   index 1, which is device-local, host-visible, and coherent. Therefore the
   direct host-access path was exercised, while the non-host-visible
