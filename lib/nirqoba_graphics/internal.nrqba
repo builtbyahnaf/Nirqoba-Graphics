@@ -76,6 +76,14 @@ public const int32 GFX_IMAGE_FORMAT_RG8_UNORM = 7;
 public const int32 GFX_IMAGE_FORMAT_RGBA16_FLOAT = 8;
 public const int32 GFX_IMAGE_FORMAT_R32_FLOAT = 9;
 public const int32 GFX_IMAGE_FORMAT_R32_UINT = 10;
+public const int32 GFX_IMAGE_FORMAT_DEPTH24_UNORM_STENCIL8 = 11;
+public const int32 GFX_IMAGE_FORMAT_DEPTH32_FLOAT_STENCIL8 = 12;
+
+// Image aspect selection kinds shared with the public ImageAspect enum.
+public const int32 GFX_IMAGE_ASPECT_COLOR = 0;
+public const int32 GFX_IMAGE_ASPECT_DEPTH = 1;
+public const int32 GFX_IMAGE_ASPECT_STENCIL = 2;
+public const int32 GFX_IMAGE_ASPECT_DEPTH_STENCIL = 3;
 
 // Image usage bits match the Vulkan usage flags so they can be forwarded as-is.
 public const uint32 GFX_IMAGE_USAGE_DEFAULT = 0;
@@ -177,6 +185,7 @@ public struct GfxAdapterState {
 public struct GfxRenderPassCacheEntry {
     public bool in_use;
     public int32 color_format;
+    public int32 depth_format;
     public int32 color_initial_layout;
     public int32 depth_initial_layout;
     public bool with_depth;
@@ -381,6 +390,7 @@ public struct GfxImageViewState {
     public int32 width;
     public int32 height;
     public int32 format;
+    public int32 aspect;
     public bool alive;
     public bool destroyed;
     public int32 error_kind;
@@ -1264,6 +1274,7 @@ void function clear_device_state(borrow mut ptr GfxDeviceState state) {
     while (rpi < (GFX_RENDER_PASS_CACHE_MAX as int)) {
         (*state).render_pass_cache[rpi].in_use = false;
         (*state).render_pass_cache[rpi].color_format = GFX_IMAGE_FORMAT_RGBA8_UNORM;
+        (*state).render_pass_cache[rpi].depth_format = GFX_IMAGE_FORMAT_DEPTH32_FLOAT;
         (*state).render_pass_cache[rpi].color_initial_layout = 0 as int32;
         (*state).render_pass_cache[rpi].depth_initial_layout = 0 as int32;
         (*state).render_pass_cache[rpi].with_depth = false;
@@ -2994,9 +3005,15 @@ public uint64 function image_allocation_size(borrow ptr GfxImageState state) {
     return (*state).allocation_size;
 }
 
-public void function image_view_init_from_image(
+// Creates a view that selects one aspect of the image. Color formats accept
+// only GFX_IMAGE_ASPECT_COLOR; depth-only formats accept only DEPTH; combined
+// depth/stencil formats accept DEPTH, STENCIL, or DEPTH_STENCIL. Any other
+// combination fails with GFX_ERR_INVALID_ARGUMENT and leaves the view
+// destroyed.
+public void function image_view_init_with_aspect(
     borrow mut ptr GfxImageViewState view,
-    borrow mut ptr GfxImageState image
+    borrow mut ptr GfxImageState image,
+    int32 aspect_kind
 ) {
     (*view).device_owner = nullptr;
     (*view).image_owner = nullptr;
@@ -3007,6 +3024,7 @@ public void function image_view_init_from_image(
     (*view).width = 0 as int32;
     (*view).height = 0 as int32;
     (*view).format = 0 as int32;
+    (*view).aspect = GFX_IMAGE_ASPECT_COLOR;
     (*view).alive = false;
     (*view).destroyed = false;
     (*view).error_kind = GFX_ERR_NONE;
@@ -3015,6 +3033,21 @@ public void function image_view_init_from_image(
     if (!image_is_valid(image)) {
         (*view).destroyed = true;
         (*view).error_kind = GFX_ERR_INVALID_STATE;
+        return;
+    }
+    var bool aspect_ok = false;
+    if (image_format_has_stencil((*image).format)) {
+        aspect_ok = aspect_kind == GFX_IMAGE_ASPECT_DEPTH ||
+            aspect_kind == GFX_IMAGE_ASPECT_STENCIL ||
+            aspect_kind == GFX_IMAGE_ASPECT_DEPTH_STENCIL;
+    } else if (image_format_is_depth((*image).format)) {
+        aspect_ok = aspect_kind == GFX_IMAGE_ASPECT_DEPTH;
+    } else {
+        aspect_ok = aspect_kind == GFX_IMAGE_ASPECT_COLOR;
+    }
+    if (!aspect_ok) {
+        (*view).destroyed = true;
+        (*view).error_kind = GFX_ERR_INVALID_ARGUMENT;
         return;
     }
     if (owner_is_test_backend((*image).device_owner)) {
@@ -3028,6 +3061,7 @@ public void function image_view_init_from_image(
         (*view).width = (*image).width;
         (*view).height = (*image).height;
         (*view).format = (*image).format;
+        (*view).aspect = aspect_kind;
         (*view).alive = true;
         let ptr void test_view_owner = (*view).device_owner;
         device_note_view_created(test_view_owner);
@@ -3056,7 +3090,7 @@ public void function image_view_init_from_image(
             a: 0 as int32
         },
         subresourceRange: vk_ext.GfxVkImageSubresourceRange {
-            aspectMask: image_format_aspect((*image).format),
+            aspectMask: image_aspect_kind_vk(aspect_kind),
             baseMipLevel: 0 as uint32,
             levelCount: (*image).mip_levels as uint32,
             baseArrayLayer: 0 as uint32,
@@ -3086,10 +3120,22 @@ public void function image_view_init_from_image(
     (*view).width = (*image).width;
     (*view).height = (*image).height;
     (*view).format = (*image).format;
+    (*view).aspect = aspect_kind;
     (*view).alive = true;
 
     let ptr void view_owner = (*view).device_owner;
     device_note_view_created(view_owner);
+}
+
+public void function image_view_init_from_image(
+    borrow mut ptr GfxImageViewState view,
+    borrow mut ptr GfxImageState image
+) {
+    var int32 aspect_kind = GFX_IMAGE_ASPECT_COLOR;
+    if (image_is_valid(image)) {
+        aspect_kind = image_aspect_kind_for_format((*image).format);
+    }
+    image_view_init_with_aspect(view, image, aspect_kind);
 }
 
 public void function image_view_init_invalid(borrow mut ptr GfxImageViewState view) {
@@ -3102,6 +3148,7 @@ public void function image_view_init_invalid(borrow mut ptr GfxImageViewState vi
     (*view).width = 0 as int32;
     (*view).height = 0 as int32;
     (*view).format = 0 as int32;
+    (*view).aspect = GFX_IMAGE_ASPECT_COLOR;
     (*view).alive = false;
     (*view).destroyed = true;
     (*view).error_kind = GFX_ERR_INVALID_STATE;
@@ -3146,6 +3193,10 @@ public int32 function image_view_format(borrow ptr GfxImageViewState view) {
     return (*view).format;
 }
 
+public int32 function image_view_aspect_kind(borrow ptr GfxImageViewState view) {
+    return (*view).aspect;
+}
+
 // Records the upload of the base mip level from a mapped staging buffer.
 int32 function image_record_upload(
     borrow mut ptr GfxDeviceState dev,
@@ -3159,6 +3210,7 @@ int32 function image_record_upload(
         return cmd_err;
     }
     let uint32 aspect = image_format_aspect((*image).format);
+    let uint32 copy_aspect = image_format_copy_aspect((*image).format);
     var uint32 src_access = 0 as uint32;
     var uint32 src_stage = vk_ext.GFX_VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
     if ((*image).layout != vk_ext.GFX_VK_IMAGE_LAYOUT_UNDEFINED) {
@@ -3197,7 +3249,7 @@ int32 function image_record_upload(
         bufferRowLength: 0 as uint32,
         bufferImageHeight: 0 as uint32,
         imageSubresource: vk_ext.GfxVkImageSubresourceLayers {
-            aspectMask: aspect,
+            aspectMask: copy_aspect,
             mipLevel: 0 as uint32,
             baseArrayLayer: 0 as uint32,
             layerCount: 1 as uint32
@@ -3378,6 +3430,7 @@ public int32 function image_readback(
         return image_fail(state, cmd_err, 0 as int32);
     }
     let uint32 aspect = image_format_aspect((*state).format);
+    let uint32 copy_aspect = image_format_copy_aspect((*state).format);
     var uint32 src_access = 0 as uint32;
     var uint32 src_stage = vk_ext.GFX_VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
     if ((*state).layout != vk_ext.GFX_VK_IMAGE_LAYOUT_UNDEFINED) {
@@ -3408,7 +3461,7 @@ public int32 function image_readback(
         bufferRowLength: 0 as uint32,
         bufferImageHeight: 0 as uint32,
         imageSubresource: vk_ext.GfxVkImageSubresourceLayers {
-            aspectMask: aspect,
+            aspectMask: copy_aspect,
             mipLevel: 0 as uint32,
             baseArrayLayer: 0 as uint32,
             layerCount: 1 as uint32
@@ -4048,6 +4101,7 @@ public struct GfxFormatSupportOut {
     public int32 max_height;
     public int32 max_mip_levels;
     public bool is_depth;
+    public bool has_stencil;
     public int32 bytes_per_pixel;
 }
 
@@ -4067,6 +4121,7 @@ GfxFormatSupportOut function empty_format_support() {
         max_height: 0 as int32,
         max_mip_levels: 0 as int32,
         is_depth: false,
+        has_stencil: false,
         bytes_per_pixel: 0 as int32
     };
 }
@@ -4095,6 +4150,7 @@ public GfxFormatSupportOut function device_format_support(
     out.blit_src = (features & vk_ext.GFX_VK_FORMAT_FEATURE_BLIT_SRC_BIT) != (0 as uint32);
     out.blit_dst = (features & vk_ext.GFX_VK_FORMAT_FEATURE_BLIT_DST_BIT) != (0 as uint32);
     out.is_depth = image_format_is_depth(format);
+    out.has_stencil = image_format_has_stencil(format);
     out.bytes_per_pixel = image_format_bytes_per_pixel(format);
     if ((*device).owner.test_backend) {
         let int32 max_dim = (*device).max_image_dimension_2d;
@@ -4750,9 +4806,17 @@ int32 function image_format_vk(int32 format) {
     if (format == GFX_IMAGE_FORMAT_R32_UINT) {
         return vk_ext.GFX_VK_FORMAT_R32_UINT;
     }
+    if (format == GFX_IMAGE_FORMAT_DEPTH24_UNORM_STENCIL8) {
+        return vk_ext.GFX_VK_FORMAT_D24_UNORM_S8_UINT;
+    }
+    if (format == GFX_IMAGE_FORMAT_DEPTH32_FLOAT_STENCIL8) {
+        return vk_ext.GFX_VK_FORMAT_D32_SFLOAT_S8_UINT;
+    }
     return (0 - 1) as int32;
 }
 
+// 24/32-bit depth/stencil formats count as 4 bytes per texel here: that is
+// the size of the depth aspect that uploads and readbacks transfer.
 public int32 function image_format_bytes_per_pixel(int32 format) {
     if (format == GFX_IMAGE_FORMAT_R8_UNORM) {
         return 1 as int32;
@@ -4770,12 +4834,56 @@ public int32 function image_format_bytes_per_pixel(int32 format) {
 }
 
 bool function image_format_is_depth(int32 format) {
-    return format == GFX_IMAGE_FORMAT_DEPTH32_FLOAT;
+    return format == GFX_IMAGE_FORMAT_DEPTH32_FLOAT ||
+        format == GFX_IMAGE_FORMAT_DEPTH24_UNORM_STENCIL8 ||
+        format == GFX_IMAGE_FORMAT_DEPTH32_FLOAT_STENCIL8;
+}
+
+bool function image_format_has_stencil(int32 format) {
+    return format == GFX_IMAGE_FORMAT_DEPTH24_UNORM_STENCIL8 ||
+        format == GFX_IMAGE_FORMAT_DEPTH32_FLOAT_STENCIL8;
 }
 
 uint32 function image_format_aspect(int32 format) {
+    if (image_format_has_stencil(format)) {
+        return vk_ext.GFX_VK_IMAGE_ASPECT_DEPTH_BIT |
+            vk_ext.GFX_VK_IMAGE_ASPECT_STENCIL_BIT;
+    }
     if (image_format_is_depth(format)) {
         return vk_ext.GFX_VK_IMAGE_ASPECT_DEPTH_BIT;
+    }
+    return vk_ext.GFX_VK_IMAGE_ASPECT_COLOR_BIT;
+}
+
+// Aspect mask for buffer/image copies. Combined depth/stencil formats copy one
+// aspect at a time, so uploads and readbacks operate on the depth aspect.
+uint32 function image_format_copy_aspect(int32 format) {
+    if (image_format_is_depth(format)) {
+        return vk_ext.GFX_VK_IMAGE_ASPECT_DEPTH_BIT;
+    }
+    return vk_ext.GFX_VK_IMAGE_ASPECT_COLOR_BIT;
+}
+
+int32 function image_aspect_kind_for_format(int32 format) {
+    if (image_format_has_stencil(format)) {
+        return GFX_IMAGE_ASPECT_DEPTH_STENCIL;
+    }
+    if (image_format_is_depth(format)) {
+        return GFX_IMAGE_ASPECT_DEPTH;
+    }
+    return GFX_IMAGE_ASPECT_COLOR;
+}
+
+uint32 function image_aspect_kind_vk(int32 aspect_kind) {
+    if (aspect_kind == GFX_IMAGE_ASPECT_DEPTH) {
+        return vk_ext.GFX_VK_IMAGE_ASPECT_DEPTH_BIT;
+    }
+    if (aspect_kind == GFX_IMAGE_ASPECT_STENCIL) {
+        return vk_ext.GFX_VK_IMAGE_ASPECT_STENCIL_BIT;
+    }
+    if (aspect_kind == GFX_IMAGE_ASPECT_DEPTH_STENCIL) {
+        return vk_ext.GFX_VK_IMAGE_ASPECT_DEPTH_BIT |
+            vk_ext.GFX_VK_IMAGE_ASPECT_STENCIL_BIT;
     }
     return vk_ext.GFX_VK_IMAGE_ASPECT_COLOR_BIT;
 }
@@ -7246,6 +7354,7 @@ public struct GfxPipelineDescIn {
     public int32 front_face;
     public bool depth_test;
     public bool depth_write;
+    public int32 depth_format;
     public int32 color_format;
     public int32 vertex_binding_count;
     public GfxVertexBindingIn[4] vertex_bindings;
@@ -7279,6 +7388,7 @@ public GfxPipelineDescIn function empty_pipeline_desc_in() {
         front_face: GFX_FRONT_FACE_COUNTER_CLOCKWISE,
         depth_test: false,
         depth_write: false,
+        depth_format: GFX_IMAGE_FORMAT_DEPTH32_FLOAT,
         color_format: GFX_IMAGE_FORMAT_RGBA8_UNORM,
         vertex_binding_count: 0 as int32,
         vertex_bindings: [b, b, b, b],
@@ -7342,6 +7452,7 @@ vt.VkRenderPass function render_pass_create_for_layout(
     borrow mut ptr GfxDeviceState device,
     int32 color_format,
     bool with_depth,
+    int32 depth_format,
     borrow mut ptr int32 out_result
 ) {
     (*out_result) = 0 as int32;
@@ -7351,6 +7462,20 @@ vt.VkRenderPass function render_pass_create_for_layout(
     let int32 vk_color = image_format_vk(color_format);
     if (vk_color < (0 as int32) || image_format_is_depth(color_format)) {
         return nullptr;
+    }
+    var int32 vk_depth = vt.VK_FORMAT_D32_SFLOAT;
+    if (with_depth) {
+        if (image_format_vk(depth_format) < (0 as int32) ||
+            !image_format_is_depth(depth_format)) {
+            return nullptr;
+        }
+        vk_depth = image_format_vk(depth_format);
+    }
+    var int32 stencil_load = vt.VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    var int32 stencil_store = vt.VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    if (with_depth && image_format_has_stencil(depth_format)) {
+        stencil_load = vt.VK_ATTACHMENT_LOAD_OP_CLEAR;
+        stencil_store = vt.VK_ATTACHMENT_STORE_OP_STORE;
     }
     var vt.VkAttachmentDescription[2] atts = [
         vt.VkAttachmentDescription {
@@ -7366,12 +7491,12 @@ vt.VkRenderPass function render_pass_create_for_layout(
         },
         vt.VkAttachmentDescription {
             flags: 0 as uint32,
-            format: vt.VK_FORMAT_D32_SFLOAT,
+            format: vk_depth,
             samples: vt.VK_SAMPLE_COUNT_1_BIT,
             loadOp: vt.VK_ATTACHMENT_LOAD_OP_CLEAR,
             storeOp: vt.VK_ATTACHMENT_STORE_OP_DONT_CARE,
-            stencilLoadOp: vt.VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-            stencilStoreOp: vt.VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            stencilLoadOp: stencil_load,
+            stencilStoreOp: stencil_store,
             initialLayout: vt.VK_IMAGE_LAYOUT_UNDEFINED,
             finalLayout: vt.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
         }
@@ -7728,6 +7853,7 @@ public struct GfxPipelineState {
     public uint32 vertex_binding_mask;
     public int32 color_format;
     public bool uses_depth;
+    public int32 depth_format;
     public int32 topology;
     public bool is_compute;
     public bool from_cache;
@@ -7752,6 +7878,7 @@ void function pipeline_reset(borrow mut ptr GfxPipelineState state) {
     (*state).vertex_binding_mask = 0 as uint32;
     (*state).color_format = GFX_IMAGE_FORMAT_RGBA8_UNORM;
     (*state).uses_depth = false;
+    (*state).depth_format = GFX_IMAGE_FORMAT_DEPTH32_FLOAT;
     (*state).topology = GFX_TOPOLOGY_TRIANGLE_LIST;
     (*state).is_compute = false;
     (*state).from_cache = false;
@@ -7796,6 +7923,12 @@ bool function pipeline_desc_is_valid(borrow ptr GfxPipelineDescIn desc) {
     }
     if ((*desc).depth_write && !(*desc).depth_test) {
         return false;
+    }
+    if ((*desc).depth_test) {
+        if (image_format_vk((*desc).depth_format) < (0 as int32) ||
+            !image_format_is_depth((*desc).depth_format)) {
+            return false;
+        }
     }
     if ((*desc).vertex_binding_count < (0 as int32) ||
         (*desc).vertex_binding_count > GFX_MAX_VERTEX_BINDINGS) {
@@ -7936,6 +8069,7 @@ void function pipeline_build(
         (*state).vertex_binding_mask = tmask;
         (*state).color_format = (*desc).color_format;
         (*state).uses_depth = (*desc).depth_test;
+        (*state).depth_format = (*desc).depth_format;
         (*state).topology = (*desc).topology;
         (*state).is_compute = false;
         (*state).from_cache = from_cache;
@@ -7955,7 +8089,11 @@ void function pipeline_build(
 
     var int32 rp_result = 0 as int32;
     var vt.VkRenderPass temp_render_pass = render_pass_create_for_layout(
-        device, (*desc).color_format, (*desc).depth_test, &rp_result
+        device,
+        (*desc).color_format,
+        (*desc).depth_test,
+        (*desc).depth_format,
+        &rp_result
     );
     if (temp_render_pass == nullptr) {
         pipeline_fail(state, GFX_ERR_PIPELINE_CREATION_FAILED, rp_result);
@@ -8231,6 +8369,7 @@ void function pipeline_build(
     (*state).vertex_binding_mask = binding_mask;
     (*state).color_format = (*desc).color_format;
     (*state).uses_depth = (*desc).depth_test;
+    (*state).depth_format = (*desc).depth_format;
     (*state).topology = (*desc).topology;
     (*state).from_cache = from_cache;
     (*state).alive = true;
@@ -8298,6 +8437,7 @@ void function pipeline_build_compute(
         (*state).vertex_binding_mask = 0 as uint32;
         (*state).color_format = GFX_IMAGE_FORMAT_RGBA8_UNORM;
         (*state).uses_depth = false;
+        (*state).depth_format = GFX_IMAGE_FORMAT_RGBA8_UNORM;
         (*state).topology = GFX_TOPOLOGY_TRIANGLE_LIST;
         (*state).is_compute = true;
         (*state).from_cache = from_cache;
@@ -8369,6 +8509,7 @@ void function pipeline_build_compute(
     (*state).vertex_binding_mask = 0 as uint32;
     (*state).color_format = GFX_IMAGE_FORMAT_RGBA8_UNORM;
     (*state).uses_depth = false;
+    (*state).depth_format = GFX_IMAGE_FORMAT_RGBA8_UNORM;
     (*state).topology = GFX_TOPOLOGY_TRIANGLE_LIST;
     (*state).is_compute = true;
     (*state).from_cache = from_cache;
@@ -8520,6 +8661,10 @@ public int32 function pipeline_error_code(borrow ptr GfxPipelineState state) {
 
 public int32 function pipeline_color_format(borrow ptr GfxPipelineState state) {
     return (*state).color_format;
+}
+
+public int32 function pipeline_depth_format(borrow ptr GfxPipelineState state) {
+    return (*state).depth_format;
 }
 
 public bool function pipeline_uses_depth(borrow ptr GfxPipelineState state) {
@@ -8681,7 +8826,8 @@ public void function render_target_init(
         render_target_rollback(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
         return;
     }
-    if (depth_format != GFX_IMAGE_FORMAT_DEPTH32_FLOAT) {
+    if (image_format_vk(depth_format) < (0 as int32) ||
+        !image_format_is_depth(depth_format)) {
         render_target_rollback(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
         return;
     }
@@ -8734,7 +8880,8 @@ public void function render_target_init(
             height,
             1 as int32,
             depth_format,
-            GFX_IMAGE_USAGE_DEFAULT
+            GFX_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT |
+                GFX_IMAGE_USAGE_TRANSFER_SRC
         );
         if (!image_is_valid(depth_img)) {
             render_target_rollback(
@@ -8908,6 +9055,7 @@ public struct GfxEncoderRenderPassEntry {
     public ptr void color_image_owner;
     public ptr void depth_image_owner;
     public int32 color_format;
+    public int32 depth_format;
     public bool uses_depth;
     public int32 width;
     public int32 height;
@@ -8960,6 +9108,7 @@ public struct GfxCommandEncoderState {
     public int32 pass_count;
     public int32 active_pass;
     public int32 active_color_format;
+    public int32 active_depth_format;
     public bool active_uses_depth;
     public int32 active_width;
     public int32 active_height;
@@ -9033,6 +9182,7 @@ GfxEncoderRenderPassEntry function empty_encoder_pass_entry() {
         color_image_owner: nullptr,
         depth_image_owner: nullptr,
         color_format: GFX_IMAGE_FORMAT_RGBA8_UNORM,
+        depth_format: GFX_IMAGE_FORMAT_RGBA8_UNORM,
         uses_depth: false,
         width: 0 as int32,
         height: 0 as int32
@@ -9075,6 +9225,7 @@ GfxEncoderPassCreated function empty_encoder_pass_created() {
 GfxEncoderPassCreated function encoder_create_pass(
     borrow mut ptr GfxDeviceState dev,
     int32 color_format,
+    int32 depth_format,
     vt.VkImageView color_view,
     vt.VkImageView depth_view,
     bool with_depth,
@@ -9090,6 +9241,15 @@ GfxEncoderPassCreated function encoder_create_pass(
     if (vk_color < (0 as int32) || image_format_is_depth(color_format)) {
         out.error_kind = GFX_ERR_INVALID_ARGUMENT;
         return out;
+    }
+    var int32 vk_depth = vt.VK_FORMAT_D32_SFLOAT;
+    if (with_depth) {
+        if (image_format_vk(depth_format) < (0 as int32) ||
+            !image_format_is_depth(depth_format)) {
+            out.error_kind = GFX_ERR_INVALID_ARGUMENT;
+            return out;
+        }
+        vk_depth = image_format_vk(depth_format);
     }
     if ((*dev).owner.test_backend) {
         var ptr GfxDeviceState raw_dev = dev as ptr GfxDeviceState;
@@ -9118,6 +9278,8 @@ GfxEncoderPassCreated function encoder_create_pass(
             (*dev).render_pass_cache[ci].color_format == color_format &&
             (*dev).render_pass_cache[ci].color_initial_layout == color_initial_layout &&
             (*dev).render_pass_cache[ci].with_depth == with_depth &&
+            (!with_depth ||
+                (*dev).render_pass_cache[ci].depth_format == depth_format) &&
             (*dev).render_pass_cache[ci].clear_color == clear_color &&
             (!with_depth || (
                 (*dev).render_pass_cache[ci].clear_depth == clear_depth &&
@@ -9141,6 +9303,12 @@ GfxEncoderPassCreated function encoder_create_pass(
         if (clear_depth) {
             depth_load = vt.VK_ATTACHMENT_LOAD_OP_CLEAR;
         }
+        var int32 depth_stencil_load = vt.VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        var int32 depth_stencil_store = vt.VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        if (with_depth && image_format_has_stencil(depth_format)) {
+            depth_stencil_load = depth_load;
+            depth_stencil_store = vt.VK_ATTACHMENT_STORE_OP_STORE;
+        }
         var vt.VkAttachmentDescription[2] atts = [
             vt.VkAttachmentDescription {
                 flags: 0 as uint32,
@@ -9155,12 +9323,12 @@ GfxEncoderPassCreated function encoder_create_pass(
             },
             vt.VkAttachmentDescription {
                 flags: 0 as uint32,
-                format: vt.VK_FORMAT_D32_SFLOAT,
+                format: vk_depth,
                 samples: vt.VK_SAMPLE_COUNT_1_BIT,
                 loadOp: depth_load,
                 storeOp: vt.VK_ATTACHMENT_STORE_OP_STORE,
-                stencilLoadOp: vt.VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-                stencilStoreOp: vt.VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                stencilLoadOp: depth_stencil_load,
+                stencilStoreOp: depth_stencil_store,
                 initialLayout: depth_initial_layout,
                 finalLayout: vt.VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
             }
@@ -9226,6 +9394,7 @@ GfxEncoderPassCreated function encoder_create_pass(
             let int slot = (*dev).render_pass_cache_count as int;
             (*dev).render_pass_cache[slot].in_use = true;
             (*dev).render_pass_cache[slot].color_format = color_format;
+            (*dev).render_pass_cache[slot].depth_format = depth_format;
             (*dev).render_pass_cache[slot].color_initial_layout = color_initial_layout;
             (*dev).render_pass_cache[slot].depth_initial_layout = depth_initial_layout;
             (*dev).render_pass_cache[slot].with_depth = with_depth;
@@ -9291,6 +9460,7 @@ void function command_encoder_reset(borrow mut ptr GfxCommandEncoderState state)
     (*state).pass_count = 0 as int32;
     (*state).active_pass = (0 - 1) as int32;
     (*state).active_color_format = GFX_IMAGE_FORMAT_RGBA8_UNORM;
+    (*state).active_depth_format = GFX_IMAGE_FORMAT_RGBA8_UNORM;
     (*state).active_uses_depth = false;
     (*state).active_width = 0 as int32;
     (*state).active_height = 0 as int32;
@@ -9564,6 +9734,7 @@ public struct GfxEncoderDepthInput {
     public vt.VkImageView native_view;
     public ptr void owner;
     public bool present;
+    public int32 aspect;
 }
 
 void function encoder_begin_pass(
@@ -9617,6 +9788,7 @@ void function encoder_begin_pass(
     }
     var int32 color_initial = (*color_img).layout;
     var int32 depth_initial = vt.VK_IMAGE_LAYOUT_UNDEFINED;
+    var int32 depth_format = GFX_IMAGE_FORMAT_RGBA8_UNORM;
     let ptr void color_owner = (&*color_img) as ptr void;
     var ptr void depth_owner = color_owner;
     var vt.VkImageView depth_native = (*color_view).view;
@@ -9635,14 +9807,25 @@ void function encoder_begin_pass(
             command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
             return;
         }
-        if ((*d_img).format != GFX_IMAGE_FORMAT_DEPTH32_FLOAT ||
+        if (!image_format_is_depth((*d_img).format) ||
             (*d_img).width != (*color_view).width ||
             (*d_img).height != (*color_view).height) {
             command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
             return;
         }
+        // The depth attachment view must cover the format's full aspect:
+        // Depth for Depth32Float and DepthStencil for combined formats.
+        var bool depth_aspect_ok = depth.aspect == GFX_IMAGE_ASPECT_DEPTH;
+        if (image_format_has_stencil((*d_img).format)) {
+            depth_aspect_ok = depth.aspect == GFX_IMAGE_ASPECT_DEPTH_STENCIL;
+        }
+        if (!depth_aspect_ok) {
+            command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
+            return;
+        }
         depth_owner = (&*d_img) as ptr void;
         depth_initial = (*d_img).layout;
+        depth_format = (*d_img).format;
         depth_native = depth.native_view;
     }
     var bool color_seen = false;
@@ -9669,6 +9852,7 @@ void function encoder_begin_pass(
     let GfxEncoderPassCreated created = encoder_create_pass(
         dev,
         (*color_view).format,
+        depth_format,
         (*color_view).view,
         depth_native,
         with_depth,
@@ -9691,6 +9875,7 @@ void function encoder_begin_pass(
         color_image_owner: color_owner,
         depth_image_owner: depth_owner,
         color_format: (*color_view).format,
+        depth_format: depth_format,
         uses_depth: with_depth,
         width: (*color_view).width,
         height: (*color_view).height
@@ -9699,6 +9884,7 @@ void function encoder_begin_pass(
     (*state).pass_count = (*state).pass_count + (1 as int32);
     (*state).in_render_pass = true;
     (*state).active_color_format = (*color_view).format;
+    (*state).active_depth_format = depth_format;
     (*state).active_uses_depth = with_depth;
     (*state).active_width = (*color_view).width;
     (*state).active_height = (*color_view).height;
@@ -9778,7 +9964,8 @@ public void function command_encoder_begin_render_pass(
     let GfxEncoderDepthInput depth = GfxEncoderDepthInput {
         native_view: nullptr,
         owner: nullptr,
-        present: false
+        present: false,
+        aspect: GFX_IMAGE_ASPECT_COLOR
     };
     encoder_begin_pass(state, color_view, depth, desc, false);
 }
@@ -9792,12 +9979,14 @@ public void function command_encoder_begin_render_pass_with_depth(
     var GfxEncoderDepthInput depth = GfxEncoderDepthInput {
         native_view: nullptr,
         owner: nullptr,
-        present: false
+        present: false,
+        aspect: GFX_IMAGE_ASPECT_COLOR
     };
     if (image_view_is_valid(depth_view)) {
         depth.native_view = (*depth_view).view;
         depth.owner = (*depth_view).image_owner;
         depth.present = true;
+        depth.aspect = (*depth_view).aspect;
     }
     encoder_begin_pass(state, color_view, depth, desc, true);
 }
@@ -9828,13 +10017,15 @@ public void function command_encoder_begin_render_target_pass(
     var GfxEncoderDepthInput depth = GfxEncoderDepthInput {
         native_view: nullptr,
         owner: nullptr,
-        present: false
+        present: false,
+        aspect: GFX_IMAGE_ASPECT_COLOR
     };
     if (with_depth) {
         var ptr GfxImageViewState depth_view = &(*target).depth_view;
         depth.native_view = (*depth_view).view;
         depth.owner = (*depth_view).image_owner;
         depth.present = true;
+        depth.aspect = (*depth_view).aspect;
     }
     encoder_begin_pass(state, color_view, depth, desc, with_depth);
 }
@@ -9853,6 +10044,7 @@ public int32 function command_encoder_end_render_pass(
     (*state).in_render_pass = false;
     (*state).active_pass = (0 - 1) as int32;
     (*state).active_color_format = GFX_IMAGE_FORMAT_RGBA8_UNORM;
+    (*state).active_depth_format = GFX_IMAGE_FORMAT_RGBA8_UNORM;
     (*state).active_uses_depth = false;
     (*state).active_width = 0 as int32;
     (*state).active_height = 0 as int32;
@@ -9950,7 +10142,9 @@ public int32 function command_encoder_bind_pipeline(
         return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
     }
     if ((*pipeline).color_format != (*state).active_color_format ||
-        (*pipeline).uses_depth != (*state).active_uses_depth) {
+        (*pipeline).uses_depth != (*state).active_uses_depth ||
+        ((*pipeline).uses_depth &&
+            (*pipeline).depth_format != (*state).active_depth_format)) {
         return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
     }
     var int si = 0;
@@ -10314,7 +10508,9 @@ int32 function command_encoder_prepare_draw(borrow mut ptr GfxCommandEncoderStat
         return command_encoder_fail(state, GFX_ERR_INVALID_STATE, 0 as int32);
     }
     if ((*pipeline).color_format != (*state).active_color_format ||
-        (*pipeline).uses_depth != (*state).active_uses_depth) {
+        (*pipeline).uses_depth != (*state).active_uses_depth ||
+        ((*pipeline).uses_depth &&
+            (*pipeline).depth_format != (*state).active_depth_format)) {
         return command_encoder_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
     }
     var int si = 0;
@@ -11639,6 +11835,7 @@ void function swapchain_invalidate_images(borrow mut ptr GfxSwapchainState state
         (*state).views[i].width = 0 as int32;
         (*state).views[i].height = 0 as int32;
         (*state).views[i].format = 0 as int32;
+        (*state).views[i].aspect = GFX_IMAGE_ASPECT_COLOR;
         (*state).views[i].alive = false;
         (*state).views[i].destroyed = true;
         (*state).views[i].error_kind = GFX_ERR_INVALID_STATE;
@@ -11718,6 +11915,7 @@ int32 function swapchain_sync_images(borrow mut ptr GfxSwapchainState state) {
             width: w,
             height: h,
             format: fmt,
+            aspect: GFX_IMAGE_ASPECT_COLOR,
             alive: true,
             destroyed: false,
             error_kind: GFX_ERR_NONE,
@@ -12542,7 +12740,8 @@ public void function command_encoder_begin_render_pass_frame(
     let GfxEncoderDepthInput depth = GfxEncoderDepthInput {
         native_view: nullptr,
         owner: nullptr,
-        present: false
+        present: false,
+        aspect: GFX_IMAGE_ASPECT_COLOR
     };
     command_encoder_begin_frame_pass(state, frame, depth, desc, false);
 }
@@ -12556,12 +12755,14 @@ public void function command_encoder_begin_render_pass_frame_with_depth(
     var GfxEncoderDepthInput depth = GfxEncoderDepthInput {
         native_view: nullptr,
         owner: nullptr,
-        present: false
+        present: false,
+        aspect: GFX_IMAGE_ASPECT_COLOR
     };
     if (image_view_is_valid(depth_view)) {
         depth.native_view = (*depth_view).view;
         depth.owner = (*depth_view).image_owner;
         depth.present = true;
+        depth.aspect = (*depth_view).aspect;
     }
     command_encoder_begin_frame_pass(state, frame, depth, desc, true);
 }
@@ -13056,8 +13257,8 @@ public GfxGraphResource function render_graph_resource(
 
 // Declares a resource and returns its index, or -1 with the error recorded.
 // Color and Texture resources require a non-depth color format; Depth
-// resources require Depth32Float. Declaring after a successful compile
-// invalidates the compiled result.
+// resources require any depth-class format. Declaring after a successful
+// compile invalidates the compiled result.
 public int32 function render_graph_add_resource(
     borrow mut ptr GfxRenderGraphState state,
     int32 kind,
@@ -13083,7 +13284,7 @@ public int32 function render_graph_add_resource(
         return none;
     }
     if (kind == GFX_GRAPH_RESOURCE_DEPTH) {
-        if (format != GFX_IMAGE_FORMAT_DEPTH32_FLOAT) {
+        if (!image_format_is_depth(format)) {
             render_graph_fail(state, GFX_ERR_INVALID_ARGUMENT, 0 as int32);
             return none;
         }

@@ -20,7 +20,7 @@ missing (see `docs/limitations.md` for user-facing gaps).
   and the test backend — `d88cc41`
 - [x] Explicit readback buffer kind
 - [x] More image formats, format-feature discovery, and usage validation
-- [ ] Depth/stencil formats and views
+- [x] Depth/stencil formats and views
 - [ ] Storage images with descriptor integration
 - [ ] Timeline semaphores and improved fence/timeline deferred retirement
 - [ ] Explicit device-loss policy (no false recovery claims)

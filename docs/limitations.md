@@ -112,8 +112,20 @@ MVP scope is deliberately narrow. For positive coverage, see
   read `Rgba32Float` sources, and does not convert sRGB to `Rgba32Float`.
   Source and destination buffers must not overlap. There is no
   `Rgba32Float`/depth format conversion.
-- Bind group image updates reject depth-format views. Only color sampling is
-  exposed; depth sampling and comparison samplers are not available.
+- Bind group image updates reject depth-format views (including combined
+  depth/stencil views). Only color sampling is exposed; depth sampling and
+  comparison samplers are not available.
+- Combined depth/stencil formats (`Depth24UnormStencil8`,
+  `Depth32FloatStencil8`) support attachment, transfers, and aspect views, but
+  there is no stencil state or stencil test in pipelines, no stencil upload or
+  readback path (image upload/readback and `RenderTarget.read_depth` copy the
+  depth aspect only; combined-format readback byte layout is
+  implementation-defined), and no sampled/blit support is claimed beyond what
+  `Device.format_support` reports. Hardware support for these formats is
+  device-dependent and not guaranteed; the validated Intel adapter was used for
+  the feature-gated checks only. Aspect-subset views (`Depth`/`Stencil` on
+  combined images, `Depth` on `Depth32Float`) are for transfers, readback, and
+  inspection; render-pass depth attachments require the full-aspect view.
 - `DescriptorKind.StorageImage` exists in the public enum but is rejected with
   `Unsupported`; storage images are not implemented.
 - Sampler addressing supports `Repeat`, `MirroredRepeat`, `ClampToEdge`, and
@@ -140,11 +152,11 @@ MVP scope is deliberately narrow. For positive coverage, see
   depth-bias state, stencil state, multisampling state, or viewport/scissor as
   pipeline state. Blending is off; alpha blending is not available.
 - `Pipeline.uses_depth()` comes from `PipelineDesc.depth_test`, and a pipeline
-  may only be bound in a pass whose `use_depth` matches. Depth behavior is
-  limited to the `depth_test` and `depth_write` flags in `PipelineDesc`
-  (`depth_write = true` with `depth_test = false` is rejected as an invalid
-  description; depth compare is always less-or-equal); there is no stencil or
-  depth-bias state.
+  may only be bound in a pass whose `use_depth` and depth attachment format
+  match. Depth behavior is limited to the `depth_test`, `depth_write`, and
+  `depth_format` fields in `PipelineDesc` (`depth_write = true` with
+  `depth_test = false` is rejected as an invalid description; depth compare is
+  always less-or-equal); there is no stencil test or depth-bias state.
 - Pipeline caches are opaque blobs and are validated against driver/device
   data. The test backend rejects cache save/load with `Unsupported`. On the
   validated Intel driver, a reused non-empty pipeline cache made compute

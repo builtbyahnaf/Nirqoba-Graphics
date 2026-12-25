@@ -25,7 +25,9 @@ gfx.ImageFormat function format_at(int index) {
     if (index == 7) { return gfx.ImageFormat.Rg8Unorm; }
     if (index == 8) { return gfx.ImageFormat.Rgba16Float; }
     if (index == 9) { return gfx.ImageFormat.R32Float; }
-    return gfx.ImageFormat.R32Uint;
+    if (index == 10) { return gfx.ImageFormat.R32Uint; }
+    if (index == 11) { return gfx.ImageFormat.Depth24UnormStencil8; }
+    return gfx.ImageFormat.Depth32FloatStencil8;
 }
 
 int32 function expected_bpp(int index) {
@@ -113,7 +115,7 @@ int function main() {
 
     // Bytes per pixel for every known format and an unknown enum value.
     var int f = 0;
-    while (f < 11) {
+    while (f < 13) {
         let gfx.ImageFormat fmt = format_at(f);
         failures = check(
             gfx.image_format_bytes_per_pixel(fmt) == expected_bpp(f),
@@ -131,10 +133,11 @@ int function main() {
     var gfx.Adapter test_adapter = test_inst.request_adapter();
     var gfx.Device test_dev = test_adapter.request_device();
     var int index = 0;
-    while (index < 11) {
+    while (index < 13) {
         let gfx.ImageFormat fmt = format_at(index);
         let gfx.FormatSupport sup = test_dev.format_support(fmt);
-        let bool depth = index == 5;
+        let bool depth = index == 5 || index == 11 || index == 12;
+        let bool stencil = index == 11 || index == 12;
         failures = check(sup.supported, failures);
         failures = check(sup.sampled, failures);
         failures = check(sup.transfer_src, failures);
@@ -144,8 +147,13 @@ int function main() {
         failures = check(sup.color_attachment == !depth, failures);
         failures = check(sup.depth_stencil_attachment == depth, failures);
         failures = check(sup.storage == is_test_storage_format(index), failures);
-        failures = check(sup.linear_filter == (index != 5 && index != 10), failures);
+        failures = check(
+            sup.linear_filter ==
+                (index != 5 && index != 10 && index != 11 && index != 12),
+            failures
+        );
         failures = check(sup.is_depth == depth, failures);
+        failures = check(sup.has_stencil == stencil, failures);
         failures = check(sup.bytes_per_pixel == expected_bpp(index), failures);
         failures = check(sup.max_width == (16384 as int32), failures);
         failures = check(sup.max_height == (16384 as int32), failures);
@@ -159,6 +167,8 @@ int function main() {
     failures = check(!unknown_sup.storage, failures);
     failures = check(!unknown_sup.color_attachment, failures);
     failures = check(!unknown_sup.depth_stencil_attachment, failures);
+    failures = check(!unknown_sup.is_depth, failures);
+    failures = check(!unknown_sup.has_stencil, failures);
     failures = check(unknown_sup.max_width == (0 as int32), failures);
     failures = check(unknown_sup.max_mip_levels == (0 as int32), failures);
     failures = check(unknown_sup.bytes_per_pixel == (0 as int32), failures);
@@ -174,6 +184,32 @@ int function main() {
     failures = roundtrip(
         &test_dev, gfx.ImageFormat.Depth32Float, usage_depth_default, failures
     );
+    failures = roundtrip(
+        &test_dev, gfx.ImageFormat.Depth24UnormStencil8, usage_depth_default,
+        failures
+    );
+    failures = roundtrip(
+        &test_dev, gfx.ImageFormat.Depth32FloatStencil8, usage_depth_default,
+        failures
+    );
+
+    // Format class helpers agree with the discovery table.
+    failures = check(gfx.image_format_is_depth(gfx.ImageFormat.Depth32Float), failures);
+    failures = check(
+        gfx.image_format_is_depth(gfx.ImageFormat.Depth24UnormStencil8), failures
+    );
+    failures = check(
+        gfx.image_format_is_depth(gfx.ImageFormat.Depth32FloatStencil8), failures
+    );
+    failures = check(!gfx.image_format_is_depth(gfx.ImageFormat.Rgba8Unorm), failures);
+    failures = check(!gfx.image_format_has_stencil(gfx.ImageFormat.Depth32Float), failures);
+    failures = check(
+        gfx.image_format_has_stencil(gfx.ImageFormat.Depth24UnormStencil8), failures
+    );
+    failures = check(
+        gfx.image_format_has_stencil(gfx.ImageFormat.Depth32FloatStencil8), failures
+    );
+    failures = check(!gfx.image_format_has_stencil(gfx.ImageFormat.Rgba8Unorm), failures);
 
     // Test backend usage validation.
     let gfx.ResourceStats test_base = test_dev.resource_stats();
@@ -198,6 +234,21 @@ int function main() {
     failures = failed_create_with_usage(
         &test_dev, gfx.ImageFormat.Depth32Float,
         gfx.GFX_IMAGE_USAGE_STORAGE,
+        gfx.ErrorKind.InvalidArgument, failures
+    );
+    failures = failed_create_with_usage(
+        &test_dev, gfx.ImageFormat.Depth24UnormStencil8,
+        gfx.GFX_IMAGE_USAGE_COLOR_ATTACHMENT,
+        gfx.ErrorKind.InvalidArgument, failures
+    );
+    failures = failed_create_with_usage(
+        &test_dev, gfx.ImageFormat.Depth32FloatStencil8,
+        gfx.GFX_IMAGE_USAGE_STORAGE,
+        gfx.ErrorKind.InvalidArgument, failures
+    );
+    failures = failed_create_with_usage(
+        &test_dev, gfx.ImageFormat.Rgba8Unorm,
+        gfx.GFX_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT,
         gfx.ErrorKind.InvalidArgument, failures
     );
     failures = failed_create_with_usage(
@@ -258,26 +309,38 @@ int function main() {
         return 1;
     }
     index = 0;
-    while (index < 11) {
+    while (index < 13) {
         let gfx.ImageFormat fmt = format_at(index);
         let gfx.FormatSupport sup = device.format_support(fmt);
-        let bool depth = index == 5;
+        let bool depth = index == 5 || index == 11 || index == 12;
+        let bool stencil = index == 11 || index == 12;
         failures = check(sup.supported, failures);
-        failures = check(sup.sampled, failures);
-        failures = check(sup.transfer_src, failures);
-        failures = check(sup.transfer_dst, failures);
         failures = check(sup.is_depth == depth, failures);
+        failures = check(sup.has_stencil == stencil, failures);
         failures = check(sup.bytes_per_pixel == expected_bpp(index), failures);
-        failures = check(sup.max_width > (0 as int32), failures);
-        failures = check(sup.max_height > (0 as int32), failures);
-        failures = check(sup.max_mip_levels > (0 as int32), failures);
-        failures = check(sup.max_width <= (16384 as int32), failures);
-        failures = check(sup.max_height <= (16384 as int32), failures);
-        if (index >= 6) {
+        if (index >= 11) {
+            // Combined depth/stencil support varies by device; only the
+            // format class and packed size are guaranteed. Feature-gated
+            // checks below cover usage validation.
+        } else {
+            failures = check(sup.sampled, failures);
+            failures = check(sup.transfer_src, failures);
+            failures = check(sup.transfer_dst, failures);
+            failures = check(sup.max_width > (0 as int32), failures);
+            failures = check(sup.max_height > (0 as int32), failures);
+            failures = check(sup.max_mip_levels > (0 as int32), failures);
+            failures = check(sup.max_width <= (16384 as int32), failures);
+            failures = check(sup.max_height <= (16384 as int32), failures);
+        }
+        if (index >= 6 && index <= 10) {
             failures = roundtrip(&device, fmt, usage_color_default, failures);
         }
         index = index + 1;
     }
+    let gfx.FormatSupport hw_unknown_sup =
+        device.format_support(42 as gfx.ImageFormat);
+    failures = check(!hw_unknown_sup.has_stencil, failures);
+    failures = check(!hw_unknown_sup.is_depth, failures);
     let gfx.FormatSupport hw_unknown =
         device.format_support(42 as gfx.ImageFormat);
     failures = check(!hw_unknown.supported, failures);

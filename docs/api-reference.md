@@ -162,8 +162,13 @@ public struct BufferDesc { public uint64 size; public BufferKind kind; public bo
 
 public enum ImageFormat {
     Rgba8Unorm, Rgba8Srgb, Bgra8Unorm, Bgra8Srgb, Rgba32Float, Depth32Float,
-    R8Unorm, Rg8Unorm, Rgba16Float, R32Float, R32Uint
+    R8Unorm, Rg8Unorm, Rgba16Float, R32Float, R32Uint,
+    Depth24UnormStencil8, Depth32FloatStencil8
 }
+// Selects the aspect a view exposes. Color formats allow only Color;
+// Depth32Float allows only Depth; combined formats allow Depth, Stencil, or
+// DepthStencil.
+public enum ImageAspect { Color, Depth, Stencil, DepthStencil }
 public struct ImageDesc {
     public int32 width;
     public int32 height;
@@ -196,6 +201,7 @@ public struct FormatSupport {
     public int32 max_height;
     public int32 max_mip_levels;
     public bool is_depth;
+    public bool has_stencil;
     public int32 bytes_per_pixel;
 }
 
@@ -244,28 +250,37 @@ Defaults and validation:
   format features) is `Unsupported`. Explicit usage replaces the default, so
   request transfer bits explicitly if uploads or readbacks are needed.
 - `image_format_bytes_per_pixel(format)` returns the tightly packed bytes per
-  pixel (1 `R8Unorm`, 2 `Rg8Unorm`, 4 for 8-bit RGBA/BGRA and single-channel
-  32-bit and depth formats, 8 `Rgba16Float`, 16 `Rgba32Float`; 0 for unknown
-  formats).
+  pixel (1 `R8Unorm`, 2 `Rg8Unorm`, 4 for 8-bit RGBA/BGRA, single-channel
+  32-bit formats, `Depth32Float`, and the combined depth/stencil formats,
+  8 `Rgba16Float`, 16 `Rgba32Float`; 0 for unknown formats).
+  `image_format_is_depth(format)` is true for `Depth32Float`,
+  `Depth24UnormStencil8`, and `Depth32FloatStencil8`;
+  `image_format_has_stencil(format)` is true for the two combined formats.
 - `Device.format_support(format)` reports optimal-tiling format features
   (sampled, storage, color/depth attachment, transfer, blit, linear filter),
-  `is_depth`, `bytes_per_pixel`, and the maximum width, height, and mip levels
-  for the default usage combination. Unknown formats and invalid devices return
-  `empty_format_support()` (all false, zero limits). On the test backend the
-  table is deterministic: every known format is sampled, transfer source and
-  destination, blit source and destination, and supports the attachment for its
-  class; linear filtering is reported for all formats except `Depth32Float` and
-  `R32Uint`; storage is reported only for `Rgba32Float`, `Rgba16Float`,
-  `R32Float`, and `R32Uint`; limits are 16384 x 16384 with 15 mip levels.
+  `is_depth`, `has_stencil`, `bytes_per_pixel`, and the maximum width, height,
+  and mip levels for the default usage combination. Unknown formats and invalid
+  devices return `empty_format_support()` (all false, zero limits). On the test
+  backend the table is deterministic: every known format is sampled, transfer
+  source and destination, blit source and destination, and supports the
+  attachment for its class; linear filtering is reported for all formats except
+  `Depth32Float`, `R32Uint`, `Depth24UnormStencil8`, and
+  `Depth32FloatStencil8`; storage is reported only for `Rgba32Float`,
+  `Rgba16Float`, `R32Float`, and `R32Uint`; limits are 16384 x 16384 with 15
+  mip levels. Real-device support for the combined formats is probed from the
+  driver and may be absent; feature-gate creation with
+  `depth_stencil_attachment`, `transfer_src`, and `transfer_dst`.
 - `default_sampler_desc()` is linear/linear with repeat addressing on U/V/W,
   anisotropy disabled, max anisotropy 1.0. Any enabled anisotropy sampler is
   rejected with `Unsupported`.
 - `default_render_target_desc()` has zero extent, `Rgba8Unorm` color,
   `has_depth = true`, and `Depth32Float` depth. `render_target_desc(w, h,
   format, with_depth)` fills the extent and selects a `Depth32Float` depth
-  attachment only when `with_depth` is true.
-- Color targets must use a non-depth format; the only supported depth format
-  is `Depth32Float`.
+  attachment only when `with_depth` is true; set `depth_format` on the returned
+  description to use `Depth24UnormStencil8` or `Depth32FloatStencil8`.
+- Color targets must use a non-depth format; `depth_format` must be one of the
+  three depth-class formats (`Depth32Float`, `Depth24UnormStencil8`,
+  `Depth32FloatStencil8`) and is validated even when `has_depth` is false.
 
 ### Shaders, vertices, and pipelines
 
@@ -301,6 +316,7 @@ public struct PipelineDesc {
     public FrontFace front_face;
     public bool depth_test;
     public bool depth_write;
+    public ImageFormat depth_format;
     public ImageFormat color_format;
     public int32 vertex_binding_count;
     public VertexBindingDesc[4] vertex_bindings;
@@ -310,8 +326,10 @@ public struct PipelineDesc {
 ```
 
 `default_pipeline_desc()` is `TriangleList`, cull `None`, front face
-`CounterClockwise`, depth test/write off, `Rgba8Unorm` color, and no vertex
-bindings or attributes. `vertex_binding_desc(binding, stride, instanced)` and
+`CounterClockwise`, depth test/write off, `Depth32Float` depth format,
+`Rgba8Unorm` color, and no vertex bindings or attributes. When `depth_test` is
+true, `depth_format` must be a depth-class format (otherwise
+`InvalidArgument`); when `depth_test` is false it is ignored for rendering. `vertex_binding_desc(binding, stride, instanced)` and
 `vertex_attribute_desc(location, binding, format, offset)` build entries.
 `pipeline_desc_apply_vertex_layout(desc, layout)` adds binding 0 with the
 layout stride and copies the layout's attributes.
@@ -517,8 +535,8 @@ public struct GraphTransition {
 `graph_pass_desc()` uses `-1` for "no attachment" and starts with no reads or
 explicit dependencies. `graph_resource_desc(kind, width, height, format)`
 builds a resource description. Color resources require a non-depth format;
-depth resources require `Depth32Float`; texture resources require a non-depth
-format. Fixed limits: 32 resources, 32 passes, 8 reads and 8 explicit
+depth resources require a depth-class format; texture resources require a
+non-depth format. Fixed limits: 32 resources, 32 passes, 8 reads and 8 explicit
 dependencies per pass, 320 planned transitions, and 1024 dependency edges. The
 render graph is a CPU-side planner only (see `RenderGraph`).
 
@@ -551,7 +569,7 @@ All root helpers are called through the root import, for example
 | Backends | `backend_info(kind)`, `resolve_backend(requested)`, `empty_capabilities()` |
 | Math | `quat_identity()`, `quat_from_axis_angle(axis, radians)`, `quat_conjugate(q)`, `quat_normalize(q)`, `quat_mul(a, b)`, `quat_rotate_vec3(q, v)`, `quat_to_mat4(q)`, `transform_identity()`, `transform_from_position(position)`, `transform_from_rotation(rotation)`, `transform_from_trs(position, rotation, scale)`, `transform_to_matrix(t)`, `transform_point(t, point)`, `transform_direction(t, direction)`, `transform_mul(parent, child)`, `mat4_ortho_vk(left, right, bottom, top, near_z, far_z)`, `camera_perspective(fov_y_radians, aspect, near_z, far_z)`, `camera_perspective_look_at(eye, target, up, fov_y_radians, aspect, near_z, far_z)`, `camera_orthographic_look_at(eye, target, up, view_height, aspect, near_z, far_z)`, `camera_view(c)`, `camera_projection(c)`, `camera_view_projection(c)`, `camera_is_valid(c)` |
 | Buffers | `buffer_desc(size, kind, host_visible)`, `storage_buffer_desc(size)`, `readback_buffer_desc(size)`, `create_storage_buffer(device, size)`, `create_readback_buffer(device, size)` |
-| Images and samplers | `image_desc(width, height, mip_levels, format)`, `image_desc_with_usage(width, height, mip_levels, format, usage)`, `depth_image_desc(width, height)`, `image_format_bytes_per_pixel(format)`, `empty_format_support()`, `sampler_desc(min_filter, mag_filter, address_u, address_v, address_w, anisotropy_enable, max_anisotropy)`, `default_sampler_desc()` (constants `GFX_IMAGE_USAGE_DEFAULT`, `GFX_IMAGE_USAGE_TRANSFER_SRC`, `GFX_IMAGE_USAGE_TRANSFER_DST`, `GFX_IMAGE_USAGE_SAMPLED`, `GFX_IMAGE_USAGE_STORAGE`, `GFX_IMAGE_USAGE_COLOR_ATTACHMENT`, `GFX_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT`) |
+| Images and samplers | `image_desc(width, height, mip_levels, format)`, `image_desc_with_usage(width, height, mip_levels, format, usage)`, `depth_image_desc(width, height)`, `image_format_bytes_per_pixel(format)`, `image_format_is_depth(format)`, `image_format_has_stencil(format)`, `empty_format_support()`, `sampler_desc(min_filter, mag_filter, address_u, address_v, address_w, anisotropy_enable, max_anisotropy)`, `default_sampler_desc()` (constants `GFX_IMAGE_USAGE_DEFAULT`, `GFX_IMAGE_USAGE_TRANSFER_SRC`, `GFX_IMAGE_USAGE_TRANSFER_DST`, `GFX_IMAGE_USAGE_SAMPLED`, `GFX_IMAGE_USAGE_STORAGE`, `GFX_IMAGE_USAGE_COLOR_ATTACHMENT`, `GFX_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT`) |
 | Render targets | `default_render_target_desc()`, `render_target_desc(width, height, color_format, with_depth)` |
 | Bind group layouts | `empty_bind_group_layout_desc()`, `bind_group_layout_add_binding(desc, binding, kind, stage)` |
 | Pipeline descriptors | `vertex_binding_desc(binding, stride, instanced)`, `vertex_attribute_desc(location, binding, format, offset)`, `default_pipeline_desc()`, `pipeline_desc_add_vertex_binding(desc, binding)`, `pipeline_desc_add_vertex_attribute(desc, attribute)`, `pipeline_desc_apply_vertex_layout(desc, layout)` |
@@ -886,6 +904,7 @@ usage() -> uint32
 memory_type_index() -> int32
 allocation_size() -> uint64
 create_view() -> ImageView
+create_aspect_view(ImageAspect aspect) -> ImageView
 upload(borrow ptr uint8 data, uint64 size) -> GraphicsError
 readback(borrow mut ptr uint8 out_data, uint64 size) -> GraphicsError
 generate_mipmaps() -> GraphicsError
@@ -897,6 +916,7 @@ last_error() -> GraphicsError
 width() -> int32
 height() -> int32
 format() -> ImageFormat
+aspect() -> ImageAspect
 destroy() -> void
 
 // Sampler
@@ -920,7 +940,11 @@ destroy() -> void
   exact base-level byte size (`width * height * image_format_bytes_per_pixel`).
   The image ends in a shader-read layout after upload; readback restores that
   layout. `usage()` returns the requested usage bits (`0` for an invalid or
-  failed image).
+  failed image). For combined depth/stencil formats, upload and readback
+  transfer the depth aspect only (4 bytes per pixel; stencil data is not
+  uploaded or read back, and the packed bit layout for readback is
+  implementation-defined). Upload and readback require the corresponding
+  transfer usage bits in an explicit usage combination.
 - Explicit `GFX_IMAGE_USAGE_STORAGE` is validated at image creation against the
   format features, but storage-image descriptor bindings are not yet
   implemented in this release (see `docs/limitations.md`).
@@ -929,7 +953,16 @@ destroy() -> void
   `Unsupported`. There is no public readback of non-base levels.
 - `Image.create_view` creates a 2D view for the full mip chain. Views of depth
   images can be used as depth attachments but are rejected for bind group image
-  updates.
+  updates. The view aspect follows the format: `Color` for color formats,
+  `Depth` for `Depth32Float`, and `DepthStencil` for combined formats.
+  `create_aspect_view(aspect)` selects an aspect explicitly: color images allow
+  only `Color`, `Depth32Float` allows only `Depth`, and combined formats allow
+  `Depth`, `Stencil`, or `DepthStencil`. A mismatched aspect returns a destroyed
+  view with `last_error().kind == InvalidArgument`; a destroyed/invalid image
+  returns `InvalidState`. `view.aspect()` reports the view's aspect. Aspect
+  views are for transfer, readback, and inspection; render-pass depth
+  attachments require a full-aspect depth view (`Depth` for `Depth32Float`,
+  `DepthStencil` for combined formats).
 - A `Texture` owns an image, a view, and a sampler. `upload` replaces its base
   level; `bind(group, binding)` is a convenience for
   `group.update_image_sampler(binding, texture image view, texture sampler)`.
@@ -957,10 +990,17 @@ destroy() -> void
 ```
 
 A render target owns a sampleable color attachment and, when requested, a
-`Depth32Float` depth attachment with a depth view. `upload_color` writes the
-base color level (exact byte count); `read_color` reads base-level color
-bytes; `read_depth` reads depth bytes (4 per pixel) and reports `Unsupported`
-or `InvalidArgument` when the target has no depth or the size is wrong.
+depth-class attachment (`Depth32Float`, `Depth24UnormStencil8`, or
+`Depth32FloatStencil8`) with a depth view. `upload_color` writes the base color
+level (exact byte count); `read_color` reads base-level color bytes;
+`read_depth` reads depth bytes (4 per pixel, including combined formats where
+the depth aspect is copied and the stencil aspect is not read back) and reports
+`InvalidState`/`InvalidArgument`/`Unsupported` when the target has no depth,
+the size is wrong, or the needed transfer feature is unavailable. The depth
+attachment is created with `DEPTH_STENCIL_ATTACHMENT | TRANSFER_SRC` usage, so
+target creation reports `Unsupported` if the device lacks transfer-source
+support for the chosen depth format. For combined formats the render pass uses
+`LOAD`/`CLEAR` and `STORE` for both the depth and stencil load/store ops.
 `bind_color_texture` binds the target's color view and sampler as a combined
 image sampler in a compatible bind group. Initialization validates dimensions
 and formats before allocating; a failure part-way (for example an anisotropic
@@ -1040,8 +1080,10 @@ destroy() -> void
   written. `load_pipeline_cache(path)` loads one, reporting an invalid handle
   on failure. Caches are validated against the current driver/device data.
 - `Pipeline` reports its configured color format, topology, whether depth is
-  used (`uses_depth()` equals `PipelineDesc.depth_test`), whether it was created
-  through a cached variant, and whether it is a compute pipeline.
+  used (`uses_depth()` equals `PipelineDesc.depth_test`), the depth attachment
+  format (`depth_format()`, defaulting to `Depth32Float`; compute pipelines
+  report `Rgba8Unorm`), whether it was created through a cached variant, and
+  whether it is a compute pipeline.
 
 ### CommandEncoder
 
@@ -1111,14 +1153,18 @@ Recording model:
   scissor commands require an active pass. Compute dispatch, compute barriers,
   and timer commands require the encoder to be recording and outside a pass.
 - `begin_render_pass`/`with_depth` render into image views (color format
-  `Rgba8Unorm`; optional `Depth32Float` depth view when `desc.use_depth` is
-  true); `begin_render_target_pass` uses the target's own color and optional
-  depth attachments according to `desc.use_depth`; the frame variants render
-  into the acquired swapchain image and optional depth view. Supplying a depth
-  view with `use_depth = false`, or omitting one with `use_depth = true`,
-  reports `InvalidArgument`.
-- `bind_pipeline` requires the pipeline's `uses_depth()` to match the pass's
-  `desc.use_depth`; a mismatch reports `InvalidArgument`. `bind_group` requires
+  must be a non-depth format; optional depth-class depth view when
+  `desc.use_depth` is true); `begin_render_target_pass` uses the target's own
+  color and optional depth attachments according to `desc.use_depth`; the frame
+  variants render into the acquired swapchain image and optional depth view.
+  Supplying a depth view with `use_depth = false`, omitting one with
+  `use_depth = true`, passing a non-depth color view, or passing a depth view
+  whose aspect does not cover the format's full aspect (`Depth` for
+  `Depth32Float`, `DepthStencil` for combined formats) reports
+  `InvalidArgument`.
+- `bind_pipeline` requires the pipeline's `uses_depth()` and `depth_format()`
+  to match the pass's `desc.use_depth` and depth attachment format; a mismatch
+  reports `InvalidArgument`. `bind_group` requires
   a set index present in the bound pipeline layout and a compatible group.
   `bind_vertex_buffer` offsets must be aligned and within the buffer; index
   buffers must be `Uint16` or `Uint32` compatible. Default viewport and scissor

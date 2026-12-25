@@ -111,10 +111,14 @@ var gfx.Pipeline pipeline = device.create_graphics_pipeline(
   format (swapchain `format()` for frame passes, target `color_format()` for
   target passes, `Rgba8Unorm` for the image-view render pass variants).
 - `Pipeline.uses_depth()` reflects `PipelineDesc.depth_test`. `bind_pipeline`
-  inside a pass requires `pipeline.uses_depth() == pass_desc.use_depth`;
-  otherwise it fails with `InvalidArgument`. A depth-tested pipeline needs a
-  pass and target/frame with a depth attachment; a color-only pass needs
-  `use_depth = false` and a pipeline created with `depth_test = false`.
+  inside a pass requires `pipeline.uses_depth() == pass_desc.use_depth` and,
+  when both use depth, `pipeline.depth_format()` must equal the pass's depth
+  attachment format (`Depth32Float`, `Depth24UnormStencil8`, or
+  `Depth32FloatStencil8`); otherwise it fails with `InvalidArgument`. A
+  depth-tested pipeline needs a pass and target/frame with a depth attachment;
+  a color-only pass needs `use_depth = false` and a pipeline created with
+  `depth_test = false`. Set `PipelineDesc.depth_format` to match the depth
+  target's format; the default is `Depth32Float`.
 - Topologies are `TriangleList`, `TriangleStrip`, `LineList`, and `PointList`.
   Cull modes are `None`, `Front`, `Back`; front face is `Clockwise` or
   `CounterClockwise`.
@@ -290,8 +294,9 @@ let gfx.GraphicsError up = img.upload(pixels, 256 as uint64);
 
 - Supported formats: `Rgba8Unorm`, `Rgba8Srgb`, `Bgra8Unorm`, `Bgra8Srgb`,
   `Rgba32Float`, `Depth32Float`, `R8Unorm`, `Rg8Unorm`, `Rgba16Float`,
-  `R32Float`, and `R32Uint`. Images are 2D, device-local, optimal tiling, with
-  positive width/height and a valid mip count.
+  `R32Float`, `R32Uint`, `Depth24UnormStencil8`, and `Depth32FloatStencil8`.
+  Images are 2D, device-local, optimal tiling, with positive width/height and a
+  valid mip count.
 - `Image.upload(data, size)` and `Image.readback(out, size)` cover the base mip
   only and require the exact base-level byte size
   (`width * height * gfx.image_format_bytes_per_pixel(format)`; depth readback
@@ -304,13 +309,26 @@ let gfx.GraphicsError up = img.upload(pixels, 256 as uint64);
   usage)` replaces it with an explicit combination of `GFX_IMAGE_USAGE_*` bits;
   request transfer bits yourself when uploading or reading back such an image.
   Unknown bits or class mismatches (for example `GFX_IMAGE_USAGE_STORAGE` or a
-  color attachment on `Depth32Float`) fail with `InvalidArgument`; usage the
-  format does not support on the device fails with `Unsupported`.
+  color attachment on `Depth32Float`, or a depth/stencil attachment on a color
+  format) fail with `InvalidArgument`; usage the format does not support on the
+  device fails with `Unsupported`.
 - `device.format_support(format)` returns a `FormatSupport` describing the
   device's features and limits for that format before you allocate anything.
+  `is_depth` and `has_stencil` identify the format class; combined
+  depth/stencil support varies by device, so gate `depth_stencil_attachment`,
+  `transfer_src`, and `transfer_dst` usage on the discovered flags.
   `image.usage()` reports the requested bits for a live image.
+- `image_format_is_depth(format)` and `image_format_has_stencil(format)` are
+  root helpers that classify formats without a device.
 - `ImageView` is created for the full 2D mip chain. Use it as a color
   attachment, depth attachment, or sampled image where the format is allowed.
+  `image.create_view()` selects the format's full aspect (`Color`, `Depth`, or
+  `DepthStencil` for combined formats); `image.create_aspect_view(aspect)`
+  selects `Depth`, `Stencil`, or `DepthStencil` on combined images. A mismatched
+  aspect returns an invalid view with `InvalidArgument`. For combined formats,
+  `upload`/`readback` transfer the depth aspect only (4 bytes per pixel), and
+  render-pass depth attachments must use the full-aspect view (`DepthStencil`
+  for combined formats, `Depth` for `Depth32Float`).
 - `Image.generate_mipmaps()` fills upper levels for 8-bit RGBA8/BGRA8 UNORM/sRGB
   images using linear blits (`vkCmdBlitImage`). Other formats report
   `Unsupported`. There is no public API to read a non-base mip level; tests
@@ -356,10 +374,14 @@ var gfx.RenderTarget target = device.create_render_target(
 ```
 
 - A render target owns a sampleable color attachment and optionally a
-  `Depth32Float` depth attachment. `upload_color` writes the base color level
-  with the exact byte count; `read_color` returns those bytes after GPU work is
-  complete; `read_depth` returns 4 bytes per pixel and requires a depth
-  attachment.
+  depth-class attachment (`Depth32Float`, `Depth24UnormStencil8`, or
+  `Depth32FloatStencil8` chosen via `RenderTargetDesc.depth_format`).
+  `upload_color` writes the base color level with the exact byte count;
+  `read_color` returns those bytes after GPU work is complete; `read_depth`
+  returns 4 bytes per pixel and requires a depth attachment (for combined
+  formats it copies the depth aspect only; the stencil aspect is not read
+  back). `render_target_desc` starts with `Depth32Float`; set `depth_format`
+  before creation to use a combined format.
 - `create_render_target_with_sampler(desc, sampler)` chooses the sampler used
   when sampling the color attachment; `create_render_target` uses the default
   sampler. `bind_color_texture(&group, binding)` binds the color view and that
@@ -442,13 +464,18 @@ and stop recording on the first failure. Key points:
    followed later by `wait()` is the asynchronous form.
 7. `target.read_color` requires the exact byte count (width x height x 4 for
    8-bit formats); `target.read_depth` requires width x height x 4 for
-   `Depth32Float`. Depth compare is less-or-equal, so clearing depth to 1.0
+   `Depth32Float` and the combined formats (the depth aspect is copied; stencil
+   is not read back). Depth compare is less-or-equal, so clearing depth to 1.0
    lets a full-screen triangle at depth 1.0 pass when depth writes are enabled.
+   The bound depth-tested pipeline's `depth_format` must match the target's
+   depth attachment format.
 
 For direct image-view textures the encoder also offers
 `begin_render_pass(&color_view, rp)` and
 `begin_render_pass_with_depth(&color_view, &depth_view, rp)`. These validate
-that the attachments use the expected formats and depth usage.
+that the attachments use the expected formats and depth usage; the depth view
+must cover the format's full aspect (`Depth` for `Depth32Float`, `DepthStencil`
+for combined formats).
 
 Validation behavior: a failed recorded call also puts the encoder in an error
 state; later recording calls report `InvalidState` until you destroy the
@@ -597,7 +624,8 @@ let gfx.GraphicsError compiled = graph.compile();
 
 - `add_color_resource`, `add_depth_resource`, and `add_texture_resource` return
   the new index or `-1` on error. Color and texture resources need non-depth
-  formats; depth resources require `Depth32Float`; extents must be positive.
+  formats; depth resources require a depth-class format (`Depth32Float`,
+  `Depth24UnormStencil8`, or `Depth32FloatStencil8`); extents must be positive.
 - Passes declare one color attachment, one depth attachment (or `-1`), up to 8
   reads, and up to 8 explicit `depends_on` pass indices. `add_pass` validates
   indices, kinds, formats, and that dependencies point to existing passes (and

@@ -37,6 +37,18 @@ uses its own release version, independent of the Nirqoba compiler version.
   mismatches are `InvalidArgument`; usage the device format does not support
   (queried from `vkGetPhysicalDeviceFormatProperties`) is `Unsupported`. The
   test backend uses a deterministic feature table.
+- Depth/stencil formats and aspect views: `ImageFormat.Depth24UnormStencil8`
+  and `ImageFormat.Depth32FloatStencil8`, `ImageAspect`, `FormatSupport.has_stencil`,
+  `image_format_is_depth`/`image_format_has_stencil`,
+  `Image.create_aspect_view`, and `ImageView.aspect()`. Image views validate
+  the selected aspect against the format class (color, depth-only, combined).
+  `PipelineDesc.depth_format` and `Pipeline.depth_format()` select and report
+  the depth attachment format; render passes, framebuffers, and the render
+  pass cache use the actual depth format, combined formats mirror depth
+  load/store ops for stencil, and the encoder rejects bind-pipeline depth
+  format mismatches and depth attachment views that do not cover the format's
+  full aspect. `RenderTargetDesc.depth_format` accepts the combined formats,
+  and render graph depth resources accept any depth-class format.
 
 ### Fixed
 

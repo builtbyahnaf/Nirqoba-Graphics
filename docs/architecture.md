@@ -191,8 +191,9 @@ and the steps for adding a platform.
 - `Pipeline` snapshots its layout's serials and vertex-binding mask at
   creation. A `BindGroup` created from a different layout instance (or a
   later-recreated layout) carries a different serial and is rejected at bind
-  time. `Pipeline` also records the color format and depth usage it was
-  compiled for, which the encoder checks against the active render pass.
+  time. `Pipeline` also records the color format, depth usage, and depth
+  attachment format it was compiled for, which the encoder checks against the
+  active render pass.
 - Uncached pipeline creation passes a transient `VkPipelineCache` through the
   same build path as `PipelineCache`-backed creation and destroys it
   afterwards, so there is one validation/creation code path regardless of
@@ -209,7 +210,9 @@ and the steps for adding a platform.
   tracking block before recording native commands. A recording error is
   sticky and blocks submission; `begin_render_pass` and
   `begin_render_pass_with_depth` cross-check the pass description against the
-  attachment views and the pipeline's format/depth state.
+  attachment views (including depth-view aspect coverage) and the pipeline's
+  format/depth state; `bind_pipeline` requires the depth format to equal the
+  pass's active depth attachment format.
 - Image layout tracking: the encoder reads each attachment's current layout
   from its internal image state when a pass begins. When a pass is submitted
   through `wait` (or `destroy` after a verified submit), the encoder updates
@@ -281,8 +284,10 @@ and the steps for adding a platform.
   `begin_render_pass_frame_with_depth(frame, depth_view, desc)` begin a render
   pass whose color attachment is the acquired swapchain image view. The
   desired `RenderPassDesc.use_depth` must match the entry point, depth
-  views must match the depth pipeline's format and the frame extent, and a
-  second encoder cannot begin a pass on a frame bound to another encoder.
+  views must match the depth pipeline's format, the frame extent, and the
+  full-aspect rule (`Depth` for `Depth32Float`, `DepthStencil` for combined
+  formats), and a second encoder cannot begin a pass on a frame bound to
+  another encoder.
   Encoder record failures set `error_kind` without invalidating the encoder.
 - Bind order: descriptor sets may be bound before the pipeline (each
   `BindGroup` is validated against its layout serial) and the encoder records
@@ -466,8 +471,9 @@ and the steps for adding a platform.
 
 - Image formats cover `Rgba8Unorm`, `Rgba8Srgb`, `Bgra8Unorm`, `Bgra8Srgb`,
   `Rgba32Float`, `Depth32Float`, `R8Unorm`, `Rg8Unorm`, `Rgba16Float`,
-  `R32Float`, and `R32Uint`. `image_init` validates the format, dimensions,
-  mip count, depth support, and requested usage bits before allocating.
+  `R32Float`, `R32Uint`, `Depth24UnormStencil8`, and `Depth32FloatStencil8`.
+  `image_init` validates the format, dimensions, mip count, depth support, and
+  requested usage bits before allocating.
   `usage = 0` resolves to the default combination (transfer source/destination,
   sampled, and the attachment matching the format class). Unknown usage bits
   and class mismatches are `InvalidArgument`; the required format-feature bits
@@ -477,6 +483,21 @@ and the steps for adding a platform.
   and forwarded to `vkCreateImage`; `GfxFormatSupportOut` exposes the feature
   booleans plus extents and mip limits from
   `vkGetPhysicalDeviceImageFormatProperties` for the default usage.
+- Depth/stencil: `Depth24UnormStencil8` and `Depth32FloatStencil8` map to
+  `VK_FORMAT_D24_UNORM_S8_UINT` and `VK_FORMAT_D32_SFLOAT_S8_UINT`, report
+  `is_depth` and `has_stencil`, and classify as depth-class for usage
+  validation. Image views store an aspect kind (`Color`, `Depth`, `Stencil`,
+  `DepthStencil`); `image_view_init_with_aspect` validates the selection
+  against the format class. Transfer copies (upload/readback) use the depth
+  aspect only (`image_format_copy_aspect`) while pipeline barriers cover the
+  format's full aspect. Render passes and pipelines carry
+  `depth_format`: temporary pipeline render passes, cached encoder render
+  passes, and framebuffers use the actual format, combined formats mirror
+  depth load/store ops for stencil, and the render pass cache key includes the
+  depth format when depth is used. The encoder requires the depth attachment
+  view to cover the format's full aspect and rejects a pipeline whose
+  `uses_depth` or `depth_format` disagrees with the active pass. Render graph
+  depth resources accept any depth-class format.
 - CPU pixel conversion is a pure helper with no device state:
   `texture_convert_pixels(src_format, dst_format, src, dst, width, height)`
   validates non-null buffers, positive dimensions, and formats in the
@@ -570,7 +591,8 @@ and the steps for adding a platform.
 - Render-pass cache: `GfxDeviceState` keeps up to
   `GFX_RENDER_PASS_CACHE_MAX` (8) immutable `VkRenderPass` objects keyed by
   color format, depth presence, color clear flag, and color initial layout
-  (plus the depth clear flag and depth initial layout when depth is used).
+  (plus the depth format, depth clear flag, and depth initial layout when depth
+  is used).
   Clear values are not part of the key: they are passed to
   `vkCmdBeginRenderPass` for each pass. Framebuffers are still created per
   pass because they name the specific attachment views. A cache miss with all

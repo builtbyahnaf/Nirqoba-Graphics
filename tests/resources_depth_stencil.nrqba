@@ -1,0 +1,962 @@
+import nirqoba_graphics as gfx;
+
+// Combined depth/stencil formats (Depth24UnormStencil8, Depth32FloatStencil8):
+// discovery, explicit usage validation, upload/readback, aspect views, render
+// target depth attachments, pipeline depth-format compatibility, and render
+// pass attachment format matching on both the deterministic test backend and
+// the real Vulkan backend.
+
+bool function failed_with(gfx.GraphicsError error, gfx.ErrorKind kind) {
+    return gfx.graphics_failed(error) && error.kind == kind;
+}
+
+int function check(bool condition, int failures) {
+    print(condition);
+    if (!condition) { return failures + 1; }
+    return failures;
+}
+
+bool function all_pixels_are(
+    borrow ptr uint8 data,
+    int count,
+    uint8 r,
+    uint8 g,
+    uint8 b,
+    uint8 a
+) {
+    var int i = 0;
+    while (i < count) {
+        let int o = i * 4;
+        if (data[o] != r || data[o + 1] != g ||
+            data[o + 2] != b || data[o + 3] != a) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+int function failed_create_with_usage(
+    borrow ptr gfx.Device device,
+    gfx.ImageFormat fmt,
+    uint32 usage,
+    gfx.ErrorKind kind,
+    int failures
+) {
+    var gfx.Image img = (*device).create_image(
+        gfx.image_desc_with_usage(4 as int32, 4 as int32, 1 as int32, fmt, usage)
+    );
+    failures = check(!img.is_valid(), failures);
+    failures = check(failed_with(img.last_error(), kind), failures);
+    failures = check(img.usage() == (0 as uint32), failures);
+    img.destroy();
+    return failures;
+}
+
+// Uploads 64 patterned bytes to a 4x4 combined-format image and reads them
+// back. Byte equality is meaningful on the test backend only; hardware runs
+// check the transfer calls succeed without asserting packed bit layout.
+int function roundtrip_combined(
+    borrow ptr gfx.Device device,
+    gfx.ImageFormat fmt,
+    bool compare_bytes,
+    int failures
+) {
+    let uint32 usage =
+        gfx.GFX_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT |
+        gfx.GFX_IMAGE_USAGE_TRANSFER_SRC |
+        gfx.GFX_IMAGE_USAGE_TRANSFER_DST;
+    var gfx.Image img = (*device).create_image(
+        gfx.image_desc_with_usage(4 as int32, 4 as int32, 1 as int32, fmt, usage)
+    );
+    failures = check(img.is_valid(), failures);
+    if (!img.is_valid()) { return failures; }
+    failures = check(img.format() == fmt, failures);
+    failures = check(img.usage() == usage, failures);
+    var ptr uint8 src = memory.allocate<uint8>(64);
+    var ptr uint8 dst = memory.allocate<uint8>(64);
+    var int i = 0;
+    while (i < 64) {
+        src[i] = ((i * 37 + 5) % 251) as uint8;
+        dst[i] = 0 as uint8;
+        i = i + 1;
+    }
+    failures = check(!gfx.graphics_failed(img.upload(src, 64 as uint64)), failures);
+    failures = check(!gfx.graphics_failed(img.readback(dst, 64 as uint64)), failures);
+    if (compare_bytes) {
+        var bool same = true;
+        i = 0;
+        while (i < 64) {
+            if (dst[i] != src[i]) { same = false; }
+            i = i + 1;
+        }
+        failures = check(same, failures);
+    }
+    img.destroy();
+    memory.deallocate(src);
+    memory.deallocate(dst);
+    return failures;
+}
+
+int function hw_combined_suite(
+    borrow ptr gfx.Device device,
+    gfx.ImageFormat fmt,
+    int failures
+) {
+    let gfx.FormatSupport sup = (*device).format_support(fmt);
+    failures = check(sup.is_depth, failures);
+    failures = check(sup.has_stencil, failures);
+    failures = check(sup.bytes_per_pixel == (4 as int32), failures);
+    failures = check(!sup.color_attachment, failures);
+    failures = check(!sup.storage, failures);
+    if (!sup.depth_stencil_attachment) {
+        // Without depth attachment support, requesting that usage is
+        // rejected as unsupported.
+        failures = failed_create_with_usage(
+            device, fmt, gfx.GFX_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT,
+            gfx.ErrorKind.Unsupported, failures
+        );
+        return failures;
+    }
+    failures = check(sup.supported, failures);
+
+    // Color-format style usage on a combined format is always invalid.
+    failures = failed_create_with_usage(
+        device, fmt, gfx.GFX_IMAGE_USAGE_COLOR_ATTACHMENT,
+        gfx.ErrorKind.InvalidArgument, failures
+    );
+    failures = failed_create_with_usage(
+        device, fmt, gfx.GFX_IMAGE_USAGE_STORAGE,
+        gfx.ErrorKind.InvalidArgument, failures
+    );
+
+    if (sup.transfer_src && sup.transfer_dst) {
+        failures = roundtrip_combined(device, fmt, false, failures);
+    }
+
+    // Aspect views on a combined image.
+    let uint32 attach_usage =
+        gfx.GFX_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT |
+        gfx.GFX_IMAGE_USAGE_TRANSFER_SRC;
+    var gfx.Image img = (*device).create_image(
+        gfx.image_desc_with_usage(
+            4 as int32, 4 as int32, 1 as int32, fmt, attach_usage
+        )
+    );
+    failures = check(img.is_valid(), failures);
+    if (img.is_valid()) {
+        var gfx.ImageView v_all = img.create_view();
+        failures = check(v_all.is_valid(), failures);
+        failures = check(v_all.aspect() == gfx.ImageAspect.DepthStencil, failures);
+        failures = check(v_all.format() == fmt, failures);
+        var gfx.ImageView v_depth = img.create_aspect_view(gfx.ImageAspect.Depth);
+        failures = check(v_depth.is_valid(), failures);
+        failures = check(v_depth.aspect() == gfx.ImageAspect.Depth, failures);
+        var gfx.ImageView v_stencil =
+            img.create_aspect_view(gfx.ImageAspect.Stencil);
+        failures = check(v_stencil.is_valid(), failures);
+        failures = check(v_stencil.aspect() == gfx.ImageAspect.Stencil, failures);
+        var gfx.ImageView v_ds =
+            img.create_aspect_view(gfx.ImageAspect.DepthStencil);
+        failures = check(v_ds.is_valid(), failures);
+        failures = check(v_ds.aspect() == gfx.ImageAspect.DepthStencil, failures);
+        var gfx.ImageView v_bad = img.create_aspect_view(gfx.ImageAspect.Color);
+        failures = check(!v_bad.is_valid(), failures);
+        failures = check(
+            failed_with(v_bad.last_error(), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+        v_bad.destroy();
+        v_ds.destroy();
+        v_stencil.destroy();
+        v_depth.destroy();
+        v_all.destroy();
+        img.destroy();
+    }
+
+    // RenderTarget with a combined depth attachment, clear-only pass, color
+    // readback, and depth readback size validation.
+    if (sup.transfer_src) {
+        var gfx.RenderTargetDesc rtd = gfx.render_target_desc(
+            4 as int32, 4 as int32, gfx.ImageFormat.Rgba8Unorm, true
+        );
+        rtd.depth_format = fmt;
+        var gfx.RenderTarget rt = (*device).create_render_target(rtd);
+        failures = check(rt.is_valid(), failures);
+        if (rt.is_valid()) {
+            failures = check(rt.depth_format() == fmt, failures);
+            failures = check(rt.has_depth(), failures);
+            failures = check(rt.width() == (4 as int32), failures);
+            failures = check(rt.height() == (4 as int32), failures);
+            var gfx.RenderPassDesc rp = gfx.default_render_pass_desc();
+            rp.clear_r = 0.25 as float;
+            rp.clear_g = 0.5 as float;
+            rp.clear_b = 0.75 as float;
+            rp.clear_a = 1.0 as float;
+            rp.clear_depth_value = 0.75 as float;
+            var gfx.CommandEncoder enc = (*device).create_command_encoder();
+            failures = check(enc.is_valid(), failures);
+            failures = check(
+                !gfx.graphics_failed(enc.begin_render_target_pass(&rt, rp)),
+                failures
+            );
+            failures = check(!gfx.graphics_failed(enc.end_render_pass()), failures);
+            failures = check(!gfx.graphics_failed(enc.end()), failures);
+            failures = check(!gfx.graphics_failed(enc.submit_and_wait()), failures);
+            enc.destroy();
+            var ptr uint8 color_out = memory.allocate<uint8>(64);
+            var ptr uint8 depth_out = memory.allocate<uint8>(64);
+            failures = check(
+                !gfx.graphics_failed(rt.read_color(color_out, 64 as uint64)),
+                failures
+            );
+            failures = check(
+                all_pixels_are(
+                    color_out, 16, 64 as uint8, 128 as uint8, 191 as uint8,
+                    255 as uint8
+                ),
+                failures
+            );
+            failures = check(
+                !gfx.graphics_failed(rt.read_depth(depth_out, 64 as uint64)),
+                failures
+            );
+            failures = check(
+                failed_with(
+                    rt.read_depth(depth_out, 63 as uint64),
+                    gfx.ErrorKind.InvalidArgument
+                ),
+                failures
+            );
+            failures = check(
+                !gfx.graphics_failed(rt.read_depth(depth_out, 64 as uint64)),
+                failures
+            );
+            rt.destroy();
+            memory.deallocate(color_out);
+            memory.deallocate(depth_out);
+        }
+    }
+    return failures;
+}
+
+int function main() {
+    var int failures = 0;
+    let uint32 usage_depth_default =
+        gfx.GFX_IMAGE_USAGE_TRANSFER_SRC |
+        gfx.GFX_IMAGE_USAGE_TRANSFER_DST |
+        gfx.GFX_IMAGE_USAGE_SAMPLED |
+        gfx.GFX_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT;
+    let uint32 usage_combined_attach =
+        gfx.GFX_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT |
+        gfx.GFX_IMAGE_USAGE_TRANSFER_SRC;
+
+    // ------------------------------------------------------------------
+    // Deterministic test backend.
+    // ------------------------------------------------------------------
+    var gfx.Instance test_inst = gfx.Instance.create_with(gfx.BackendKind.Test);
+    var gfx.Adapter test_adapter = test_inst.request_adapter();
+    var gfx.Device test_dev = test_adapter.request_device();
+    failures = check(test_dev.is_valid(), failures);
+
+    // Discovery for both combined formats.
+    let gfx.FormatSupport t_d24 = test_dev.format_support(
+        gfx.ImageFormat.Depth24UnormStencil8
+    );
+    let gfx.FormatSupport t_d32 = test_dev.format_support(
+        gfx.ImageFormat.Depth32FloatStencil8
+    );
+    failures = check(t_d24.supported && t_d32.supported, failures);
+    failures = check(t_d24.is_depth && t_d24.has_stencil, failures);
+    failures = check(t_d32.is_depth && t_d32.has_stencil, failures);
+    failures = check(t_d24.depth_stencil_attachment, failures);
+    failures = check(t_d32.depth_stencil_attachment, failures);
+    failures = check(!t_d24.color_attachment && !t_d24.storage, failures);
+    failures = check(!t_d32.color_attachment && !t_d32.storage, failures);
+    failures = check(t_d24.transfer_src && t_d24.transfer_dst, failures);
+    failures = check(t_d32.transfer_src && t_d32.transfer_dst, failures);
+    failures = check(t_d24.sampled && !t_d24.linear_filter, failures);
+    failures = check(t_d32.sampled && !t_d32.linear_filter, failures);
+    failures = check(t_d24.blit_src && t_d24.blit_dst, failures);
+    failures = check(t_d24.bytes_per_pixel == (4 as int32), failures);
+    failures = check(t_d32.bytes_per_pixel == (4 as int32), failures);
+
+    // Upload/readback byte equality on the test backend.
+    failures = roundtrip_combined(
+        &test_dev, gfx.ImageFormat.Depth24UnormStencil8, true, failures
+    );
+    failures = roundtrip_combined(
+        &test_dev, gfx.ImageFormat.Depth32FloatStencil8, true, failures
+    );
+
+    // Test backend usage validation.
+    failures = failed_create_with_usage(
+        &test_dev, gfx.ImageFormat.Depth24UnormStencil8,
+        gfx.GFX_IMAGE_USAGE_COLOR_ATTACHMENT, gfx.ErrorKind.InvalidArgument,
+        failures
+    );
+    failures = failed_create_with_usage(
+        &test_dev, gfx.ImageFormat.Depth24UnormStencil8,
+        gfx.GFX_IMAGE_USAGE_STORAGE, gfx.ErrorKind.InvalidArgument, failures
+    );
+    failures = failed_create_with_usage(
+        &test_dev, gfx.ImageFormat.Depth32FloatStencil8,
+        gfx.GFX_IMAGE_USAGE_COLOR_ATTACHMENT, gfx.ErrorKind.InvalidArgument,
+        failures
+    );
+    failures = failed_create_with_usage(
+        &test_dev, gfx.ImageFormat.Depth32FloatStencil8,
+        gfx.GFX_IMAGE_USAGE_STORAGE, gfx.ErrorKind.InvalidArgument, failures
+    );
+    failures = failed_create_with_usage(
+        &test_dev, gfx.ImageFormat.Depth32FloatStencil8, 64 as uint32,
+        gfx.ErrorKind.InvalidArgument, failures
+    );
+    failures = failed_create_with_usage(
+        &test_dev, gfx.ImageFormat.Rgba8Unorm,
+        gfx.GFX_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT,
+        gfx.ErrorKind.InvalidArgument, failures
+    );
+
+    // Aspect view matrix on the test backend.
+    {
+        var gfx.Image img_d24 = test_dev.create_image(
+            gfx.image_desc_with_usage(
+                4 as int32, 4 as int32, 1 as int32,
+                gfx.ImageFormat.Depth24UnormStencil8, usage_combined_attach
+            )
+        );
+        failures = check(img_d24.is_valid(), failures);
+        var gfx.ImageView v_all = img_d24.create_view();
+        failures = check(v_all.is_valid(), failures);
+        failures = check(v_all.aspect() == gfx.ImageAspect.DepthStencil, failures);
+        failures = check(v_all.format() == gfx.ImageFormat.Depth24UnormStencil8, failures);
+        failures = check(v_all.width() == (4 as int32), failures);
+        failures = check(v_all.height() == (4 as int32), failures);
+        var gfx.ImageView v_depth =
+            img_d24.create_aspect_view(gfx.ImageAspect.Depth);
+        failures = check(v_depth.is_valid(), failures);
+        failures = check(v_depth.aspect() == gfx.ImageAspect.Depth, failures);
+        var gfx.ImageView v_stencil =
+            img_d24.create_aspect_view(gfx.ImageAspect.Stencil);
+        failures = check(v_stencil.is_valid(), failures);
+        failures = check(v_stencil.aspect() == gfx.ImageAspect.Stencil, failures);
+        var gfx.ImageView v_ds =
+            img_d24.create_aspect_view(gfx.ImageAspect.DepthStencil);
+        failures = check(v_ds.is_valid(), failures);
+        failures = check(v_ds.aspect() == gfx.ImageAspect.DepthStencil, failures);
+        var gfx.ImageView v_color =
+            img_d24.create_aspect_view(gfx.ImageAspect.Color);
+        failures = check(!v_color.is_valid(), failures);
+        failures = check(
+            failed_with(v_color.last_error(), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+        var gfx.ImageView v_bogus =
+            img_d24.create_aspect_view(5 as gfx.ImageAspect);
+        failures = check(!v_bogus.is_valid(), failures);
+        failures = check(
+            failed_with(v_bogus.last_error(), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+        v_bogus.destroy();
+        v_color.destroy();
+        v_ds.destroy();
+        v_stencil.destroy();
+        v_depth.destroy();
+        v_all.destroy();
+        img_d24.destroy();
+        // Views created from a destroyed image fail with invalid state.
+        var gfx.ImageView v_dead =
+            img_d24.create_aspect_view(gfx.ImageAspect.Depth);
+        failures = check(!v_dead.is_valid(), failures);
+        failures = check(
+            failed_with(v_dead.last_error(), gfx.ErrorKind.InvalidState),
+            failures
+        );
+        v_dead.destroy();
+    }
+    {
+        // Depth32Float accepts only Depth.
+        var gfx.Image img_d32f = test_dev.create_image(
+            gfx.image_desc(4 as int32, 4 as int32, 1 as int32,
+                gfx.ImageFormat.Depth32Float)
+        );
+        failures = check(img_d32f.is_valid(), failures);
+        var gfx.ImageView f_all = img_d32f.create_view();
+        failures = check(f_all.is_valid(), failures);
+        failures = check(f_all.aspect() == gfx.ImageAspect.Depth, failures);
+        var gfx.ImageView f_depth =
+            img_d32f.create_aspect_view(gfx.ImageAspect.Depth);
+        failures = check(f_depth.is_valid(), failures);
+        var gfx.ImageView f_stencil =
+            img_d32f.create_aspect_view(gfx.ImageAspect.Stencil);
+        failures = check(!f_stencil.is_valid(), failures);
+        failures = check(
+            failed_with(f_stencil.last_error(), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+        var gfx.ImageView f_ds =
+            img_d32f.create_aspect_view(gfx.ImageAspect.DepthStencil);
+        failures = check(!f_ds.is_valid(), failures);
+        var gfx.ImageView f_color =
+            img_d32f.create_aspect_view(gfx.ImageAspect.Color);
+        failures = check(!f_color.is_valid(), failures);
+        f_color.destroy();
+        f_ds.destroy();
+        f_stencil.destroy();
+        f_depth.destroy();
+        f_all.destroy();
+        img_d32f.destroy();
+    }
+    {
+        // Color formats accept only Color.
+        var gfx.Image img_col = test_dev.create_image(
+            gfx.image_desc(4 as int32, 4 as int32, 1 as int32,
+                gfx.ImageFormat.Rgba8Unorm)
+        );
+        failures = check(img_col.is_valid(), failures);
+        var gfx.ImageView c_all = img_col.create_view();
+        failures = check(c_all.is_valid(), failures);
+        failures = check(c_all.aspect() == gfx.ImageAspect.Color, failures);
+        var gfx.ImageView c_color =
+            img_col.create_aspect_view(gfx.ImageAspect.Color);
+        failures = check(c_color.is_valid(), failures);
+        failures = check(c_color.aspect() == gfx.ImageAspect.Color, failures);
+        var gfx.ImageView c_depth =
+            img_col.create_aspect_view(gfx.ImageAspect.Depth);
+        failures = check(!c_depth.is_valid(), failures);
+        failures = check(
+            failed_with(c_depth.last_error(), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+        var gfx.ImageView c_stencil =
+            img_col.create_aspect_view(gfx.ImageAspect.Stencil);
+        failures = check(!c_stencil.is_valid(), failures);
+        var gfx.ImageView c_ds =
+            img_col.create_aspect_view(gfx.ImageAspect.DepthStencil);
+        failures = check(!c_ds.is_valid(), failures);
+        c_ds.destroy();
+        c_stencil.destroy();
+        c_depth.destroy();
+        c_color.destroy();
+        c_all.destroy();
+        img_col.destroy();
+    }
+
+    // RenderTarget with combined depth on the test backend.
+    {
+        var gfx.RenderTargetDesc rtd = gfx.render_target_desc(
+            4 as int32, 4 as int32, gfx.ImageFormat.Rgba8Unorm, true
+        );
+        rtd.depth_format = gfx.ImageFormat.Depth24UnormStencil8;
+        var gfx.RenderTarget rt = test_dev.create_render_target(rtd);
+        failures = check(rt.is_valid(), failures);
+        failures = check(rt.has_depth(), failures);
+        failures = check(
+            rt.depth_format() == gfx.ImageFormat.Depth24UnormStencil8, failures
+        );
+        var ptr uint8 px = memory.allocate<uint8>(64);
+        var ptr uint8 out = memory.allocate<uint8>(64);
+        var int i = 0;
+        while (i < 64) {
+            px[i] = ((i * 13 + 7) % 251) as uint8;
+            out[i] = 0 as uint8;
+            i = i + 1;
+        }
+        failures = check(
+            !gfx.graphics_failed(rt.upload_color(px, 64 as uint64)), failures
+        );
+        failures = check(
+            !gfx.graphics_failed(rt.read_color(out, 64 as uint64)), failures
+        );
+        var bool same = true;
+        i = 0;
+        while (i < 64) {
+            if (out[i] != px[i]) { same = false; }
+            i = i + 1;
+        }
+        failures = check(same, failures);
+        // read_depth requires the packed 4-bytes-per-pixel attachment size.
+        failures = check(
+            failed_with(
+                rt.read_depth(out, 63 as uint64), gfx.ErrorKind.InvalidArgument
+            ),
+            failures
+        );
+        failures = check(
+            failed_with(
+                rt.read_depth(out, 65 as uint64), gfx.ErrorKind.InvalidArgument
+            ),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(rt.read_depth(out, 64 as uint64)), failures
+        );
+        failures = check(rt.last_error().kind == gfx.ErrorKind.None, failures);
+        rt.destroy();
+        memory.deallocate(out);
+        memory.deallocate(px);
+    }
+    {
+        var gfx.RenderTargetDesc rtd = gfx.render_target_desc(
+            4 as int32, 4 as int32, gfx.ImageFormat.Rgba8Unorm, true
+        );
+        rtd.depth_format = gfx.ImageFormat.Rgba8Unorm;
+        var gfx.RenderTarget bad = test_dev.create_render_target(rtd);
+        failures = check(!bad.is_valid(), failures);
+        failures = check(
+            failed_with(bad.last_error(), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+        bad.destroy();
+        var gfx.RenderTargetDesc rtd2 = gfx.render_target_desc(
+            4 as int32, 4 as int32, gfx.ImageFormat.Rgba8Unorm, true
+        );
+        rtd2.depth_format = 42 as gfx.ImageFormat;
+        var gfx.RenderTarget bad2 = test_dev.create_render_target(rtd2);
+        failures = check(!bad2.is_valid(), failures);
+        failures = check(
+            failed_with(bad2.last_error(), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+        bad2.destroy();
+    }
+
+    // Pipeline depth-format validation and reporting on the test backend.
+    var gfx.Shader t_vs = test_dev.create_shader("tests/shaders/fullscreen.vert.spv");
+    var gfx.Shader t_fs = test_dev.create_shader("tests/shaders/solid.frag.spv");
+    var gfx.PipelineLayout t_layout = test_dev.create_pipeline_layout(0 as uint32);
+    failures = check(
+        t_vs.is_valid() && t_fs.is_valid() && t_layout.is_valid(), failures
+    );
+    failures = check(
+        gfx.default_pipeline_desc().depth_format == gfx.ImageFormat.Depth32Float,
+        failures
+    );
+    {
+        var gfx.PipelineDesc pd = gfx.default_pipeline_desc();
+        pd.depth_test = true;
+        pd.depth_write = true;
+        pd.depth_format = gfx.ImageFormat.Depth24UnormStencil8;
+        var gfx.Pipeline p_d24 = test_dev.create_graphics_pipeline(
+            &t_layout, &t_vs, &t_fs, pd
+        );
+        failures = check(p_d24.is_valid(), failures);
+        failures = check(p_d24.uses_depth(), failures);
+        failures = check(
+            p_d24.depth_format() == gfx.ImageFormat.Depth24UnormStencil8,
+            failures
+        );
+        p_d24.destroy();
+
+        var gfx.PipelineDesc pd2 = gfx.default_pipeline_desc();
+        pd2.depth_test = true;
+        pd2.depth_format = gfx.ImageFormat.Depth32FloatStencil8;
+        var gfx.Pipeline p_d32s8 = test_dev.create_graphics_pipeline(
+            &t_layout, &t_vs, &t_fs, pd2
+        );
+        failures = check(p_d32s8.is_valid(), failures);
+        failures = check(p_d32s8.uses_depth(), failures);
+        failures = check(
+            p_d32s8.depth_format() == gfx.ImageFormat.Depth32FloatStencil8,
+            failures
+        );
+        p_d32s8.destroy();
+
+        // depth_test false ignores depth_format but still reports it.
+        var gfx.PipelineDesc pd3 = gfx.default_pipeline_desc();
+        pd3.depth_test = false;
+        pd3.depth_write = false;
+        pd3.depth_format = gfx.ImageFormat.Depth32FloatStencil8;
+        var gfx.Pipeline p_nodepth = test_dev.create_graphics_pipeline(
+            &t_layout, &t_vs, &t_fs, pd3
+        );
+        failures = check(p_nodepth.is_valid(), failures);
+        failures = check(!p_nodepth.uses_depth(), failures);
+        failures = check(
+            p_nodepth.depth_format() == gfx.ImageFormat.Depth32FloatStencil8,
+            failures
+        );
+        p_nodepth.destroy();
+
+        var gfx.PipelineDesc bad_desc = gfx.default_pipeline_desc();
+        bad_desc.depth_test = true;
+        bad_desc.depth_format = gfx.ImageFormat.Rgba8Unorm;
+        var gfx.Pipeline bad_color = test_dev.create_graphics_pipeline(
+            &t_layout, &t_vs, &t_fs, bad_desc
+        );
+        failures = check(!bad_color.is_valid(), failures);
+        failures = check(
+            failed_with(bad_color.last_error(), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+        bad_color.destroy();
+
+        var gfx.PipelineDesc bad_desc2 = gfx.default_pipeline_desc();
+        bad_desc2.depth_test = true;
+        bad_desc2.depth_format = 42 as gfx.ImageFormat;
+        var gfx.Pipeline bad_enum = test_dev.create_graphics_pipeline(
+            &t_layout, &t_vs, &t_fs, bad_desc2
+        );
+        failures = check(!bad_enum.is_valid(), failures);
+        failures = check(
+            failed_with(bad_enum.last_error(), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+        bad_enum.destroy();
+
+        var gfx.PipelineDesc bad_desc3 = gfx.default_pipeline_desc();
+        bad_desc3.depth_test = false;
+        bad_desc3.depth_write = true;
+        var gfx.Pipeline bad_write = test_dev.create_graphics_pipeline(
+            &t_layout, &t_vs, &t_fs, bad_desc3
+        );
+        failures = check(!bad_write.is_valid(), failures);
+        failures = check(
+            failed_with(bad_write.last_error(), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+        bad_write.destroy();
+    }
+
+    // Encoder pass compatibility on the test backend: the bound depth pipeline
+    // must use depth and match the pass depth attachment format, and the depth
+    // attachment view must cover the format's full aspect.
+    {
+        var gfx.Image t_color_img = test_dev.create_image(
+            gfx.image_desc(4 as int32, 4 as int32, 1 as int32,
+                gfx.ImageFormat.Rgba8Unorm)
+        );
+        var gfx.ImageView t_color_view = t_color_img.create_view();
+        var gfx.Image t_d24_img = test_dev.create_image(
+            gfx.image_desc_with_usage(
+                4 as int32, 4 as int32, 1 as int32,
+                gfx.ImageFormat.Depth24UnormStencil8, usage_combined_attach
+            )
+        );
+        var gfx.ImageView t_d24_view = t_d24_img.create_view();
+        var gfx.ImageView t_stencil_view =
+            t_d24_img.create_aspect_view(gfx.ImageAspect.Stencil);
+        var gfx.ImageView t_depth_view =
+            t_d24_img.create_aspect_view(gfx.ImageAspect.Depth);
+        failures = check(
+            t_color_img.is_valid() && t_color_view.is_valid() &&
+            t_d24_img.is_valid() && t_d24_view.is_valid() &&
+            t_stencil_view.is_valid() && t_depth_view.is_valid(), failures
+        );
+
+        var gfx.PipelineDesc d24_desc = gfx.default_pipeline_desc();
+        d24_desc.depth_test = true;
+        d24_desc.depth_write = true;
+        d24_desc.depth_format = gfx.ImageFormat.Depth24UnormStencil8;
+        var gfx.Pipeline p_d24 = test_dev.create_graphics_pipeline(
+            &t_layout, &t_vs, &t_fs, d24_desc
+        );
+        var gfx.PipelineDesc d32_desc = gfx.default_pipeline_desc();
+        d32_desc.depth_test = true;
+        d32_desc.depth_write = true;
+        d32_desc.depth_format = gfx.ImageFormat.Depth32Float;
+        var gfx.Pipeline p_d32 = test_dev.create_graphics_pipeline(
+            &t_layout, &t_vs, &t_fs, d32_desc
+        );
+        var gfx.Pipeline p_color_only = test_dev.create_graphics_pipeline(
+            &t_layout, &t_vs, &t_fs, gfx.default_pipeline_desc()
+        );
+        failures = check(
+            p_d24.is_valid() && p_d32.is_valid() && p_color_only.is_valid(),
+            failures
+        );
+
+        var gfx.RenderPassDesc rp_depth = gfx.default_render_pass_desc();
+        var gfx.RenderPassDesc rp_nodepth = gfx.default_render_pass_desc();
+        rp_nodepth.use_depth = false;
+
+        var gfx.CommandEncoder t_enc = test_dev.create_command_encoder();
+        failures = check(t_enc.is_valid(), failures);
+        // Aspect-subset depth views cannot act as a depth attachment.
+        failures = check(
+            failed_with(
+                t_enc.begin_render_pass_with_depth(
+                    &t_color_view, &t_stencil_view, rp_depth
+                ),
+                gfx.ErrorKind.InvalidArgument
+            ),
+            failures
+        );
+        failures = check(
+            failed_with(
+                t_enc.begin_render_pass_with_depth(
+                    &t_color_view, &t_depth_view, rp_depth
+                ),
+                gfx.ErrorKind.InvalidArgument
+            ),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(
+                t_enc.begin_render_pass_with_depth(
+                    &t_color_view, &t_d24_view, rp_depth
+                )
+            ),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(t_enc.bind_pipeline(&p_d24)), failures
+        );
+        failures = check(
+            failed_with(t_enc.bind_pipeline(&p_d32), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+        failures = check(
+            failed_with(
+                t_enc.bind_pipeline(&p_color_only), gfx.ErrorKind.InvalidArgument
+            ),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(t_enc.bind_pipeline(&p_d24)), failures
+        );
+        failures = check(!gfx.graphics_failed(t_enc.end_render_pass()), failures);
+        // A pass without depth rejects depth pipelines.
+        failures = check(
+            !gfx.graphics_failed(t_enc.begin_render_pass(&t_color_view, rp_nodepth)),
+            failures
+        );
+        failures = check(
+            failed_with(t_enc.bind_pipeline(&p_d24), gfx.ErrorKind.InvalidArgument),
+            failures
+        );
+        failures = check(
+            !gfx.graphics_failed(t_enc.bind_pipeline(&p_color_only)), failures
+        );
+        failures = check(!gfx.graphics_failed(t_enc.end_render_pass()), failures);
+        failures = check(!gfx.graphics_failed(t_enc.end()), failures);
+        failures = check(!gfx.graphics_failed(t_enc.submit_and_wait()), failures);
+        t_enc.destroy();
+
+        p_color_only.destroy();
+        p_d32.destroy();
+        p_d24.destroy();
+        t_depth_view.destroy();
+        t_stencil_view.destroy();
+        t_d24_view.destroy();
+        t_color_view.destroy();
+        t_d24_img.destroy();
+        t_color_img.destroy();
+    }
+    t_layout.destroy();
+    t_fs.destroy();
+    t_vs.destroy();
+
+    // Null backend reports no support for combined formats and rejects them.
+    var gfx.Instance null_inst = gfx.Instance.create_with(gfx.BackendKind.Null);
+    var gfx.Adapter null_adapter = null_inst.request_adapter();
+    var gfx.Device null_dev = null_adapter.request_device();
+    let gfx.FormatSupport n_sup =
+        null_dev.format_support(gfx.ImageFormat.Depth24UnormStencil8);
+    failures = check(!n_sup.supported, failures);
+    failures = check(!n_sup.depth_stencil_attachment, failures);
+    failures = check(!n_sup.has_stencil, failures);
+    failures = check(n_sup.bytes_per_pixel == (0 as int32), failures);
+    var gfx.Image n_img = null_dev.create_image(
+        gfx.image_desc(4 as int32, 4 as int32, 1 as int32,
+            gfx.ImageFormat.Depth32FloatStencil8)
+    );
+    failures = check(!n_img.is_valid(), failures);
+    failures = check(
+        failed_with(n_img.last_error(), gfx.ErrorKind.InvalidState), failures
+    );
+
+    // ------------------------------------------------------------------
+    // Real Vulkan backend.
+    // ------------------------------------------------------------------
+    var gfx.Instance instance = gfx.Instance.create();
+    var gfx.Adapter adapter = instance.request_adapter();
+    var gfx.Device device = adapter.request_device();
+    if (!device.is_valid()) {
+        print("device-invalid");
+        return 1;
+    }
+
+    failures = hw_combined_suite(
+        &device, gfx.ImageFormat.Depth24UnormStencil8, failures
+    );
+    failures = hw_combined_suite(
+        &device, gfx.ImageFormat.Depth32FloatStencil8, failures
+    );
+
+    // Hardware aspect-view matrix for a supported combined format; gated on
+    // real image creation succeeding.
+    {
+        let gfx.FormatSupport d24_sup =
+            device.format_support(gfx.ImageFormat.Depth24UnormStencil8);
+        if (d24_sup.depth_stencil_attachment && d24_sup.transfer_src) {
+            var gfx.Image hw_img = device.create_image(
+                gfx.image_desc_with_usage(
+                    4 as int32, 4 as int32, 1 as int32,
+                    gfx.ImageFormat.Depth24UnormStencil8, usage_combined_attach
+                )
+            );
+            failures = check(hw_img.is_valid(), failures);
+            if (hw_img.is_valid()) {
+                var gfx.ImageView h_all = hw_img.create_view();
+                var gfx.ImageView h_depth =
+                    hw_img.create_aspect_view(gfx.ImageAspect.Depth);
+                var gfx.ImageView h_stencil =
+                    hw_img.create_aspect_view(gfx.ImageAspect.Stencil);
+                var gfx.ImageView h_ds =
+                    hw_img.create_aspect_view(gfx.ImageAspect.DepthStencil);
+                var gfx.ImageView h_color =
+                    hw_img.create_aspect_view(gfx.ImageAspect.Color);
+                failures = check(h_all.is_valid(), failures);
+                failures = check(h_all.aspect() == gfx.ImageAspect.DepthStencil, failures);
+                failures = check(h_depth.is_valid(), failures);
+                failures = check(h_depth.aspect() == gfx.ImageAspect.Depth, failures);
+                failures = check(h_stencil.is_valid(), failures);
+                failures = check(h_stencil.aspect() == gfx.ImageAspect.Stencil, failures);
+                failures = check(h_ds.is_valid(), failures);
+                failures = check(h_ds.aspect() == gfx.ImageAspect.DepthStencil, failures);
+                failures = check(!h_color.is_valid(), failures);
+                failures = check(
+                    failed_with(h_color.last_error(), gfx.ErrorKind.InvalidArgument),
+                    failures
+                );
+                h_color.destroy();
+                h_ds.destroy();
+                h_stencil.destroy();
+                h_depth.destroy();
+                h_all.destroy();
+            }
+        }
+    }
+
+    // Hardware pipeline creation with combined depth formats and in-pass
+    // depth-format compatibility.
+    {
+        var gfx.FormatSupport d24_sup =
+            device.format_support(gfx.ImageFormat.Depth24UnormStencil8);
+        if (d24_sup.depth_stencil_attachment) {
+            var gfx.Shader vs = device.create_shader(
+                "tests/shaders/fullscreen.vert.spv"
+            );
+            var gfx.Shader fs = device.create_shader("tests/shaders/solid.frag.spv");
+            var gfx.PipelineLayout layout =
+                device.create_pipeline_layout(0 as uint32);
+            failures = check(
+                vs.is_valid() && fs.is_valid() && layout.is_valid(), failures
+            );
+            var gfx.PipelineDesc d24_desc = gfx.default_pipeline_desc();
+            d24_desc.depth_test = true;
+            d24_desc.depth_write = true;
+            d24_desc.depth_format = gfx.ImageFormat.Depth24UnormStencil8;
+            var gfx.Pipeline p_d24 = device.create_graphics_pipeline(
+                &layout, &vs, &fs, d24_desc
+            );
+            failures = check(p_d24.is_valid(), failures);
+            failures = check(p_d24.uses_depth(), failures);
+            failures = check(
+                p_d24.depth_format() == gfx.ImageFormat.Depth24UnormStencil8,
+                failures
+            );
+            var gfx.PipelineDesc d32_desc = gfx.default_pipeline_desc();
+            d32_desc.depth_test = true;
+            d32_desc.depth_write = true;
+            d32_desc.depth_format = gfx.ImageFormat.Depth32Float;
+            var gfx.Pipeline p_d32 = device.create_graphics_pipeline(
+                &layout, &vs, &fs, d32_desc
+            );
+            failures = check(p_d32.is_valid(), failures);
+
+            if (d24_sup.depth_stencil_attachment && d24_sup.transfer_src) {
+                var gfx.RenderTargetDesc rtd = gfx.render_target_desc(
+                    4 as int32, 4 as int32, gfx.ImageFormat.Rgba8Unorm, true
+                );
+                rtd.depth_format = gfx.ImageFormat.Depth24UnormStencil8;
+                var gfx.RenderTarget rt = device.create_render_target(rtd);
+                failures = check(rt.is_valid(), failures);
+                if (rt.is_valid()) {
+                    var gfx.RenderPassDesc rp = gfx.default_render_pass_desc();
+                    rp.clear_r = 0.1 as float;
+                    rp.clear_g = 0.2 as float;
+                    rp.clear_b = 0.3 as float;
+                    rp.clear_a = 1.0 as float;
+                    rp.clear_depth_value = 0.75 as float;
+                    var gfx.CommandEncoder enc = device.create_command_encoder();
+                    failures = check(enc.is_valid(), failures);
+                    failures = check(
+                        !gfx.graphics_failed(
+                            enc.begin_render_target_pass(&rt, rp)
+                        ),
+                        failures
+                    );
+                    // Matching pipeline binds; a Depth32Float pipeline does
+                    // not match the combined attachment format.
+                    failures = check(
+                        !gfx.graphics_failed(enc.bind_pipeline(&p_d24)),
+                        failures
+                    );
+                    failures = check(
+                        failed_with(
+                            enc.bind_pipeline(&p_d32),
+                            gfx.ErrorKind.InvalidArgument
+                        ),
+                        failures
+                    );
+                    failures = check(
+                        !gfx.graphics_failed(enc.bind_pipeline(&p_d24)),
+                        failures
+                    );
+                    failures = check(
+                        !gfx.graphics_failed(
+                            enc.draw(3 as uint32, 1 as uint32, 0 as uint32,
+                                0 as uint32)
+                        ),
+                        failures
+                    );
+                    failures = check(
+                        !gfx.graphics_failed(enc.end_render_pass()), failures
+                    );
+                    failures = check(!gfx.graphics_failed(enc.end()), failures);
+                    failures = check(
+                        !gfx.graphics_failed(enc.submit_and_wait()), failures
+                    );
+                    enc.destroy();
+                    var ptr uint8 color_out = memory.allocate<uint8>(64);
+                    var ptr uint8 depth_out = memory.allocate<uint8>(64);
+                    failures = check(
+                        !gfx.graphics_failed(rt.read_color(color_out, 64 as uint64)),
+                        failures
+                    );
+                    failures = check(
+                        !gfx.graphics_failed(rt.read_depth(depth_out, 64 as uint64)),
+                        failures
+                    );
+                    failures = check(
+                        failed_with(
+                            rt.read_depth(depth_out, 63 as uint64),
+                            gfx.ErrorKind.InvalidArgument
+                        ),
+                        failures
+                    );
+                    failures = check(
+                        !gfx.graphics_failed(rt.read_depth(depth_out, 64 as uint64)),
+                        failures
+                    );
+                    memory.deallocate(depth_out);
+                    memory.deallocate(color_out);
+                    rt.destroy();
+                }
+            }
+            p_d32.destroy();
+            p_d24.destroy();
+            layout.destroy();
+            fs.destroy();
+            vs.destroy();
+        }
+    }
+
+    print("resources_depth_stencil-complete");
+    print(failures == 0);
+    return failures;
+}

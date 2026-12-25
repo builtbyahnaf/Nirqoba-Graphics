@@ -197,17 +197,42 @@ Phase 3 (`resources_*.nrqba`):
   with `InvalidArgument` without changing live counts; the test backend
   supports the kind with ordinary host memory.
 - `resources_formats.nrqba`: `image_format_bytes_per_pixel` for every format
-  and unknown enum values; the test backend's deterministic `FormatSupport`
-  table (features, depth flag, bytes per pixel, 16384 extent, 15 mip levels)
-  and zeroed results for unknown formats; test backend creation, default usage
-  reporting, and upload/readback for the new formats plus `Depth32Float`;
-  usage validation (`InvalidArgument` for unknown bits, color/depth class
-  mismatch, unknown format; `Unsupported` for storage on formats without the
-  feature) with live image counts unchanged; explicit storage and
-  sampled/transfer usage; on the real Vulkan backend, discovery for all
-  formats, creation/usage/upload/readback round-trip for the new formats,
+  (including the combined depth/stencil formats) and unknown enum values;
+  `image_format_is_depth`/`image_format_has_stencil`; the test backend's
+  deterministic `FormatSupport` table (features, depth and stencil flags,
+  bytes per pixel, 16384 extent, 15 mip levels) and zeroed results for unknown
+  formats; test backend creation, default usage reporting, and upload/readback
+  for the new formats plus `Depth32Float` and the two combined formats; usage
+  validation (`InvalidArgument` for unknown bits, color/depth class mismatch,
+  unknown format; `Unsupported` for storage on formats without the feature)
+  with live image counts unchanged; explicit storage and sampled/transfer
+  usage; on the real Vulkan backend, discovery for all formats,
+  creation/usage/upload/readback round-trip for the new color formats,
   feature-gated storage and color-attachment outcomes matching
   `format_support`, and invalid-device empty support and `InvalidState`.
+- `resources_depth_stencil.nrqba`: test-backend combined-format discovery
+  (depth, stencil, attachment, transfers, no storage/color attachment, no
+  linear filter, 4 bytes per pixel), upload/readback byte equality, usage
+  rejections (color attachment/storage/unknown bits; depth attachment on a
+  color format), aspect-view matrix (default `DepthStencil`; `Depth`/`Stencil`/
+  `DepthStencil` valid; `Color` and out-of-range aspects `InvalidArgument`;
+  destroyed image `InvalidState`; `Depth32Float` accepts only `Depth`; color
+  formats accept only `Color`), render target with combined depth (depth
+  upload/readback size validation, invalid depth format rejection), pipeline
+  depth-format validation/reporting, and encoder pass/bind compatibility
+  (aspect-subset depth views rejected as attachments, mismatched pipeline
+  depth format rejected, depth pipelines rejected in color-only passes).
+  On the real Vulkan backend the combined formats are probed and, when
+  `depth_stencil_attachment` is reported, created with explicit attachment/
+  transfer usage, uploaded/readback (transfer success only; packed layout not
+  asserted), given full and aspect views, and used as a render target depth
+  attachment for a clear-only pass with color clear readback and depth readback
+  size validation; a `Depth24UnormStencil8` target is drawn with a matching
+  depth-tested pipeline while a `Depth32Float` pipeline is rejected at bind.
+  Combined-format hardware outcomes are feature-gated; the Null backend
+  reports no combined support. The test backend is deterministic CPU-side
+  validation only, not GPU evidence; no Vulkan validation-layer run was
+  performed.
 - `resources_buffer.nrqba`: every buffer kind allocates on the real device;
   size, alignment, memory type, and host-visible/device-local flags report
   the driver's actual memory properties; mapping, writing, reading, upload and
