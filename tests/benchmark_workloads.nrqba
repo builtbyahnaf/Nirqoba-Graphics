@@ -1,0 +1,536 @@
+import nirqoba_graphics as gfx;
+import string;
+
+extern "C" __cdecl int64 function nrq_monotonic_us();
+
+// Reproducible Phase 7 performance workload: resource allocation, pipeline
+// creation, command recording, submission, and transfer scenarios are timed
+// with a monotonic microsecond clock and reported as integer-averaged
+// microseconds per operation. Each scenario prints its label on one line and
+// the average on the next. Timings depend on the GPU, driver, and load of the
+// machine; the baseline measured on the validated Intel Iris Xe adapter is
+// recorded in docs/validation.md. Synchronous submission scenarios include
+// the driver/GPU wake-up latency of one real submission, which dominates them.
+// The workload also checks the rendered and computed results, so it fails like
+// any other test if an API call or result check fails.
+
+int64 function monotonic_us() {
+    return nrq_monotonic_us();
+}
+
+void function report(string label, int64 total_us, int count) {
+    print(label);
+    print(string.from_int((total_us / (count as int64)) as int));
+}
+
+gfx.RenderPassDesc function clear_pass() {
+    var gfx.RenderPassDesc rp = gfx.default_render_pass_desc();
+    rp.use_depth = false;
+    rp.clear_r = 0.0 as float;
+    rp.clear_g = 0.0 as float;
+    rp.clear_b = 0.0 as float;
+    rp.clear_a = 1.0 as float;
+    return rp;
+}
+
+// Readback pixels of the 64x64 target drawn with the solid shader: the
+// full-screen triangle must cover every pixel with opaque red.
+bool function all_pixels_red(borrow ptr uint8 data, int byte_count) {
+    var int o = 0;
+    while (o < byte_count) {
+        if (data[o] != (255 as uint8) || data[o + 1] != (0 as uint8) ||
+            data[o + 2] != (0 as uint8) || data[o + 3] != (255 as uint8)) {
+            return false;
+        }
+        o = o + 4;
+    }
+    return true;
+}
+
+bool function float_near(float a, float b) {
+    let float tolerance = 0.001 as float;
+    var float diff = a - b;
+    if (diff < (0.0 as float)) {
+        diff = (0.0 as float) - diff;
+    }
+    return diff <= tolerance;
+}
+
+int function main() {
+    var int failures = 0;
+
+    var gfx.Instance instance = gfx.Instance.create();
+    var gfx.Adapter adapter = instance.request_adapter();
+    var gfx.Device device = adapter.request_device();
+    if (!device.is_valid()) {
+        print("device-invalid");
+        return 1;
+    }
+
+    var gfx.Shader vs_uv =
+        device.create_shader("tests/shaders/fullscreen_uv.vert.spv");
+    var gfx.Shader fs_solid =
+        device.create_shader("tests/shaders/solid.frag.spv");
+    var gfx.Shader fs_texture =
+        device.create_shader("tests/shaders/texture.frag.spv");
+    var gfx.Shader sh_fill =
+        device.create_shader("tests/shaders/compute_fill.spv");
+    if (!vs_uv.is_valid() || !fs_solid.is_valid() || !fs_texture.is_valid() ||
+        !sh_fill.is_valid()) {
+        print("shader-invalid");
+        return 1;
+    }
+
+    var gfx.PipelineLayout empty_layout =
+        device.create_pipeline_layout(0 as uint32);
+    var gfx.BindGroupLayoutDesc bgl_desc =
+        gfx.empty_bind_group_layout_desc();
+    gfx.bind_group_layout_add_binding(
+        &bgl_desc, 0 as uint32, gfx.DescriptorKind.CombinedImageSampler,
+        gfx.ShaderStage.Fragment
+    );
+    var gfx.BindGroupLayout bgl = device.create_bind_group_layout(bgl_desc);
+    var gfx.PipelineLayout pl_tex =
+        device.create_pipeline_layout_1(&bgl, 0 as uint32);
+    var gfx.BindGroupLayoutDesc bgl_c_desc =
+        gfx.empty_bind_group_layout_desc();
+    gfx.bind_group_layout_add_binding(
+        &bgl_c_desc, 0 as uint32, gfx.DescriptorKind.StorageBuffer,
+        gfx.ShaderStage.Compute
+    );
+    var gfx.BindGroupLayout bgl_c = device.create_bind_group_layout(bgl_c_desc);
+    var gfx.PipelineLayout pl_compute =
+        device.create_pipeline_layout_1(&bgl_c, 4 as uint32);
+
+    let gfx.PipelineDesc pdesc = gfx.default_pipeline_desc();
+    var gfx.Pipeline p_solid = device.create_graphics_pipeline(
+        &empty_layout, &vs_uv, &fs_solid, pdesc
+    );
+    var gfx.Pipeline p_tex = device.create_graphics_pipeline(
+        &pl_tex, &vs_uv, &fs_texture, pdesc
+    );
+    var gfx.Pipeline p_compute =
+        device.create_compute_pipeline(&sh_fill, &pl_compute);
+    if (!p_solid.is_valid() || !p_tex.is_valid() || !p_compute.is_valid()) {
+        print("pipeline-invalid");
+        return 1;
+    }
+
+    // --- A. Uncached graphics pipeline creation (device default cache) ---
+    var int n_pipe = 60;
+    var int w = 0;
+    while (w < 5) {
+        var gfx.Pipeline warm = device.create_graphics_pipeline(
+            &pl_tex, &vs_uv, &fs_texture, pdesc
+        );
+        warm.destroy();
+        w = w + 1;
+    }
+    let int64 t_pipe0 = monotonic_us();
+    var int i = 0;
+    while (i < n_pipe) {
+        var gfx.Pipeline p = device.create_graphics_pipeline(
+            &pl_tex, &vs_uv, &fs_texture, pdesc
+        );
+        if (!p.is_valid()) { print("pipe-fail"); return 1; }
+        p.destroy();
+        i = i + 1;
+    }
+    let int64 t_pipe1 = monotonic_us();
+    report("A_uncached_graphics_pipeline_us", t_pipe1 - t_pipe0, n_pipe);
+
+    // --- B. Cached graphics pipeline creation (caller pipeline cache) ----
+    var gfx.PipelineCache pc = device.create_pipeline_cache();
+    w = 0;
+    while (w < 5) {
+        var gfx.Pipeline warm = device.create_graphics_pipeline_cached(
+            &pc, &pl_tex, &vs_uv, &fs_texture, pdesc
+        );
+        warm.destroy();
+        w = w + 1;
+    }
+    let int64 t_cpipe0 = monotonic_us();
+    i = 0;
+    while (i < n_pipe) {
+        var gfx.Pipeline p = device.create_graphics_pipeline_cached(
+            &pc, &pl_tex, &vs_uv, &fs_texture, pdesc
+        );
+        if (!p.is_valid()) { print("cpipe-fail"); return 1; }
+        p.destroy();
+        i = i + 1;
+    }
+    let int64 t_cpipe1 = monotonic_us();
+    report("B_cached_graphics_pipeline_us", t_cpipe1 - t_cpipe0, n_pipe);
+
+    // --- C. Uncached compute pipeline creation ---------------------------
+    w = 0;
+    while (w < 5) {
+        var gfx.Pipeline warm = device.create_compute_pipeline(
+            &sh_fill, &pl_compute
+        );
+        warm.destroy();
+        w = w + 1;
+    }
+    let int64 t_comp0 = monotonic_us();
+    i = 0;
+    while (i < n_pipe) {
+        var gfx.Pipeline p =
+            device.create_compute_pipeline(&sh_fill, &pl_compute);
+        if (!p.is_valid()) { print("comp-fail"); return 1; }
+        p.destroy();
+        i = i + 1;
+    }
+    let int64 t_comp1 = monotonic_us();
+    report("C_uncached_compute_pipeline_us", t_comp1 - t_comp0, n_pipe);
+
+    // --- D. Render targets and resources ---------------------------------
+    var gfx.RenderTarget target = device.create_render_target(
+        gfx.render_target_desc(
+            64 as int32, 64 as int32, gfx.ImageFormat.Rgba8Unorm, false
+        )
+    );
+    var gfx.RenderTarget target2 = device.create_render_target(
+        gfx.render_target_desc(
+            8 as int32, 8 as int32, gfx.ImageFormat.Rgba8Unorm, false
+        )
+    );
+    var gfx.Image img = device.create_image(
+        gfx.image_desc(
+            32 as int32, 32 as int32, 1 as int32, gfx.ImageFormat.Rgba8Unorm
+        )
+    );
+    var gfx.ImageView view = img.create_view();
+    var gfx.Sampler sampler = device.create_sampler(gfx.sampler_desc(
+        gfx.Filter.Nearest, gfx.Filter.Nearest,
+        gfx.AddressMode.ClampToEdge, gfx.AddressMode.ClampToEdge,
+        gfx.AddressMode.ClampToEdge, false, 1.0 as float
+    ));
+    var gfx.Buffer buf = gfx.create_storage_buffer(&device, 4096 as uint64);
+    var gfx.BindGroup group = device.create_bind_group(&pl_tex, 0 as uint32);
+    group.update_image_sampler(0 as uint32, &view, &sampler);
+    var gfx.BindGroup g_compute =
+        device.create_bind_group(&pl_compute, 0 as uint32);
+    g_compute.update_buffer(0 as uint32, &buf, 0 as uint64, 0 as uint64);
+    if (!target.is_valid() || !target2.is_valid() || !img.is_valid() ||
+        !view.is_valid() || !sampler.is_valid() || !buf.is_valid() ||
+        !group.is_complete() || !g_compute.is_complete()) {
+        print("resource-invalid");
+        return 1;
+    }
+
+    var ptr uint8 pixels = memory.allocate<uint8>(4096);
+    var int k = 0;
+    while (k < 4096) {
+        pixels[k] = 200 as uint8;
+        k = k + 1;
+    }
+    var ptr uint8 frame_px = memory.allocate<uint8>(16384);
+    var ptr uint8 comp_raw = memory.allocate<uint8>(4096);
+    var ptr float comp_floats = comp_raw as ptr float;
+
+    // --- D1. Pass + solid pipeline + draw + submit_and_wait ---------------
+    let gfx.RenderPassDesc rp = clear_pass();
+    var int n_frame = 100;
+    w = 0;
+    while (w < 5) {
+        var gfx.CommandEncoder warm = device.create_command_encoder();
+        warm.begin_render_target_pass(&target, rp);
+        warm.bind_pipeline(&p_solid);
+        warm.draw(3 as uint32, 1 as uint32, 0 as uint32, 0 as uint32);
+        warm.end_render_pass();
+        warm.end();
+        warm.submit_and_wait();
+        warm.destroy();
+        w = w + 1;
+    }
+    let int64 t_f0 = monotonic_us();
+    i = 0;
+    while (i < n_frame) {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        let gfx.GraphicsError e1 = enc.begin_render_target_pass(&target, rp);
+        let gfx.GraphicsError e2 = enc.bind_pipeline(&p_solid);
+        let gfx.GraphicsError e3 =
+            enc.draw(3 as uint32, 1 as uint32, 0 as uint32, 0 as uint32);
+        let gfx.GraphicsError e4 = enc.end_render_pass();
+        let gfx.GraphicsError e5 = enc.end();
+        let gfx.GraphicsError e6 = enc.submit_and_wait();
+        if (gfx.graphics_failed(e1) || gfx.graphics_failed(e2) ||
+            gfx.graphics_failed(e3) || gfx.graphics_failed(e4) ||
+            gfx.graphics_failed(e5) || gfx.graphics_failed(e6)) {
+            print("frame-fail");
+            return 1;
+        }
+        enc.destroy();
+        i = i + 1;
+    }
+    let int64 t_f1 = monotonic_us();
+    report("D1_frame_solid_submit_wait_us", t_f1 - t_f0, n_frame);
+
+    // --- D2. Textured draw with bind group + submit_and_wait --------------
+    let int64 t_t0 = monotonic_us();
+    i = 0;
+    while (i < n_frame) {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        let gfx.GraphicsError e1 = enc.begin_render_target_pass(&target, rp);
+        let gfx.GraphicsError e2 = enc.bind_group(0 as uint32, &group);
+        let gfx.GraphicsError e3 = enc.bind_pipeline(&p_tex);
+        let gfx.GraphicsError e4 =
+            enc.draw(3 as uint32, 1 as uint32, 0 as uint32, 0 as uint32);
+        let gfx.GraphicsError e5 = enc.end_render_pass();
+        let gfx.GraphicsError e6 = enc.end();
+        let gfx.GraphicsError e7 = enc.submit_and_wait();
+        if (gfx.graphics_failed(e1) || gfx.graphics_failed(e2) ||
+            gfx.graphics_failed(e3) || gfx.graphics_failed(e4) ||
+            gfx.graphics_failed(e5) || gfx.graphics_failed(e6) ||
+            gfx.graphics_failed(e7)) {
+            print("tex-frame-fail");
+            return 1;
+        }
+        enc.destroy();
+        i = i + 1;
+    }
+    let int64 t_t1 = monotonic_us();
+    report("D2_frame_textured_submit_wait_us", t_t1 - t_t0, n_frame);
+
+    // --- D3. Record-only encoder: create + pass + draw + destroy ----------
+    var int n_rec = 200;
+    let int64 t_r0 = monotonic_us();
+    i = 0;
+    while (i < n_rec) {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        enc.begin_render_target_pass(&target2, rp);
+        enc.bind_pipeline(&p_solid);
+        enc.draw(3 as uint32, 1 as uint32, 0 as uint32, 0 as uint32);
+        enc.end_render_pass();
+        enc.destroy();
+        i = i + 1;
+    }
+    let int64 t_r1 = monotonic_us();
+    report("D3_record_only_encoder_us", t_r1 - t_r0, n_rec);
+
+    // --- E. Image upload 32x32 RGBA (staged path) -------------------------
+    var int n_img = 60;
+    w = 0;
+    while (w < 5) {
+        img.upload(pixels, 4096 as uint64);
+        w = w + 1;
+    }
+    let int64 t_i0 = monotonic_us();
+    i = 0;
+    while (i < n_img) {
+        if (gfx.graphics_failed(img.upload(pixels, 4096 as uint64))) {
+            print("img-fail");
+            return 1;
+        }
+        i = i + 1;
+    }
+    let int64 t_i1 = monotonic_us();
+    report("E_image_upload_4kb_staged_us", t_i1 - t_i0, n_img);
+
+    // --- F. Storage buffer upload 4KB (host-visible direct path) ----------
+    var int n_buf = 100;
+    let int64 t_b0 = monotonic_us();
+    i = 0;
+    while (i < n_buf) {
+        if (gfx.graphics_failed(buf.upload(pixels, 4096 as uint64))) {
+            print("buf-fail");
+            return 1;
+        }
+        i = i + 1;
+    }
+    let int64 t_b1 = monotonic_us();
+    report("F_buffer_upload_4kb_direct_us", t_b1 - t_b0, n_buf);
+
+    // --- G. Render target create/destroy 8x8 ------------------------------
+    var int n_rt = 60;
+    let int64 t_rt0 = monotonic_us();
+    i = 0;
+    while (i < n_rt) {
+        var gfx.RenderTarget rt = device.create_render_target(
+            gfx.render_target_desc(
+                8 as int32, 8 as int32, gfx.ImageFormat.Rgba8Unorm, false
+            )
+        );
+        if (!rt.is_valid()) { print("rt-fail"); return 1; }
+        rt.destroy();
+        i = i + 1;
+    }
+    let int64 t_rt1 = monotonic_us();
+    report("G_render_target_create_destroy_us", t_rt1 - t_rt0, n_rt);
+
+    // --- H. Compute: two dispatches with a compute barrier + submit/wait --
+    var ptr float pc_f = memory.allocate<float>(4);
+    pc_f[0] = 0.0 as float;
+    var ptr uint8 pc_bytes = pc_f as ptr uint8;
+    let int64 t_c0 = monotonic_us();
+    i = 0;
+    while (i < n_frame) {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        let gfx.GraphicsError e1 = enc.bind_pipeline(&p_compute);
+        let gfx.GraphicsError e2 = enc.bind_group(0 as uint32, &g_compute);
+        let gfx.GraphicsError e3 =
+            enc.push_constants(0 as uint32, 4 as uint32, pc_bytes);
+        let gfx.GraphicsError e4 =
+            enc.dispatch(1 as uint32, 1 as uint32, 1 as uint32);
+        let gfx.GraphicsError e5 = enc.compute_barrier();
+        let gfx.GraphicsError e6 =
+            enc.dispatch(1 as uint32, 1 as uint32, 1 as uint32);
+        let gfx.GraphicsError e7 = enc.end();
+        let gfx.GraphicsError e8 = enc.submit_and_wait();
+        if (gfx.graphics_failed(e1) || gfx.graphics_failed(e2) ||
+            gfx.graphics_failed(e3) || gfx.graphics_failed(e4) ||
+            gfx.graphics_failed(e5) || gfx.graphics_failed(e6) ||
+            gfx.graphics_failed(e7) || gfx.graphics_failed(e8)) {
+            print("compute-fail");
+            return 1;
+        }
+        enc.destroy();
+        i = i + 1;
+    }
+    let int64 t_c1 = monotonic_us();
+    report("H_compute_dispatch_submit_wait_us", t_c1 - t_c0, n_frame);
+
+    // --- I. Two-pass frame into two targets -------------------------------
+    let int64 t_2p0 = monotonic_us();
+    i = 0;
+    while (i < n_frame) {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        let gfx.GraphicsError e1 = enc.begin_render_target_pass(&target, rp);
+        let gfx.GraphicsError e2 = enc.bind_pipeline(&p_solid);
+        let gfx.GraphicsError e3 =
+            enc.draw(3 as uint32, 1 as uint32, 0 as uint32, 0 as uint32);
+        let gfx.GraphicsError e4 = enc.end_render_pass();
+        let gfx.GraphicsError e5 = enc.begin_render_target_pass(&target2, rp);
+        let gfx.GraphicsError e6 = enc.bind_pipeline(&p_solid);
+        let gfx.GraphicsError e7 =
+            enc.draw(3 as uint32, 1 as uint32, 0 as uint32, 0 as uint32);
+        let gfx.GraphicsError e8 = enc.end_render_pass();
+        let gfx.GraphicsError e9 = enc.end();
+        let gfx.GraphicsError e10 = enc.submit_and_wait();
+        if (gfx.graphics_failed(e1) || gfx.graphics_failed(e2) ||
+            gfx.graphics_failed(e3) || gfx.graphics_failed(e4) ||
+            gfx.graphics_failed(e5) || gfx.graphics_failed(e6) ||
+            gfx.graphics_failed(e7) || gfx.graphics_failed(e8) ||
+            gfx.graphics_failed(e9) || gfx.graphics_failed(e10)) {
+            print("two-pass-fail");
+            return 1;
+        }
+        enc.destroy();
+        i = i + 1;
+    }
+    let int64 t_2p1 = monotonic_us();
+    report("I_two_pass_frame_submit_wait_us", t_2p1 - t_2p0, n_frame);
+
+    // --- J1. Empty encoder submit_and_wait (no work) ----------------------
+    let int64 t_e0 = monotonic_us();
+    i = 0;
+    while (i < n_frame) {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        let gfx.GraphicsError e1 = enc.end();
+        let gfx.GraphicsError e2 = enc.submit_and_wait();
+        if (gfx.graphics_failed(e1) || gfx.graphics_failed(e2)) {
+            print("empty-fail");
+            return 1;
+        }
+        enc.destroy();
+        i = i + 1;
+    }
+    let int64 t_e1 = monotonic_us();
+    report("J1_empty_submit_wait_us", t_e1 - t_e0, n_frame);
+
+    // --- J2. Record-only through end(), no submit -------------------------
+    let int64 t_j0 = monotonic_us();
+    i = 0;
+    while (i < n_frame) {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        enc.begin_render_target_pass(&target2, rp);
+        enc.bind_pipeline(&p_solid);
+        enc.draw(3 as uint32, 1 as uint32, 0 as uint32, 0 as uint32);
+        enc.end_render_pass();
+        enc.end();
+        enc.destroy();
+        i = i + 1;
+    }
+    let int64 t_j1 = monotonic_us();
+    report("J2_record_through_end_us", t_j1 - t_j0, n_frame);
+
+    // --- M. Record-only encoder with 8 alternating passes -----------------
+    var int n_multi = 50;
+    let int64 t_m0 = monotonic_us();
+    i = 0;
+    while (i < n_multi) {
+        var gfx.CommandEncoder enc = device.create_command_encoder();
+        var int pi = 0;
+        while (pi < 8) {
+            if ((pi % 2) == 0) {
+                enc.begin_render_target_pass(&target, rp);
+            } else {
+                enc.begin_render_target_pass(&target2, rp);
+            }
+            enc.bind_pipeline(&p_solid);
+            enc.draw(3 as uint32, 1 as uint32, 0 as uint32, 0 as uint32);
+            enc.end_render_pass();
+            pi = pi + 1;
+        }
+        enc.end();
+        enc.destroy();
+        i = i + 1;
+    }
+    let int64 t_m1 = monotonic_us();
+    report("M_8pass_record_only_us", t_m1 - t_m0, n_multi);
+
+    // Result checks after all timed loops: the last submitted solid frame
+    // covers every pixel of the 64x64 target, and the compute fill wrote
+    // element index + addend (0.0) for elements 0..3.
+    if (gfx.graphics_failed(target.read_color(frame_px, 16384 as uint64))) {
+        print("readback-fail");
+        return 1;
+    }
+    if (!all_pixels_red(frame_px, 16384)) {
+        print("frame-pixels-wrong");
+        return 1;
+    }
+    if (gfx.graphics_failed(buf.download(comp_raw, 4096 as uint64))) {
+        print("compute-readback-fail");
+        return 1;
+    }
+    var bool comp_ok = true;
+    var int ci = 0;
+    while (ci < 4) {
+        if (!float_near(comp_floats[ci], ci as float)) { comp_ok = false; }
+        ci = ci + 1;
+    }
+    if (!comp_ok) {
+        print("compute-values-wrong");
+        return 1;
+    }
+
+    g_compute.destroy();
+    group.destroy();
+    buf.destroy();
+    sampler.destroy();
+    view.destroy();
+    img.destroy();
+    target2.destroy();
+    target.destroy();
+    pc.destroy();
+    p_compute.destroy();
+    p_tex.destroy();
+    p_solid.destroy();
+    pl_compute.destroy();
+    bgl_c.destroy();
+    pl_tex.destroy();
+    bgl.destroy();
+    empty_layout.destroy();
+    sh_fill.destroy();
+    fs_texture.destroy();
+    fs_solid.destroy();
+    vs_uv.destroy();
+
+    device.destroy();
+    adapter.destroy();
+    instance.destroy();
+
+    print(failures == 0);
+    return failures;
+}

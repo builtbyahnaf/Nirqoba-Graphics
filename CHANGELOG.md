@@ -382,6 +382,19 @@ uses its own release version, independent of the Nirqoba compiler version.
   apply error paths plus a full-screen composite, exact render-stat tuples for
   graphics and compute encoders, GPU timer lifecycle and reads, destroyed-handle
   behavior, and teardown resource statistics.
+- Phase 7 reproducible benchmark workload: `tests/benchmark_workloads.nrqba`
+  runs as part of the regular suite, printing one stable scenario label and
+  one integer-averaged microseconds-per-operation value per scenario for
+  uncached and caller-cached graphics pipeline creation, uncached compute
+  pipeline creation, solid/textured full-screen frames with
+  `submit_and_wait`, record-only encoders (single pass, 8 alternating passes,
+  and through `end()`), a two-pass frame, an empty `submit_and_wait`, compute
+  dispatches with a barrier, staged 4 KB image upload, direct 4 KB storage
+  buffer upload, and 8x8 render target create/destroy. The workload also
+  checks the final rendered frame pixels and compute results. Baseline numbers
+  measured on the validated Intel Iris Xe adapter and the interpretation of
+  the synchronous-frame timings (GPU/driver wake-up latency dominates) are
+  recorded in `docs/validation.md`.
 
 ### Changed
 

@@ -71,6 +71,12 @@ color and depth-clear readback), fence-pool overflow with twelve in-flight
 submissions and reuse by a following round, destruction of a submitted
 encoder, and resource-stat baseline restoration after teardown.
 
+Phase 7 performance coverage adds `tests/benchmark_workloads.nrqba`, a
+committed reproducible workload that times pipeline creation, recording,
+submission, compute dispatch, and transfers and checks its rendered and
+computed results; baseline numbers and their interpretation are recorded
+under Performance notes below.
+
 Shader test assets are committed SPIR-V binaries under `tests/shaders/`
 assembled by the committed Python helper `tools/make_spirv.py`; no `glslc` or
 `spirv-val` is required or available on the validation machine.
@@ -405,33 +411,52 @@ other GPU, operating system, or Vulkan driver has been tested.
 
 ## Performance notes (Phase 7)
 
-Resource and pipeline reuse was measured on the validated Intel Iris Xe
-adapter with a development-only benchmark harness (repeated create/destroy,
-record, submit, and upload loops averaged to integer microseconds per call).
-The measured effect of the reuse work:
+`tests/benchmark_workloads.nrqba` is the committed, repeatable performance
+workload. It times pipeline creation, render-target creation, buffer and image
+uploads, command recording, submission, and compute dispatch with a monotonic
+microsecond clock, prints one label and one integer-averaged
+microseconds-per-operation value per scenario, and verifies the final rendered
+frame (all pixels red) and compute results (elements 0..3 equal to 0, 1, 2, 3)
+so it runs as part of the regular suite. Scenario labels are stable so
+successive runs can be compared.
 
-- Uncached graphics pipeline create/destroy: 4–5 µs before, about 3 µs after,
-  matching caller-cached creation at 3 µs.
-- Uncached compute pipeline create/destroy: about 2 µs, unchanged. A reused
-  non-empty pipeline cache measured 50–120 µs per call on this driver, so the
-  compute path keeps a per-call transient cache.
-- Empty encoder `submit_and_wait`: about 5 µs before, 1–4 µs after.
-- Recording an 8-pass encoder alternating between two targets (no submit):
-  15–16 µs before, 13–14 µs after.
-- Synchronous frames with real GPU work (solid or textured full-screen pass,
-  two-pass frame, compute dispatch) stayed at 255–290 µs, and a 4 KB staged
-  image upload stayed at about 295–370 µs. Because an empty
-  `submit_and_wait` costs 1–4 µs while one submission with rendering work
-  costs about 250 µs of wall time on this machine, GPU/driver wake-up latency
-  dominates synchronous frame timings rather than CPU recording or allocation
-  overhead. A 4 KB direct host-visible storage buffer upload rounds to 0 µs.
+Baseline on the validated Intel Iris Xe adapter (three runs of the workload;
+integer-averaged microseconds per operation, warmups excluded):
 
-The harness is a development aid only; `tests/pipeline_reuse.nrqba` is the
-repeatable regression coverage for the reuse paths (pipeline-cache reuse,
-render-pass cache hits and overflow fallback with readback checks, fence-pool
-overflow and reuse, and resource-stat baseline restoration). Correctness of
-the pooled and cached native objects is verified by these results and error
-checks, not by validation layers.
+| Scenario | Label | Measured |
+| --- | --- | --- |
+| Uncached graphics pipeline create/destroy (device default cache) | `A_uncached_graphics_pipeline_us` | 3–5 |
+| Caller-cached graphics pipeline create/destroy | `B_cached_graphics_pipeline_us` | 3 |
+| Uncached compute pipeline create/destroy | `C_uncached_compute_pipeline_us` | 2 |
+| Solid full-screen frame, `submit_and_wait` | `D1_frame_solid_submit_wait_us` | 257–259 |
+| Textured full-screen frame, `submit_and_wait` | `D2_frame_textured_submit_wait_us` | 255–274 |
+| Record-only encoder, create through destroy | `D3_record_only_encoder_us` | 2 |
+| Record-only encoder through `end()`, no submit | `J2_record_through_end_us` | 2 |
+| Record-only encoder with 8 alternating passes | `M_8pass_record_only_us` | 12–13 |
+| Two-pass frame, `submit_and_wait` | `I_two_pass_frame_submit_wait_us` | 262–271 |
+| Empty encoder, `submit_and_wait` | `J1_empty_submit_wait_us` | 1 |
+| Compute: two dispatches with barrier, `submit_and_wait` | `H_compute_dispatch_submit_wait_us` | 260–262 |
+| 4 KB image upload (staged path) | `E_image_upload_4kb_staged_us` | 295–331 |
+| 4 KB storage buffer upload (host-visible direct path) | `F_buffer_upload_4kb_direct_us` | 0 |
+| 8x8 render target create/destroy | `G_render_target_create_destroy_us` | 20–21 |
+
+Effect of the reuse work, measured with the same scenarios before and after:
+uncached graphics pipeline create/destroy 4–5 µs to 3 µs (matching cached
+creation); empty encoder `submit_and_wait` about 5 µs to 1 µs; recording an
+8-pass encoder 15–16 µs to 12–14 µs. Uncached compute pipeline creation stays
+at 2 µs; a reused non-empty pipeline cache measured 50–120 µs per call on this
+driver, so the compute path keeps a per-call transient cache.
+
+Interpretation: an empty `submit_and_wait` costs about 1 µs while one
+submission with rendering or compute work costs about 250 µs of wall time on
+this machine. GPU/driver wake-up latency therefore dominates every synchronous
+frame scenario, and CPU recording and allocation overhead is a small fraction
+of those numbers. On this UMA adapter the storage buffer is host-visible and
+device-local, so its 4 KB upload is a direct memory copy (below timer
+resolution). Timings are machine- and load-dependent and are not asserted by
+the test; only the result checks are. Correctness of the pooled and cached
+native objects is verified by `tests/pipeline_reuse.nrqba` and its readback
+checks rather than by validation layers.
 
 ## Known limitations at this phase
 
