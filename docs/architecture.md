@@ -113,8 +113,13 @@ and the steps for adding a platform.
   host mapping for host-visible memory types); resources are placed inside a
   block with best-fit search over coalesced free ranges, honoring the driver's
   `VkMemoryRequirements` size and alignment. Allocations at or above the
-  dedicated threshold (16 MiB) get their own block. Dedicated blocks are freed
-  immediately; pooled blocks stay resident and are reused or trimmed. Alignment
+  dedicated threshold (16 MiB) get their own block. Dedicated blocks hold one
+  allocation at offset 0 and are freed as soon as that allocation is freed;
+  pooled blocks stay resident and are reused or trimmed. Block creation is
+  budget-aware: the preferred block size is checked against the effective
+  budget and the memory heap size, empty pooled blocks are released under
+  pressure, and a pooled request that does not fit the preferred block size
+  falls back to the smallest page-aligned block that satisfies it. Alignment
   and memory-type requirements are read from the driver rather than assumed.
   Memory-type selection scores usable types by the requested properties:
   device-local requests require `DEVICE_LOCAL`, host-visible requests require

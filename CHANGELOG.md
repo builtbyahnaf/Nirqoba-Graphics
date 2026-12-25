@@ -12,6 +12,17 @@ uses its own release version, independent of the Nirqoba compiler version.
   coalesced free ranges, persistent mapping for host-visible blocks, dedicated
   allocations for large resources, and block reuse/trimming. `ResourceStats`
   semantics are unchanged.
+- Budget-aware block creation: the preferred block size is checked against the
+  effective policy budget and the memory heap size. Under pressure the allocator
+  releases empty pooled blocks and retries; a pooled request that still does not
+  fit the preferred block size falls back to the smallest page-aligned block
+  that satisfies it.
+
+### Fixed
+
+- Dedicated allocations no longer fail to place their resource. Dedicated
+  blocks hold one allocation at offset 0 and are released as soon as that
+  allocation is freed.
 
 ## [0.1.0] - 2026-12-25
 
